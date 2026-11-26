@@ -259,11 +259,32 @@ def test_pdep_block_reproduces_rmg_comma_style():
     """RMG's Quantity repr has no space after the comma inside a quantity tuple; the template must
     match so a generated file diffs cleanly against an RMG-written one."""
     block = _render_pdep_block('PDepNetwork CHO2 source', dict(_DEFAULT_PDEP_SETTINGS))
-    assert "Tmin = (700,'K')," in block
+    assert "Tmin = (300,'K')," in block
+    assert "Pmin = (0.01,'bar')," in block
     assert "Pmax = (100,'bar')," in block
     assert "method = 'modified strong collision'," in block
-    assert "interpolationModel = ('pdeparrhenius',)," in block
+    assert "interpolationModel = ('chebyshev', 6, 4)," in block
     assert "rmgmode = True," in block
+
+
+def test_default_pdep_grid_spans_its_own_bounds():
+    """The explicit Tlist/Plist win over Tmin/Tmax/Pmin/Pmax in Arkane, while the Chebyshev fit takes
+    its range from the bounds. So both lists must start and end exactly on the bounds (no node
+    outside the fit, no gap inside it), with Tlist evenly spaced in 1/T and Plist in log10 P."""
+    settings = _DEFAULT_PDEP_SETTINGS
+    temperatures, pressures = settings['Tlist'][0], settings['Plist'][0]
+    assert (settings['Tlist'][1], settings['Plist'][1]) == ('K', 'bar')
+    assert (max(temperatures), min(temperatures)) == (settings['Tmax'][0], settings['Tmin'][0]) == (3200, 300)
+    assert (min(pressures), max(pressures)) == (settings['Pmin'][0], settings['Pmax'][0]) == (0.01, 100)
+    assert len(temperatures) == settings['Tcount'] and len(pressures) == settings['Pcount']
+    inverse = [1.0 / t for t in temperatures]
+    steps = [b - a for a, b in zip(inverse, inverse[1:])]
+    assert max(steps) - min(steps) < 1e-4 * max(steps)
+    logs = [math.log10(p) for p in pressures]
+    steps = [b - a for a, b in zip(logs, logs[1:])]
+    assert max(steps) - min(steps) < 1e-5
+    assert settings['interpolationModel'] == ('chebyshev', 6, 4)
+    assert settings['method'] == 'modified strong collision'
 
 
 def test_generated_seed_parses_as_python():
