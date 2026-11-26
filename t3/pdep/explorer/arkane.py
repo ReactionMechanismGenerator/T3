@@ -21,6 +21,7 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from t3.pdep.cache import hash_file
+from t3.pdep.chebyshev import MAX_FIT_ERROR_LOG10
 from t3.pdep.diagram import T3_PES_DIAGRAM_FILENAME, draw_pes_diagram
 from t3.pdep.explorer.adapter import PESExplorerAdapter
 from t3.pdep.explorer.factory import register_explorer_adapter
@@ -468,7 +469,8 @@ class ArkaneExplorerAdapter(PESExplorerAdapter):
         me_success_results = []
         if output_paths and not resolution_reasons:
             for output_path in output_paths:
-                result = check_arkane_me_success(output_path=output_path)
+                result = check_arkane_me_success(output_path=output_path,
+                                                 max_fit_error_log10=MAX_FIT_ERROR_LOG10)
                 me_success_results.append(result)
                 if not result.succeeded:
                     reasons.extend(result.reasons)

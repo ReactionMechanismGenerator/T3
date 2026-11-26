@@ -79,8 +79,17 @@ pressureDependence(
 
 # A valid, finite Chebyshev pdepreaction(...) payload -- a genuine ME success (mirrors
 # ``tests/data/pdep_me/success/output.py`` in shape, hand-built here so this file has no
-# dependency on that fixture's directory layout).
-VALID_OUTPUT_PY = """pdepreaction(
+# dependency on that fixture's directory layout). The k(T,P) table above it is the fit's own values
+# at 3 significant figures, so the fit-agreement check passes it.
+_VALID_OUTPUT_TABLE = """#   =========== =========== =========== =========== 
+#         T / P   1.000e-02   1.000e+00   1.000e+02
+#   =========== =========== =========== =========== 
+#           300   1.150e-66   1.271e-65   1.653e-65
+#          1000   4.165e-11   9.425e-10   5.829e-09
+#          2000   3.351e+01   8.839e+02   7.636e+03
+#   =========== =========== =========== =========== 
+"""
+VALID_OUTPUT_PY = _VALID_OUTPUT_TABLE + """pdepreaction(
     reactants = ['CH2O', 'H'],
     products = ['methoxy'],
     kinetics = Chebyshev(
@@ -1431,6 +1440,22 @@ class TestArkaneExplorerAdapterFailureSignals:
                 final_files={'network0_full.py': VALID_NETWORK_PY},
             ))
         assert adapter.explore() is False
+
+    def test_a_chebyshev_fit_that_misses_its_own_table_fails(self, tmp_path, monkeypatch):
+        """Rule 5: the explorer asks for the fit-agreement check, so a fit off its ME table by one
+        decade is refused even though every coefficient is finite."""
+        poor_fit = VALID_OUTPUT_PY.replace('[-31.1515, 0.88105', '[-30.1515, 0.88105')
+        assert poor_fit != VALID_OUTPUT_PY
+        adapter = _build_adapter(tmp_path, monkeypatch)
+        monkeypatch.setattr(
+            't3.pdep.explorer.arkane.run_arkane_job',
+            _make_fake_run_arkane_job(
+                success=True,
+                output_files={'output.py': poor_fit},
+                final_files={'network0_full.py': VALID_NETWORK_PY},
+            ))
+        assert adapter.explore() is False
+        assert any('misses its own ME table' in reason for reason in adapter.reasons), adapter.reasons
 
     def test_a_stale_stderr_log_is_refused_rather_than_deleted(self, tmp_path, monkeypatch):
         """
