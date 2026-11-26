@@ -26,6 +26,7 @@ from t3.chem import T3Species
 from t3.common import (convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
                        determine_concentrations_by_equivalence_ratios, remove_numeric_parentheses)
 from t3.logger import Logger
+from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import register_simulate_adapter
 
@@ -1758,35 +1759,24 @@ def calculate_plog_rate_coefficient(reaction_data: dict, T: float, P: float, Ea_
 def calculate_chebyshev_rate_coefficient(reaction_data: dict, T: float, P: float) -> float:
     """
     Chebyshev rate coefficient at ``(T, P)``.
-    """
-    T_min, T_max = reaction_data['temperature-range'][0], reaction_data['temperature-range'][1]
-    P_min = get_pressure_from_cantera(reaction_data['pressure-range'][0])
-    P_max = get_pressure_from_cantera(reaction_data['pressure-range'][1])
-    Tr = (2.0 / T - 1.0 / T_min - 1.0 / T_max) / (1.0 / T_max - 1.0 / T_min)
-    Pr = (2.0 * math.log10(P) - math.log10(P_min) - math.log10(P_max)) / (math.log10(P_max) - math.log10(P_min))
-    n_T = len(reaction_data['data'])
-    n_P = len(reaction_data['data'][0])
-    k = 0.0
-    for t in range(n_T):
-        for p in range(n_P):
-            k += reaction_data['data'][t][p] * chebyshev(t, Tr) * chebyshev(p, Pr)
-    return 10 ** k
 
+    Args:
+        reaction_data (dict): A Cantera YAML Chebyshev reaction entry.
+        T (float): The temperature, in K.
+        P (float): The pressure, in bar.
 
-def chebyshev(n: int, x: float) -> float:
+    Returns:
+        float: The rate coefficient, in the entry's own units.
+
+    Raises:
+        ChebyshevRangeError: If ``(T, P)`` lies outside the entry's temperature or pressure range.
     """
-    Chebyshev polynomial of the first kind, ``T_n(x)``.
-    """
-    if n == 0:
-        return 1
-    if n == 1:
-        return x
-    t, t0, t1 = 0.0, 1, x
-    for _ in range(1, n):
-        t = 2 * x * t1 - t0
-        t0 = t1
-        t1 = t
-    return t
+    fit = ChebyshevFit(coeffs=reaction_data['data'],
+                       t_min=reaction_data['temperature-range'][0],
+                       t_max=reaction_data['temperature-range'][1],
+                       p_min=get_pressure_from_cantera(reaction_data['pressure-range'][0]),
+                       p_max=get_pressure_from_cantera(reaction_data['pressure-range'][1]))
+    return 10 ** fit.log10_k(T, P)
 
 
 def get_pressure_from_cantera(p: str) -> float:

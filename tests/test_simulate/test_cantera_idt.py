@@ -9,11 +9,13 @@ import shutil
 import tempfile
 
 import cantera as ct
+import pytest
 import yaml
 
 from arc.common import almost_equal_lists, read_yaml_file
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
+from t3.pdep.chebyshev import ChebyshevRangeError
 from tests.common import almost_equal, run_minimal
 from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
@@ -455,6 +457,9 @@ def test_calculate_chebyshev_rate_coefficient():
         reaction_data=reaction_data, T=1000, P=20) / 1.49e+03, 1.0, places=2)
     assert almost_equal(calculate_chebyshev_rate_coefficient(
         reaction_data=reaction_data, T=2000, P=10) / 1.26e+07, 1.0, places=2)
+    for T, P in ((299.0, 1.0), (3001.0, 1.0), (1000.0, 0.009), (1000.0, 101.0)):
+        with pytest.raises(ChebyshevRangeError):
+            calculate_chebyshev_rate_coefficient(reaction_data=reaction_data, T=T, P=P)
 
 
 def test_get_top_sa_coefficients():
