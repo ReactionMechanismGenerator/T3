@@ -16,6 +16,7 @@ import os
 import re
 from dataclasses import dataclass
 
+from t3.pdep.chebyshev import measure_fit_agreement
 from t3.pdep.parser import parse_arkane_pdep_output_file
 
 # Stderr noise that Arkane and its dependencies routinely emit that does not indicate an ME
@@ -100,6 +101,7 @@ def check_arkane_me_success(output_path: str,
                              exit_code: int | None = None,
                              stderr: str | None = None,
                              expected_reactions: int | set | None = None,
+                             max_fit_error_log10: float | None = None,
                              ) -> MESuccessResult:
     """
     Decide whether an Arkane pdep ME job genuinely succeeded, and report why not when it did not.
@@ -126,6 +128,9 @@ def check_arkane_me_success(output_path: str,
        coefficients are log-space fit coefficients and are legitimately negative; only
        finiteness is checked here, never sign.
     5. (Optional, off by default) The parsed entries cover an expected reaction count or set.
+    6. (Optional, off by default) Every Chebyshev fit reproduces the k(T,P) table Arkane printed
+       above it within ``max_fit_error_log10`` decades, with no table node outside the fit's own
+       range (``t3.pdep.chebyshev.measure_fit_agreement``). Non-Chebyshev entries are not checked.
 
     The subprocess exit status and stderr, if the caller has them, are additional evidence that
     gets folded into ``reasons`` -- never a substitute for the payload checks above, since the
@@ -142,6 +147,8 @@ def check_arkane_me_success(output_path: str,
             ``pdepreaction(...)`` entries expected. If a ``set``, a set of
             ``(reactants, products)`` tuples (each itself a tuple of species labels) that must
             all be present among the parsed entries. Defaults to ``None`` (no check).
+        max_fit_error_log10 (float, optional): The largest |log10 k_fit - log10 k_ME| (decades)
+            accepted between a Chebyshev fit and its own ME table. Defaults to ``None`` (no check).
 
     Returns:
         MESuccessResult: The success/failure verdict, with reasons and the parsed reactions.
@@ -242,6 +249,24 @@ def check_arkane_me_success(output_path: str,
                 coverage_ok = False
                 reasons.append(f'Expected pdepreaction(...) entries not found in output: {sorted(missing)}.')
         if not coverage_ok:
+            return MESuccessResult(succeeded=False, reasons=tuple(reasons), reactions=reactions)
+
+    # Check 6 (optional): each Chebyshev fit agrees with the ME table it was fitted to.
+    if max_fit_error_log10 is not None:
+        try:
+            agreements = measure_fit_agreement(output_path, reactions)
+        except ValueError as e:
+            reasons.append(f'Cannot verify the Chebyshev fits against their ME tables: {e}')
+            return MESuccessResult(succeeded=False, reasons=tuple(reasons), reactions=reactions)
+        poor = [a for a in agreements if a.max_abs_delta_log10_k > max_fit_error_log10]
+        for a in poor:
+            reaction = reactions[a.reaction_index]
+            reasons.append(
+                f"Reaction #{a.reaction_index} ({' + '.join(reaction.reactants)} <=> "
+                f"{' + '.join(reaction.products)}): its Chebyshev fit misses its own ME table by "
+                f"{a.max_abs_delta_log10_k:.3f} decades at {a.temperature:g} K, {a.pressure:g} bar "
+                f"(limit {max_fit_error_log10:g}; fit range {a.fit_range}).")
+        if poor:
             return MESuccessResult(succeeded=False, reasons=tuple(reasons), reactions=reactions)
 
     # Any process-level evidence collected up front (a non-zero exit status, real stderr output)
