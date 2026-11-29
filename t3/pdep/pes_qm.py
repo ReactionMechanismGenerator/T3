@@ -757,6 +757,11 @@ def _admissible_model_chemistries(sp_level: str, freq_level: str | None,
     ``model_chemistry`` carries. Only the name comparison widens; whether the frozen numbers agree
     stays the energy-reference check in ``arc_qm_runner``.
 
+    This repairs a round whose captures were all adopted under either spelling of one raw level.
+    A round that mixes a new capture with an adopted capture of the other spelling is still
+    refused, because the two were computed against different corrections entries and share no
+    energy reference.
+
     Args:
         sp_level (str): The requested single-point level.
         freq_level (str, optional): The requested frequency level, defaulting to ``sp_level``.
