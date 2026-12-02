@@ -46,6 +46,7 @@ DEFAULT_SPEC_PATH = os.path.join(DEVTOOLS_DIR, 'rmg_env.yml')
 # satisfy; the t3_env modules that launch them import nothing from rmgpy themselves.
 RMG_ENV_SCRIPTS = (
     os.path.join('t3', 'runners', 'rmg_incore_script.py'),
+    os.path.join('t3', 'runners', 'rmg_incore_sa.py'),
     os.path.join('t3', 'runners', 'pdep_source_seed.py'),
     os.path.join('t3', 'runners', 'statmech_conformer_extract.py'),
 )

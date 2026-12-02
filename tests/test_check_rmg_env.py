@@ -158,3 +158,13 @@ def test_import_snippets_collects_nested_imports_of_every_rmg_env_script():
     assert scripts == set(check.RMG_ENV_SCRIPTS)
     assert any('CompositeLevelOfTheory' in code for code in snippets.values())
     assert any(code == 'from rmgpy.rmg.main import RMG' for code in snippets.values())
+
+
+def test_import_snippets_covers_the_sensitivity_analysis_driver():
+    """run_rmg_sa_incore runs rmg_incore_sa.py in rmg_env; its imports are checked there too."""
+    snippets = check.import_snippets()
+    scripts = {label.rsplit(':', 1)[0] for label in snippets}
+    assert os.path.join('t3', 'runners', 'rmg_incore_sa.py') in scripts
+    codes = set(snippets.values())
+    assert {'import pandas as pd', 'import yaml', 'from rmgpy.rmg.model import CoreEdgeReactionModel',
+            'from rmgpy.rmg.settings import ModelSettings, SimulatorSettings'} <= codes
