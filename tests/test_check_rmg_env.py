@@ -41,11 +41,13 @@ def _good_report():
             'imports': {'t3/runners/rmg_incore_script.py:40': 'ok'}}
 
 
-def _evaluate(report=None, decoy_report=None, rmg_path=None, rmg_db_path='/envs/rmg_env/share/rmgdatabase', rc=0):
+def _evaluate(report=None, decoy_report=None, rmg_path=None, rmg_db_path='/envs/rmg_env/share/rmgdatabase', rc=0,
+              t3_decoy_report=None):
     """Run evaluate() with the good defaults, overriding one input at a time."""
     report = report if report is not None else _good_report()
     decoy_report = decoy_report if decoy_report is not None else _good_report()
-    return check.evaluate(PINS, report, decoy_report, rmg_path, rmg_db_path, rc)
+    t3_decoy_report = t3_decoy_report if t3_decoy_report is not None else _good_report()
+    return check.evaluate(PINS, report, decoy_report, rmg_path, rmg_db_path, rc, t3_decoy_report=t3_decoy_report)
 
 
 def test_the_committed_spec_pins_python_and_rmg_in_a_form_the_check_can_read():
@@ -197,3 +199,14 @@ def test_evaluate_flags_a_report_missing_a_database_field(field, fragment):
     del report[field]
     failures = _evaluate(report=report)
     assert any(fragment in f for f in failures), failures
+
+
+@pytest.mark.parametrize('decoy_update', [{'rmgpy_file': '/tmp/decoy_site/rmgpy/__init__.py',
+                                           'rmgpy_version': 'decoy-from-parent-PYTHONPATH'},
+                                          {'rmgpy_file': None}])
+def test_evaluate_flags_a_parent_pythonpath_that_reaches_the_child_through_t3(decoy_update):
+    """T3's own launcher (run_rmg_incore, run_rmg_sa_incore) must drop the decoy as ARC's does."""
+    decoy = _good_report()
+    decoy.update(decoy_update)
+    failures = _evaluate(t3_decoy_report=decoy)
+    assert any("reached the child through T3's launcher" in f for f in failures), failures

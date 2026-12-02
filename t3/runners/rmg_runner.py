@@ -17,6 +17,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
+from arc.imports import settings as arc_settings
+from arc.job.env_run import _pythonpath_lines
 from arc.job.local import (_determine_job_id,
                            change_mode,
                            execute_command,
@@ -393,6 +395,40 @@ def _parse_walltime_to_seconds(walltime: str) -> int:
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
+def _rmg_env_shell_script(project_directory: str, inner_cmd: str) -> str:
+    """
+    Build the shell script that runs ``inner_cmd`` inside rmg_env from ``project_directory``.
+
+    ``PYTHONPATH`` is set by ARC's own policy (``_pythonpath_lines``), the one ``rmg_env_command``
+    applies: unset when ARC's ``RMG_PATH`` is unset (package mode), else that source tree.
+
+    Args:
+        project_directory (str): The directory to run in.
+        inner_cmd (str): The command to run under rmg_env; it is placed inside double quotes.
+
+    Returns:
+        str: A ``bash -lc`` command line.
+
+    Raises:
+        ValueError: If ARC's ``RMG_PATH`` needs shell quoting; the script is already single-quoted.
+    """
+    rmg_path = arc_settings.get('RMG_PATH')
+    if rmg_path and shlex.quote(rmg_path) != rmg_path:
+        raise ValueError(f"ARC's RMG_PATH {rmg_path!r} needs shell quoting; it cannot be passed to rmg_env.")
+    pythonpath_line = '\n'.join(_pythonpath_lines(rmg_path))
+    return rf'''bash -lc 'set -uo pipefail
+cd "{project_directory}"
+{pythonpath_line}
+if command -v micromamba >/dev/null 2>&1; then
+    micromamba run -n rmg_env bash -c "{inner_cmd}"
+elif command -v conda >/dev/null 2>&1 || command -v mamba >/dev/null 2>&1; then
+    conda run -n rmg_env bash -c "{inner_cmd}"
+else
+    echo "Micromamba/Mamba/Conda required" >&2
+    exit 1
+fi' '''
+
+
 def run_rmg_incore(rmg_input_file_path: str,
                    verbose: int | None = None,
                    max_iterations: int | None = None,
@@ -419,16 +455,7 @@ def run_rmg_incore(rmg_input_file_path: str,
     script_path = os.path.join(os.path.abspath(os.path.dirname(__file__)), 'rmg_incore_script.py')
     inner_cmd = (f'python {script_path} {rmg_input_file_path}{verbose}{max_iterations} '
                  f'> >(tee -a out.txt) 2> >(tee -a err.txt >&2)')
-    shell_script = rf'''bash -lc 'set -uo pipefail
-cd "{project_directory}"
-if command -v micromamba >/dev/null 2>&1; then
-    micromamba run -n rmg_env bash -c "{inner_cmd}"
-elif command -v conda >/dev/null 2>&1 || command -v mamba >/dev/null 2>&1; then
-    conda run -n rmg_env bash -c "{inner_cmd}"
-else
-    echo "Micromamba/Mamba/Conda required" >&2
-    exit 1
-fi' '''
+    shell_script = _rmg_env_shell_script(project_directory, inner_cmd)
     process = subprocess.Popen(shell_script, shell=True, executable='/bin/bash',
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                start_new_session=True)
@@ -934,16 +961,7 @@ def run_rmg_sa_incore(rmg_input_file_path: str,
                  f'-t {threshold} '
                  f'{obs_str} '
                  f'> >(tee -a sa_out.txt) 2> >(tee -a sa_err.txt >&2)')
-    shell_script = rf'''bash -lc 'set -uo pipefail
-cd "{project_directory}"
-if command -v micromamba >/dev/null 2>&1; then
-    micromamba run -n rmg_env bash -c "{inner_cmd}"
-elif command -v conda >/dev/null 2>&1 || command -v mamba >/dev/null 2>&1; then
-    conda run -n rmg_env bash -c "{inner_cmd}"
-else
-    echo "Micromamba/Mamba/Conda required" >&2
-    exit 1
-fi' '''
+    shell_script = _rmg_env_shell_script(project_directory, inner_cmd)
 
     execute_command(shell_script, shell=True, no_fail=True, executable='/bin/bash')
 

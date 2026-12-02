@@ -7,15 +7,16 @@ Run it in ``t3_env``, with ARC importable, after ``rmg_env`` exists::
     python devtools/check_rmg_env.py [path/to/rmg_env.yml]
 
 It reaches ``rmg_env`` the way T3 does in production -- through ARC's ``rmg_env_command`` launcher,
-in a ``bash`` child -- and fails (exit 1, every failure listed) unless all of these hold:
+in a ``bash`` child, and for the decoy also through T3's own ``_rmg_env_shell_script`` -- and fails
+(exit 1, every failure listed) unless all of these hold:
 
 1. Each pin in the spec matches the package installed in the child's environment: ``name=V`` means
    the installed version is ``V`` or ``V.*`` (conda's own meaning), ``name>=V`` means at least ``V``.
 2. The child's Python is the spec's Python, ``rmgpy.__version__`` is the spec's ``rmg`` version,
    and ``rmgpy`` and ``arkane`` load from inside that environment's ``site-packages``.
 3. ``RMG_PATH`` is unset in ARC's resolved settings, so ARC selects package mode.
-4. A ``PYTHONPATH`` set in the parent does not reach the child: a decoy ``rmgpy`` placed on it is
-   not the one the child imports.
+4. A ``PYTHONPATH`` set in the parent does not reach the child through either launcher: a decoy
+   ``rmgpy`` placed on it is not the one the child imports.
 5. ARC's ``RMG_DB_PATH`` and the child's ``rmgpy`` settings name the same database directory, that
    directory exists, and it is the ``rmgdatabase`` package's copy under ``<prefix>/share/rmgdatabase``.
 6. Every import statement of the scripts T3 runs inside ``rmg_env`` succeeds there.
@@ -30,6 +31,7 @@ import ast
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,8 @@ import yaml
 
 from arc.imports import settings
 from arc.job.env_run import rmg_env_command
+
+from t3.runners.rmg_runner import _rmg_env_shell_script
 
 DEVTOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 T3_ROOT = os.path.dirname(DEVTOOLS_DIR)
@@ -237,12 +241,20 @@ def import_snippets(t3_root: str = T3_ROOT, scripts: tuple = RMG_ENV_SCRIPTS) ->
     return snippets
 
 
+def _decoy_leaked(decoy_report: dict, report: dict) -> bool:
+    """Whether the decoy run imported a different rmgpy than the plain run, or reported none."""
+    return decoy_report.get('rmgpy_file') is None or decoy_report.get('rmgpy_version') == DECOY_VERSION \
+        or decoy_report.get('rmgpy_file') != report.get('rmgpy_file')
+
+
 def evaluate(pins: dict,
              report: dict,
              decoy_report: dict,
              arc_rmg_path: str | None,
              arc_rmg_db_path: str | None,
              arkane_help_rc: int,
+             *,
+             t3_decoy_report: dict,
              ) -> list:
     """
     Compare what the child reported against the spec and the package-mode rules.
@@ -254,6 +266,7 @@ def evaluate(pins: dict,
         arc_rmg_path (str): ARC's resolved ``RMG_PATH``.
         arc_rmg_db_path (str): ARC's resolved ``RMG_DB_PATH``.
         arkane_help_rc (int): The exit code of ``python -m arkane --help`` in the child.
+        t3_decoy_report (dict): As ``decoy_report``, launched through T3's ``_rmg_env_shell_script``.
 
     Returns:
         list: One message per failed assertion; empty when every assertion holds.
@@ -277,10 +290,13 @@ def evaluate(pins: dict,
     if arc_rmg_path:
         failures.append(f"ARC resolved RMG_PATH={arc_rmg_path}, so the child would run that source tree; package "
                         f"mode needs it unset (set RMG_PATH = None in ~/.arc/settings.py)")
-    if decoy_report.get('rmgpy_file') is None or decoy_report.get('rmgpy_version') == DECOY_VERSION \
-            or decoy_report.get('rmgpy_file') != report.get('rmgpy_file'):
+    if _decoy_leaked(decoy_report, report):
         failures.append(f"a PYTHONPATH set in the parent reached the child: rmgpy came from "
                         f"{decoy_report.get('rmgpy_file')} (version {decoy_report.get('rmgpy_version')!r})")
+    if _decoy_leaked(t3_decoy_report, report):
+        failures.append(f"a PYTHONPATH set in the parent reached the child through T3's launcher: rmgpy came "
+                        f"from {t3_decoy_report.get('rmgpy_file')} "
+                        f"(version {t3_decoy_report.get('rmgpy_version')!r})")
     if not same_directory(arc_rmg_db_path, report.get('database')):
         failures.append(f"ARC's RMG_DB_PATH is {arc_rmg_db_path} but rmgpy in rmg_env reads {report.get('database')}")
     database = report.get('database')
@@ -318,18 +334,35 @@ def run_in_rmg_env(py_args: list, env: dict) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, env=env, timeout=600)
 
 
-def probe(probe_path: str, env: dict) -> dict:
+def run_in_t3_launcher(py_args: list, env: dict) -> subprocess.CompletedProcess:
+    """
+    Run ``python <py_args>`` in rmg_env through T3's own launcher, as ``run_rmg_incore`` does.
+
+    Args:
+        py_args (list): Everything after ``python``.
+        env (dict): The parent environment to launch with.
+
+    Returns:
+        subprocess.CompletedProcess: The finished child.
+    """
+    inner_cmd = ' '.join(['python'] + [shlex.quote(arg) for arg in py_args])
+    return subprocess.run(['bash', '-c', _rmg_env_shell_script(os.getcwd(), inner_cmd)],
+                          capture_output=True, text=True, env=env, timeout=600)
+
+
+def probe(probe_path: str, env: dict, launch=run_in_rmg_env) -> dict:
     """
     Run the child probe and parse its report.
 
     Args:
         probe_path (str): The path to the written probe script.
         env (dict): The parent environment to launch with.
+        launch (callable): ``run_in_rmg_env`` or ``run_in_t3_launcher``.
 
     Returns:
         dict: The report, or ``{'error': ...}`` if the child printed none.
     """
-    proc = run_in_rmg_env([probe_path], env)
+    proc = launch([probe_path], env)
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith(REPORT_MARKER):
             return json.loads(line[len(REPORT_MARKER):])
@@ -360,6 +393,7 @@ def main(spec_path: str = DEFAULT_SPEC_PATH) -> int:
         decoy_env = dict(os.environ)
         decoy_env['PYTHONPATH'] = os.pathsep.join([decoy_dir] + [p for p in [os.environ.get('PYTHONPATH')] if p])
         decoy_report = probe(probe_path, decoy_env)
+        t3_decoy_report = probe(probe_path, decoy_env, launch=run_in_t3_launcher)
         arkane_help = run_in_rmg_env(['-m', 'arkane', '--help'], dict(os.environ))
 
     arc_rmg_path, arc_rmg_db_path = settings.get('RMG_PATH'), settings.get('RMG_DB_PATH')
@@ -376,11 +410,14 @@ def main(spec_path: str = DEFAULT_SPEC_PATH) -> int:
     print(f'ARC RMG_PATH:         {arc_rmg_path}')
     print(f'with decoy PYTHONPATH: rmgpy.__file__ = {decoy_report.get("rmgpy_file")}, '
           f'version = {decoy_report.get("rmgpy_version")!r}')
+    print(f'decoy via T3 launcher: rmgpy.__file__ = {t3_decoy_report.get("rmgpy_file")}, '
+          f'version = {t3_decoy_report.get("rmgpy_version")!r}')
     print(f'imports checked:      {len(report.get("imports", {}))} '
           f'({sum(v == "ok" for v in report.get("imports", {}).values())} ok)')
     print(f'arkane --help:        exit {arkane_help.returncode}')
 
-    failures = evaluate(pins, report, decoy_report, arc_rmg_path, arc_rmg_db_path, arkane_help.returncode)
+    failures = evaluate(pins, report, decoy_report, arc_rmg_path, arc_rmg_db_path, arkane_help.returncode,
+                        t3_decoy_report=t3_decoy_report)
     if failures:
         print(f'\nrmg_env does NOT match {spec_path}:', file=sys.stderr)
         for failure in failures:
