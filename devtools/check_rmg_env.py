@@ -16,7 +16,8 @@ in a ``bash`` child -- and fails (exit 1, every failure listed) unless all of th
 3. ``RMG_PATH`` is unset in ARC's resolved settings, so ARC selects package mode.
 4. A ``PYTHONPATH`` set in the parent does not reach the child: a decoy ``rmgpy`` placed on it is
    not the one the child imports.
-5. ARC's ``RMG_DB_PATH`` and the child's ``rmgpy`` settings name the same database directory.
+5. ARC's ``RMG_DB_PATH`` and the child's ``rmgpy`` settings name the same database directory, that
+   directory exists, and it is the ``rmgdatabase`` package's copy under ``<prefix>/share/rmgdatabase``.
 6. Every import statement of the scripts T3 runs inside ``rmg_env`` succeeds there.
 7. ``python -m arkane --help`` exits 0.
 
@@ -85,6 +86,7 @@ try:
     report["rmgpy_version"] = rmgpy.__version__
     report["arkane_file"] = arkane.__file__
     report["database"] = rmg_settings["database.directory"]
+    report["database_is_dir"] = os.path.isdir(report["database"])
 except Exception as e:
     report["error"] = f"{type(e).__name__}: {e}"
 for label, code in IMPORTS.items():
@@ -201,6 +203,19 @@ def _database_root(path: str) -> str:
     return os.path.dirname(real) if os.path.basename(real) == 'input' else real
 
 
+def package_database_root(prefix: str) -> str:
+    """
+    The directory the ``rmgdatabase`` conda package installs into.
+
+    Args:
+        prefix (str): The environment's ``sys.prefix``.
+
+    Returns:
+        str: ``<prefix>/share/rmgdatabase``.
+    """
+    return os.path.join(prefix, 'share', 'rmgdatabase')
+
+
 def import_snippets(t3_root: str = T3_ROOT, scripts: tuple = RMG_ENV_SCRIPTS) -> dict:
     """
     Collect every import statement of the scripts that run inside rmg_env, nested ones included.
@@ -268,6 +283,16 @@ def evaluate(pins: dict,
                         f"{decoy_report.get('rmgpy_file')} (version {decoy_report.get('rmgpy_version')!r})")
     if not same_directory(arc_rmg_db_path, report.get('database')):
         failures.append(f"ARC's RMG_DB_PATH is {arc_rmg_db_path} but rmgpy in rmg_env reads {report.get('database')}")
+    database = report.get('database')
+    if report.get('database_is_dir') is not True:
+        failures.append(f"rmgpy's database {database} is not a directory in rmg_env")
+    if not report.get('prefix'):
+        failures.append("the child reported no prefix, so the rmgdatabase package's directory is unknown")
+    elif database is not None:
+        package_root = os.path.realpath(package_database_root(report['prefix']))
+        root = _database_root(database)
+        if root != package_root and not is_inside(root, [package_root]):
+            failures.append(f"rmgpy's database {database} is not the rmgdatabase package under {package_root}")
     for label, outcome in sorted(report.get('imports', dict()).items()):
         if outcome != 'ok':
             failures.append(f"import at {label} failed in rmg_env: {outcome}")

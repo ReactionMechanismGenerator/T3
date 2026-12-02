@@ -35,7 +35,9 @@ def _good_report():
             'rmgpy_file': f'{SITE}/rmgpy/__init__.py',
             'rmgpy_version': '4.0.0',
             'arkane_file': f'{SITE}/arkane/__init__.py',
+            'prefix': '/envs/rmg_env',
             'database': '/envs/rmg_env/share/rmgdatabase',
+            'database_is_dir': True,
             'imports': {'t3/runners/rmg_incore_script.py:40': 'ok'}}
 
 
@@ -168,3 +170,30 @@ def test_import_snippets_covers_the_sensitivity_analysis_driver():
     codes = set(snippets.values())
     assert {'import pandas as pd', 'import yaml', 'from rmgpy.rmg.model import CoreEdgeReactionModel',
             'from rmgpy.rmg.settings import ModelSettings, SimulatorSettings'} <= codes
+
+
+def test_evaluate_flags_a_database_both_agree_on_outside_the_package():
+    """ARC and rmgpy naming the same external checkout is not the pinned rmgdatabase package."""
+    report = _good_report()
+    report['database'] = '/home/u/Code/RMG-database'
+    failures = _evaluate(report=report, rmg_db_path='/home/u/Code/RMG-database')
+    assert any('/envs/rmg_env/share/rmgdatabase' in f and 'not the rmgdatabase package' in f
+               for f in failures), failures
+
+
+def test_evaluate_flags_a_database_that_is_not_a_directory():
+    """A database path that does not exist in the child fails, even inside the package."""
+    report = _good_report()
+    report['database_is_dir'] = False
+    failures = _evaluate(report=report)
+    assert any('is not a directory' in f for f in failures), failures
+
+
+@pytest.mark.parametrize('field, fragment', [('prefix', 'reported no prefix'),
+                                             ('database_is_dir', 'is not a directory')])
+def test_evaluate_flags_a_report_missing_a_database_field(field, fragment):
+    """A report without the child's prefix or the directory answer fails the database check."""
+    report = _good_report()
+    del report[field]
+    failures = _evaluate(report=report)
+    assert any(fragment in f for f in failures), failures
