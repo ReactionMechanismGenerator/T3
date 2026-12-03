@@ -118,7 +118,8 @@ t3:
                               # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
-                                # 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)
+                                # 'forward': forward (CVODES) SA, one sim per condition; cost scales with the parameter count
+                                # 'adjoint': deprecated alias of 'forward'
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,

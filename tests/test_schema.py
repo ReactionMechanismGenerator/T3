@@ -268,17 +268,19 @@ def test_idt_criterion_enum():
 def test_idt_sa_method_enum():
     """Test IDTSAMethodEnum values, defaults, and validation."""
     assert IDTSAMethodEnum.brute_force.value == 'brute_force'
+    assert IDTSAMethodEnum.forward.value == 'forward'
     assert IDTSAMethodEnum.adjoint.value == 'adjoint'
 
     # Accept all valid values
-    for val in ('brute_force', 'adjoint'):
+    for val in ('brute_force', 'forward', 'adjoint'):
         s = T3Sensitivity(idt_sa_method=val)
         assert s.idt_sa_method.value == val
 
     # Serializes to plain string
-    d = T3Sensitivity(idt_sa_method='adjoint').model_dump()
-    assert d['idt_sa_method'] == 'adjoint'
-    assert isinstance(d['idt_sa_method'], str)
+    for val in ('forward', 'adjoint'):
+        d = T3Sensitivity(idt_sa_method=val).model_dump()
+        assert d['idt_sa_method'] == val
+        assert type(d['idt_sa_method']) is str
 
     # Default
     s = T3Sensitivity()

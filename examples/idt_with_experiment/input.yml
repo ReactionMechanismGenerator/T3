@@ -20,7 +20,7 @@ t3:
     top_SA_species: 10
     top_SA_reactions: 10
     idt_criterion: max_dOHdt          # or 'max_dTdt' or 'max_radical_dt'
-    idt_sa_method: brute_force         # or 'adjoint' for Cantera built-in SA
+    idt_sa_method: brute_force         # or 'forward' for Cantera forward SA
     experimental_idt_path: examples/idt_with_experiment/experimental_idt.yaml
 
 rmg:

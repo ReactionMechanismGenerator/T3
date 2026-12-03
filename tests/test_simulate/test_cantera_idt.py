@@ -15,7 +15,8 @@ from arc.common import almost_equal_lists, read_yaml_file
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import almost_equal, run_minimal
-from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
+from t3.simulate.cantera_idt import (ADJOINT_DEPRECATION_WARNING,
+                                     CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
                                      calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
                                      get_h298, get_pressure_from_cantera, get_t_and_p_lists, get_top_sa_coefficients,
@@ -911,6 +912,29 @@ def test_adjoint_sa_max_radical_dt_uses_prescan():
     assert prescan_calls[0] is not None, '_prescan_radical returned None'
     assert prescan_calls[0] != 'temperature', \
         'Adjoint SA should use a radical species, not temperature, for max_radical_dt'
+
+
+def test_forward_and_adjoint_reach_forward_sa():
+    """Test that 'forward' and its deprecated alias 'adjoint' run the same forward SA method,
+    and that only 'adjoint' logs the cost warning."""
+    from unittest.mock import MagicMock, patch
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.iteration = 4
+    t3.set_paths()
+    for method, warns in (('forward', False), ('adjoint', True)):
+        t3.t3['sensitivity']['idt_sa_method'] = method
+        ct_adapter = _make_idt_adapter(t3)
+        ct_adapter.logger = MagicMock()
+        with patch.object(ct_adapter, '_get_sa_coefficients_forward', return_value={'sentinel': method}) as fwd, \
+                patch.object(ct_adapter, '_get_sa_coefficients_brute_force') as brute:
+            assert ct_adapter.get_sa_coefficients() == {'sentinel': method}
+        fwd.assert_called_once_with()
+        brute.assert_not_called()
+        warnings = [c.args[0] for c in ct_adapter.logger.warning.call_args_list]
+        assert (ADJOINT_DEPRECATION_WARNING in warnings) is warns
+        if warns:
+            assert '77 h' in ADJOINT_DEPRECATION_WARNING
+            assert 'forward' in ADJOINT_DEPRECATION_WARNING
 
 
 def teardown_module():

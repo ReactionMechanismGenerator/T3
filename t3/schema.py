@@ -132,6 +132,7 @@ class IDTCriterionEnum(str, Enum):
 class IDTSAMethodEnum(str, Enum):
     """SA method for IDT sensitivity analysis."""
     brute_force = 'brute_force'
+    forward = 'forward'
     adjoint = 'adjoint'
 
 

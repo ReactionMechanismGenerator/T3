@@ -31,6 +31,12 @@ from t3.simulate.factory import register_simulate_adapter
 
 py_logger = logging.getLogger(__name__)
 
+ADJOINT_DEPRECATION_WARNING = ("idt_sa_method 'adjoint' is a deprecated alias of 'forward'. It runs forward "
+                               "CVODES sensitivity over every reaction and every species enthalpy, so its cost "
+                               "scales with the parameter count (measured ~77 h per working point on a "
+                               "616-species / 34,602-reaction model). Use 'forward' to keep this method, or "
+                               "'brute_force'.")
+
 DELTA_H = 0.1  # +/- 0.1 kJ/mol enthalpy perturbation for thermo brute-force SA (default, overridable via schema)
 DELTA_K = 0.05  # *(1 + 5%) rate-coefficient perturbation for kinetics brute-force SA (default, overridable via schema)
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
@@ -42,7 +48,7 @@ class CanteraIDT(SimulateAdapter):
     CanteraIDT is a SimulateAdapter that runs ignition-delay-time (IDT) simulations
     mimicking a shock tube experiment. It uses Cantera's ``IdealGasReactor``
     (closed, adiabatic, constant-volume) to model the post-reflected-shock state.
-    Optionally followed by a brute-force or adjoint sensitivity analysis
+    Optionally followed by a brute-force or forward sensitivity analysis
     that perturbs each species' enthalpy and each reaction's rate coefficient.
 
     Args:
@@ -431,8 +437,9 @@ class CanteraIDT(SimulateAdapter):
 
     def get_sa_coefficients(self) -> dict | None:
         """
-        Run the IDT sensitivity analysis. Dispatches to adjoint or brute-force based on
-        ``self.idt_sa_method``. Tuning knobs (``top_SA_species``, ``top_SA_reactions``,
+        Run the IDT sensitivity analysis. Dispatches to forward or brute-force based on
+        ``self.idt_sa_method``; ``'adjoint'`` is a deprecated alias of ``'forward'`` and logs
+        its cost as a warning. Tuning knobs (``top_SA_species``, ``top_SA_reactions``,
         ``max_sa_workers``, and whether to dump YAML) are read from
         ``self.t3['sensitivity']`` — no kwargs.
 
@@ -440,8 +447,10 @@ class CanteraIDT(SimulateAdapter):
         to ``paths['SA IDT dict top X']`` whenever ``save_yaml`` (from the sensitivity block,
         defaults to True) is truthy.
         """
-        if self.idt_sa_method == 'adjoint':
-            return self._get_sa_coefficients_adjoint()
+        if self.idt_sa_method in ('forward', 'adjoint'):
+            if self.idt_sa_method == 'adjoint':
+                (self.logger or py_logger).warning(ADJOINT_DEPRECATION_WARNING)
+            return self._get_sa_coefficients_forward()
         return self._get_sa_coefficients_brute_force()
 
     def _sa_opts(self) -> tuple[int, int, int, bool]:
@@ -569,7 +578,7 @@ class CanteraIDT(SimulateAdapter):
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
         return self.idt_sa_dict
 
-    def _simulate_idt_adjoint_sa(self,
+    def _simulate_idt_forward_sa(self,
                                  r: int,
                                  t: float,
                                  p: float,
@@ -581,7 +590,9 @@ class CanteraIDT(SimulateAdapter):
                                  sa_observable: str | None = None,
                                  ) -> tuple[float | None, dict, dict]:
         """
-        Run a single IDT simulation with Cantera's built-in adjoint sensitivity analysis.
+        Run a single IDT simulation with forward (CVODES) sensitivity analysis over every
+        reaction rate coefficient and every species enthalpy. Its cost scales with the number
+        of parameters.
 
         Args:
             sa_observable: The species or ``'temperature'`` whose sensitivity is
@@ -612,7 +623,7 @@ class CanteraIDT(SimulateAdapter):
         # Store sensitivity matrix at each time step
         sa_history: list[np.ndarray] = list()
 
-        # Determine the observable for adjoint SA extraction.
+        # Determine the observable for forward SA extraction.
         if sa_observable is not None:
             obs_name = sa_observable
         elif self.idt_criterion == 'max_dTdt':
@@ -680,14 +691,15 @@ class CanteraIDT(SimulateAdapter):
 
         return idt, kinetics_sa, thermo_sa
 
-    def _get_sa_coefficients_adjoint(self) -> dict | None:
+    def _get_sa_coefficients_forward(self) -> dict | None:
         """
-        Run adjoint (Cantera built-in) IDT sensitivity analysis. A single simulation per
-        condition extracts dln[observable]/dln[k_i] at t=IDT.
+        Run forward (CVODES) IDT sensitivity analysis. A single simulation per condition
+        integrates the sensitivities of the observable to every reaction rate coefficient and
+        every species enthalpy, and extracts them at t=IDT.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
-            self.logger.info('Running adjoint IDT SA...')
+            self.logger.info('Running forward IDT SA...')
         if not self.reactor_idt_dict:
             self.simulate()
 
@@ -726,12 +738,12 @@ class CanteraIDT(SimulateAdapter):
                 mid = len(points) // 2
                 T_mid, P_mid, X_mid, _ = points[mid]
                 sa_observable = self._prescan_radical(infile=infile, T=T_mid, P=P_mid, X=X_mid)
-                py_logger.info(f'Adjoint SA: prescan selected radical "{sa_observable}" '
+                py_logger.info(f'Forward SA: prescan selected radical "{sa_observable}" '
                                f'at T={T_mid} K, P={P_mid} bar')
 
             for T, P, X, phi in points:
                 key_phi = phi if phi is not None else 0
-                idt, kin_sa, thermo_sa = self._simulate_idt_adjoint_sa(
+                idt, kin_sa, thermo_sa = self._simulate_idt_forward_sa(
                     r=r, t=T, p=P, x=X, phi=phi, infile=infile,
                     sa_observable=sa_observable,
                 )
