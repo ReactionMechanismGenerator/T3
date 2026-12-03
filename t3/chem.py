@@ -47,6 +47,62 @@ class KineticsMethod(str, Enum):
     UNKNOWN = "Unknown"
 
 
+T3_EXTENSION_NAME = 't3'
+
+T3_SPECIES_METADATA_KEYS = ('key', 'qm_label', 'rmg_label', 'thermo_method', 'thermo_source',
+                            'thermo_comment', 't3_status', 'created_at_iteration', 'reasons')
+
+
+def take_t3_metadata(entry: dict, keys: tuple[str, ...]) -> tuple[dict, dict]:
+    """
+    Split T3's metadata out of a serialized species or reaction dictionary.
+
+    The metadata is read from both shapes T3 has written: nested under ``extensions['t3']``
+    (current) and flat at the top level (earlier T3 versions). Blocks other tools wrote under
+    ``extensions`` are kept in the returned entry; ``extensions`` is dropped when none remain.
+
+    A ``t3`` block holding a name outside ``keys`` is refused rather than dropped. This means a
+    file written by a newer T3 that added a metadata key is refused by an older T3.
+
+    Args:
+        entry (dict): The serialized dictionary. It is not modified.
+        keys (tuple[str, ...]): The metadata names T3 owns for this kind of object.
+
+    Raises:
+        ValueError: If ``extensions`` or its ``t3`` block is not a dict, if the ``t3`` block holds an
+                    unknown name, or if a name is given both flat and nested with different values.
+
+    Returns:
+        tuple[dict, dict]: The entry without T3's metadata, and the metadata by name.
+    """
+    entry = dict(entry)
+    extensions = entry.pop('extensions', None)
+    extensions = dict() if extensions is None else extensions
+    if not isinstance(extensions, dict):
+        raise ValueError(f'extensions must be a dict, got: {extensions!r}')
+    extensions = dict(extensions)
+    block = extensions.pop(T3_EXTENSION_NAME, None)
+    block = dict() if block is None else block
+    if not isinstance(block, dict):
+        raise ValueError(f"extensions['{T3_EXTENSION_NAME}'] must be a dict, got: {block!r}")
+    unknown = sorted(set(block) - set(keys))
+    if unknown:
+        raise ValueError(f"extensions['{T3_EXTENSION_NAME}'] of {entry.get('label')} holds unknown "
+                         f"keys {unknown}; known keys are {sorted(keys)}.")
+    metadata = dict(block)
+    for key in keys:
+        if key not in entry:
+            continue
+        value = entry.pop(key)
+        if key in metadata and metadata[key] != value:
+            raise ValueError(f"{entry.get('label')} carries '{key}' both flat ({value!r}) and in "
+                             f"extensions['{T3_EXTENSION_NAME}'] ({metadata[key]!r}) with different values.")
+        metadata[key] = value
+    if extensions:
+        entry['extensions'] = extensions
+    return entry, metadata
+
+
 class T3Species(ARCSpecies):
     """
     A wrapper for ARCSpecies that tracks T3 workflow metadata.
@@ -55,6 +111,7 @@ class T3Species(ARCSpecies):
         label (str): The species label as parsed from RMG.
         key (int, optional): A unique integer identifier for the species. If None, it will be auto-assigned.
         species_dict (dict, optional): A dictionary representation of the species, used for reconstruction.
+                                       T3's metadata is read nested or flat, as in ``from_dict``.
         thermo_method (ThermoMethod or str, optional): The high-level category of the thermo source. Can be a
                                                        ThermoMethod enum or a string that will be cast to the enum.
         thermo_source (str, optional): The specific details of the source.
@@ -108,10 +165,7 @@ class T3Species(ARCSpecies):
         # then merge its ARC-relevant keys into kwargs for super().__init__().
         _t3_dict = None
         if species_dict is not None:
-            species_dict = species_dict.copy()
-            _t3_keys = {'key', 'rmg_label', 'thermo_method', 'thermo_source',
-                         'thermo_comment', 't3_status', 'created_at_iteration', 'reasons', 'qm_label'}
-            _t3_dict = {k: species_dict.pop(k) for k in list(species_dict) if k in _t3_keys}
+            species_dict, _t3_dict = take_t3_metadata(species_dict, T3_SPECIES_METADATA_KEYS)
             is_ts = species_dict.get('is_ts', False)
             if 'mol' in species_dict and isinstance(species_dict['mol'], dict):
                 species_dict['mol'] = rmg_mol_from_dict_repr(species_dict['mol'], is_ts=is_ts)
@@ -254,19 +308,22 @@ class T3Species(ARCSpecies):
     def from_dict(cls, species_dict: dict[str, Any]) -> 'T3Species':
         """
         Reconstruct a T3Species from a dictionary.
+
+        T3's metadata is read from ``extensions['t3']`` and from flat top-level keys alike (see
+        ``take_t3_metadata``). No file committed to this repository carries the flat shape; it is
+        read for ``species.yml`` files written by earlier T3 versions. A name given both ways with
+        different values is refused. The input dictionary is not modified.
+
+        Args:
+            species_dict (dict[str, Any]): A dictionary written by ``as_dict``, in either shape.
+
+        Raises:
+            ValueError: If the T3 metadata is malformed or conflicting.
+
+        Returns:
+            T3Species: The reconstructed species.
         """
-        t3_keys = {
-            "key",
-            "rmg_label",
-            "thermo_method",
-            "thermo_source",
-            "thermo_comment",
-            "t3_status",
-            "created_at_iteration",
-            "reasons",
-            "qm_label",
-        }
-        t3_kwargs = {k: species_dict.pop(k) for k in t3_keys if k in species_dict}
+        species_dict, t3_kwargs = take_t3_metadata(species_dict, T3_SPECIES_METADATA_KEYS)
         rmg_label_history = t3_kwargs.pop("rmg_label", None)
         qm_label = t3_kwargs.pop("qm_label", None)
         is_ts = species_dict.get('is_ts', False)
