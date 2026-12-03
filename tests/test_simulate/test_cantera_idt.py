@@ -15,7 +15,7 @@ from arc.common import almost_equal_lists, read_yaml_file
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import almost_equal, run_minimal
-from t3.simulate.cantera_idt import (ADJOINT_DEPRECATION_WARNING,
+from t3.simulate.cantera_idt import (ADJOINT_DEPRECATION_WARNING, RunningArgmaxRows,
                                      CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
                                      calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
@@ -935,6 +935,47 @@ def test_forward_and_adjoint_reach_forward_sa():
         if warns:
             assert '77 h' in ADJOINT_DEPRECATION_WARNING
             assert 'forward' in ADJOINT_DEPRECATION_WARNING
+
+
+def test_running_argmax_rows_matches_np_argmax():
+    """Test that RunningArgmaxRows keeps exactly the row np.argmax selects, and one row per series."""
+    import numpy as np
+    import pytest
+    nan = float('nan')
+    cases = [
+        [1.0, 2.0, 4.0, 5.0, 5.5],           # monotone, peak derivative at index 1
+        [0.0, 3.0, 4.0, 5.0, 6.0],           # peak at the first derivative index
+        [0.0, 1.0, 1.0, 1.0, 1.5],           # derivative 1 at indices 0 and 3: the first maximum wins
+        [0.0, 1.0, nan, 5.0, 9.0],           # the first NaN wins
+        [0.0, 1.0, 1.0, 1.0, 1.0],           # flat tail
+        [5.0, 4.0, 3.0, 2.5, 2.4],           # decreasing
+    ]
+    times = [0.0, 1.0, 1.0, 2.5, 3.0]        # includes a zero time step
+    tracker = RunningArgmaxRows(n_series=len(cases))
+    for k, t in enumerate(times):
+        values = np.array([series[k] for series in cases])
+        tracker.update(t, values, np.array([float(k)]))
+    dt = np.diff(times)
+    dt = np.where(dt == 0, np.finfo(float).tiny, dt)
+    expected = [int(np.argmax(np.diff(np.array(series)) / dt)) for series in cases]
+    assert tracker.best_indices.tolist() == expected
+    for idx in expected:
+        assert tracker.row(idx)[0] == float(idx)
+    assert len(tracker.rows) <= len(cases)
+    assert set(tracker.rows) == set(expected)
+    missing = next(i for i in range(len(times) - 1) if i not in expected)
+    with pytest.raises(RuntimeError, match='running argmax disagrees'):
+        tracker.row(missing)
+
+
+def test_running_argmax_rows_is_bounded():
+    """Test that RunningArgmaxRows retains one row per series however many samples it sees."""
+    import numpy as np
+    tracker = RunningArgmaxRows(n_series=2)
+    for k in range(5000):
+        tracker.update(float(k), np.array([float(k * k), float(k % 7)]), np.zeros(3))
+    assert len(tracker.rows) <= 2
+    assert tracker.best_indices.tolist() == [4998, 0]
 
 
 def teardown_module():

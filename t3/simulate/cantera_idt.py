@@ -332,6 +332,32 @@ class CanteraIDT(SimulateAdapter):
         # max_radical_dt: defer to simulation-time selection, but set a default fallback
         return oh or h
 
+    def _radical_candidates(self) -> list[ct.Species]:
+        """
+        Return the species :meth:`_find_best_radical` may select: non-inert species with
+        ≤3 heavy atoms (C, N, O, S), in mechanism order.
+        """
+        candidates = list()
+        for i, spc in enumerate(self.model.species()):
+            if i in self.inert_index_list:
+                continue
+            heavy = sum(v for el, v in spc.composition.items() if el not in ('H', 'He', 'Ar', 'Ne', 'Kr', 'Xe'))
+            if heavy > 3:
+                continue
+            candidates.append(spc)
+        return candidates
+
+    def _idt_candidate_species(self) -> list[str]:
+        """
+        Return the species whose d[X]/dt the IDT criterion may maximize, for criteria other than
+        ``max_dTdt``: the radical label, plus every :meth:`_radical_candidates` species for
+        ``max_radical_dt``, whose radical is chosen only after the simulation.
+        """
+        labels = [self.radical_label] if self.radical_label is not None else list()
+        if self.idt_criterion == 'max_radical_dt':
+            labels.extend(spc.name for spc in self._radical_candidates() if spc.name not in labels)
+        return labels
+
     def _find_best_radical(self, time_history: ct.SolutionArray) -> str | None:
         """
         Scan all species in the simulation history and return the label of the
@@ -339,12 +365,7 @@ class CanteraIDT(SimulateAdapter):
         species with ≤3 heavy atoms (C, N, O, S).
         """
         best_label, best_peak = None, 0.0
-        for i, spc in enumerate(self.model.species()):
-            if i in self.inert_index_list:
-                continue
-            heavy = sum(v for el, v in spc.composition.items() if el not in ('H', 'He', 'Ar', 'Ne', 'Kr', 'Xe'))
-            if heavy > 3:
-                continue
+        for spc in self._radical_candidates():
             conc = np.asarray(time_history.X[:, time_history.species_index(spc.name)], dtype=np.float64)
             peak = float(np.max(conc))
             if peak > best_peak:
@@ -620,8 +641,12 @@ class CanteraIDT(SimulateAdapter):
             reactor.add_sensitivity_species_enthalpy(i)
 
         time_history = ct.SolutionArray(model, extra='t')
-        # Store sensitivity matrix at each time step
-        sa_history: list[np.ndarray] = list()
+        if self.idt_criterion == 'max_dTdt':
+            series_species, species_indices = list(), None
+        else:
+            series_species = self._idt_candidate_species()
+            species_indices = np.array([model.species_index(label) for label in series_species], dtype=int)
+        tracker = RunningArgmaxRows(n_series=1 if species_indices is None else len(series_species))
 
         # Determine the observable for forward SA extraction.
         if sa_observable is not None:
@@ -635,7 +660,6 @@ class CanteraIDT(SimulateAdapter):
         while time_ < max_idt:
             time_ = net.step()
             time_history.append(reactor.thermo.state, t=time_)
-            # Extract SA for the observable at this time step
             n_params = n_reactions + n_species
             sa_row = np.zeros(n_params)
             for j in range(n_params):
@@ -643,7 +667,9 @@ class CanteraIDT(SimulateAdapter):
                     sa_row[j] = net.sensitivity(obs_name, j)
                 except (ct.CanteraError, IndexError):
                     sa_row[j] = 0.0
-            sa_history.append(sa_row)
+            values = (np.array([reactor.thermo.T]) if species_indices is None
+                      else np.asarray(reactor.thermo.X, dtype=np.float64)[species_indices])
+            tracker.update(time_, values, sa_row)
 
         if len(time_history.t) < 2:
             return None, dict(), dict()
@@ -678,7 +704,7 @@ class CanteraIDT(SimulateAdapter):
                 return None, dict(), dict()
 
         idt = float(times[idt_idx])
-        sa_at_idt = sa_history[idt_idx]
+        sa_at_idt = tracker.row(idt_idx)
 
         kinetics_sa: dict[int, float] = dict()
         thermo_sa: dict[int, float] = dict()
@@ -1252,6 +1278,74 @@ def worker(task: tuple,
     finally:
         if os.path.exists(perturbed_model_path):
             os.remove(perturbed_model_path)
+
+
+class RunningArgmaxRows:
+    """
+    Keep, for each of several time series, the row recorded at the running ``np.argmax`` of the
+    series' finite-difference derivative, and drop every other row.
+
+    For a series ``y`` sampled at times ``t``, the derivative at index ``i`` is
+    ``(y[i+1] - y[i]) / (t[i+1] - t[i])``, with a zero time step replaced by
+    ``np.finfo(float).tiny``, and the row kept for index ``i`` is the row passed with sample
+    ``i``. The index kept per series equals ``np.argmax`` of that series' full derivative array:
+    the first maximum wins, and the first NaN wins over any number. At most one row per series
+    is retained, independent of the number of samples.
+
+    Args:
+        n_series (int): The number of series passed to :meth:`update` at every sample.
+    """
+
+    def __init__(self, n_series: int):
+        self.n_series = n_series
+        self.n_samples = 0
+        self.best_values = np.full(n_series, np.nan)
+        self.best_indices = np.full(n_series, -1, dtype=int)
+        self.rows: dict[int, np.ndarray] = dict()
+        self._prev_time: float | None = None
+        self._prev_values: np.ndarray | None = None
+        self._prev_row: np.ndarray | None = None
+
+    def update(self, time: float, values: np.ndarray, row: np.ndarray):
+        """
+        Record one sample.
+
+        Args:
+            time (float): The sample time.
+            values (np.ndarray): The value of every series at ``time``, length ``n_series``.
+            row (np.ndarray): The row to keep if this sample turns out to be a series' argmax.
+        """
+        if self._prev_values is not None:
+            i = self.n_samples - 1
+            dt = time - self._prev_time
+            if dt == 0:
+                dt = np.finfo(float).tiny
+            derivative = (values - self._prev_values) / dt
+            best_is_nan = np.isnan(self.best_values) & (self.best_indices >= 0)
+            new_best = ~best_is_nan & ((self.best_indices < 0)
+                                       | np.isnan(derivative)
+                                       | (derivative > self.best_values))
+            if new_best.any():
+                self.best_values[new_best] = derivative[new_best]
+                self.best_indices[new_best] = i
+                self.rows = {int(k): (self._prev_row if k == i else self.rows[int(k)])
+                             for k in set(self.best_indices.tolist())}
+        self._prev_time, self._prev_values, self._prev_row = time, values, row
+        self.n_samples += 1
+
+    def row(self, index: int) -> np.ndarray:
+        """
+        Return the row kept for derivative index ``index``.
+
+        Raises:
+            RuntimeError: If no series has its argmax at ``index``. This guards against the
+                online argmax drifting from the caller's ``np.argmax``; it has never been
+                observed to fire.
+        """
+        if index not in self.rows:
+            raise RuntimeError(f'No retained row at derivative index {index}; retained indices are '
+                               f'{sorted(self.rows)}. The running argmax disagrees with np.argmax.')
+        return self.rows[index]
 
 
 def compute_idt(time_history: ct.SolutionArray,
