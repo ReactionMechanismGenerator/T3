@@ -249,6 +249,23 @@ def test_log_unconverged_names_reporting_and_creation_iteration(monkeypatch):
         shutil.rmtree(log_project_directory, ignore_errors=True)
 
 
+def test_log_unconverged_labels_reasons_as_selection(monkeypatch):
+    """Test that the species' reasons print as the selection reason, not as a failure reason"""
+    try:
+        logger_object = init_logger()
+        messages = capture_log(monkeypatch, logger_object)
+        logger_object.log_unconverged_species_and_reactions(species_keys=[0],
+                                                            species_dict={0: unconverged_species(0, T3Status.FAILED)},
+                                                            reaction_keys=list(),
+                                                            reaction_dict=dict(),
+                                                            iteration=3)
+        species_line = [line for line in messages if line.startswith('0: ')][0]
+        assert "selected for QM because: ['SA observable']" in species_line
+        assert 'reasons:' not in species_line
+    finally:
+        shutil.rmtree(log_project_directory, ignore_errors=True)
+
+
 def teardown_module():
     """Safety net: remove the log project dir even if a test failed mid-run."""
     shutil.rmtree(log_project_directory, ignore_errors=True)
