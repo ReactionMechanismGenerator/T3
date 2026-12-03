@@ -108,6 +108,7 @@ from t3.runners.rmg_runner import rmg_runner, run_arkane_job
 from t3.schema import InputBase
 from t3.simulate.factory import simulate_factory
 from t3.utils.fix_cantera import fix_cantera
+from t3.utils.arc_status import read_arc_failure_causes
 from t3.utils.flux import generate_flux
 from t3.utils.libraries import append_to_rmg_libraries
 from t3.utils.writer import write_pdep_network_file, write_rmg_input_file
@@ -685,6 +686,7 @@ class T3:
             'ARC': os.path.join(iteration_path, 'ARC'),
             'ARC input': os.path.join(iteration_path, 'ARC', 'input.yml'),
             'ARC restart': os.path.join(iteration_path, 'ARC', 'restart.yml'),
+            'ARC status': os.path.join(iteration_path, 'ARC', 'output', 'status.yml'),
             'ARC log': os.path.join(iteration_path, 'ARC', 'arc.log'),
             'ARC info': os.path.join(iteration_path, 'ARC',
                                      f"{self.qm['project'] if 'project' in self.qm else self.project}_info.yml"),
@@ -1027,6 +1029,24 @@ class T3:
         elapsed_time = time_lapse(tic)
         self.logger.info(f'ARC terminated, execution time: {elapsed_time}')
 
+    def _get_unconverged_species_causes(self,
+                                        species_keys: list[int],
+                                        ) -> dict[int, str]:
+        """
+        Read the failure cause ARC recorded for each unconverged species from ARC's ``status.yml``.
+
+        Reporting only: a missing or unreadable file yields a "cause unavailable" text, never an error.
+
+        Args:
+            species_keys (list[int]): The T3 species keys that did not converge.
+
+        Returns:
+            dict[int, str]: A one-line cause description per species key.
+        """
+        causes = read_arc_failure_causes(path=self.paths['ARC status'],
+                                         labels=[self.species[key].qm_label for key in species_keys])
+        return {key: causes[self.species[key].qm_label] for key in species_keys}
+
     def process_arc_run(self):
         """
         Process an ARC run.
@@ -1094,6 +1114,7 @@ class T3:
             reaction_keys=unconverged_rxn_keys,
             reaction_dict=self.reactions,
             iteration=self.iteration,
+            species_causes=self._get_unconverged_species_causes(unconverged_spc_keys),
         )
         if len(converged_spc_keys) or len(converged_rxn_keys):
             # we calculated something, add to thermo/kinetic library

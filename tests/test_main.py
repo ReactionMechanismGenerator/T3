@@ -12,6 +12,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+import yaml
 
 from arc.common import read_yaml_file, save_yaml_file
 from arc.molecule.molecule import Molecule
@@ -347,6 +348,7 @@ def test_set_paths(minimal_project_directory):
         'ARC kinetics lib': os.path.join(iteration_directory, 'ARC', 'output', 'RMG libraries', 'kinetics'),
         'ARC log': os.path.join(iteration_directory, 'ARC', 'arc.log'),
         'ARC restart': os.path.join(iteration_directory, 'ARC', 'restart.yml'),
+        'ARC status': os.path.join(iteration_directory, 'ARC', 'output', 'status.yml'),
         'ARC thermo lib': os.path.join(iteration_directory, 'ARC', 'output', 'RMG libraries', 'thermo', 'T3_minimal_example.py'),
         'PDep SA': os.path.join(iteration_directory, 'PDep_SA'),
         'PDep capture': os.path.join(iteration_directory, 'PDep_capture'),
@@ -648,6 +650,78 @@ def test_process_arc_run(copy_test_data):
         # remove it so the tracked fixture tree stays pristine across test runs.
         if os.path.isfile(t3.paths['ARC finalization marker']):
             os.remove(t3.paths['ARC finalization marker'])
+
+
+def run_process_arc_and_capture_log(copy_test_data, monkeypatch, status_content: str | None) -> list[str]:
+    """
+    Run the real ``process_arc_run()`` on a copy of the ``process_arc`` fixture and return the log.
+
+    Args:
+        copy_test_data: The fixture that copies test data into a temporary directory.
+        monkeypatch: The pytest monkeypatch fixture.
+        status_content (str, optional): Raw text written to ARC's ``output/status.yml``;
+            ``None`` leaves the file absent.
+
+    Returns:
+        list[str]: The messages passed to ``Logger.log`` during the run.
+    """
+    t3 = run_minimal(project='T3',
+                     project_directory=copy_test_data('process_arc'),
+                     iteration=2,
+                     set_paths=True,
+                     )
+    t3.species = {0: T3Species(label='imipramine_ol_2_ket_4', qm_label='imipramine_ol_2_ket_4', smiles='C',
+                               reasons=['reason 1'], t3_status=T3Status.PENDING, t3_index=0,
+                               created_at_iteration=1),
+                  1: T3Species(label='imipramine_ol_2_ket_5', qm_label='imipramine_ol_2_ket_5', smiles='CC',
+                               reasons=['reason 3'], t3_status=T3Status.PENDING, t3_index=1,
+                               created_at_iteration=1),
+                  }
+    if status_content is not None:
+        with open(t3.paths['ARC status'], 'w') as f:
+            f.write(status_content)
+    messages = list()
+    monkeypatch.setattr(t3.logger, 'log', lambda message, level='info': messages.append(message))
+    t3.process_arc_run()
+    return messages
+
+
+def unconverged_species_line(messages: list[str]) -> str:
+    """Return the single report line for the unconverged fixture species (key 1)."""
+    lines = [line for line in messages if line.startswith('1: imipramine_ol_2_ket_5')]
+    assert len(lines) == 1
+    return lines[0]
+
+
+def test_process_arc_run_reports_cause_when_status_file_absent(copy_test_data, monkeypatch):
+    """Test that a missing ARC status file still prints the entry, naming the cause unavailable"""
+    messages = run_process_arc_and_capture_log(copy_test_data, monkeypatch, status_content=None)
+    line = unconverged_species_line(messages)
+    assert 'status: Failed' in line
+    assert 'failure cause: cause unavailable: ARC status file not found' in line
+
+
+def test_process_arc_run_reports_cause_when_status_file_unparseable(copy_test_data, monkeypatch):
+    """Test that an unparseable ARC status file still prints the entry, naming the cause unavailable"""
+    messages = run_process_arc_and_capture_log(copy_test_data, monkeypatch,
+                                               status_content='imipramine_ol_2_ket_5: {job_types: [\n  :::\n')
+    line = unconverged_species_line(messages)
+    assert 'status: Failed' in line
+    assert 'failure cause: cause unavailable: could not parse ARC status file' in line
+
+
+def test_process_arc_run_reports_cause_from_status_file(copy_test_data, monkeypatch):
+    """Test that ARC's errors text and incomplete job types reach the unconverged species line"""
+    status = {'imipramine_ol_2_ket_5': {'job_types': {'opt': True, 'freq': False, 'sp': True},
+                                        'paths': {'geo': '', 'freq': '', 'sp': '', 'composite': ''},
+                                        'conformers': '', 'isomorphism': '', 'convergence': False,
+                                        'restart': '', 'info': '', 'warnings': '',
+                                        'errors': 'Error: ESS troubleshooting attempts exhausted for '
+                                                  'imipramine_ol_2_ket_5 freq; '}}
+    messages = run_process_arc_and_capture_log(copy_test_data, monkeypatch, status_content=yaml.safe_dump(status))
+    line = unconverged_species_line(messages)
+    assert 'failure cause: ARC errors: Error: ESS troubleshooting attempts exhausted for ' \
+           'imipramine_ol_2_ket_5 freq; incomplete job types: freq' in line
 
 
 def test_get_current_rmg_tol(minimal_project_directory):
