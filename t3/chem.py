@@ -287,11 +287,21 @@ class T3Species(ARCSpecies):
         """
         Extended dictionary representation including T3 metadata.
         Crucial for saving T3 state to YAML/JSON between restarts.
+
+        T3's nine metadata keys are written only under ``extensions['t3']``, never at the top level.
+        Blocks other tools hold in ``extensions`` are written alongside it.
+
+        Args:
+            reset_atom_ids (bool, optional): Whether to reset the atom IDs in the written graph.
+
+        Returns:
+            dict: The species dictionary.
         """
         data = super().as_dict(reset_atom_ids=reset_atom_ids)
         thermo_method_val = self.thermo_method.value if self.thermo_method else None
         t3_status_val = self.t3_status.value if isinstance(self.t3_status, T3Status) else self.t3_status
-        data.update({
+        extensions = data.setdefault('extensions', dict())
+        extensions[T3_EXTENSION_NAME] = {
             "key": self.key,
             "qm_label": self.qm_label,
             "rmg_label": self.rmg_label,
@@ -301,7 +311,7 @@ class T3Species(ARCSpecies):
             "t3_status": t3_status_val,
             "created_at_iteration": self.created_at_iteration,
             "reasons": self.reasons,
-        })
+        }
         return data
 
     @classmethod
