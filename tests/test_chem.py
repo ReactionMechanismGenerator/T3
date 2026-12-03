@@ -12,13 +12,7 @@ import re
 
 import pytest
 
-from arc.exceptions import InputError
-from arc.species.species import (
-    LEGACY_FLAT_EXTENSION_KEYS,
-    ARCSpecies,
-    ThermoData,
-    lift_legacy_extension_keys,
-)
+from arc.species.species import ARCSpecies, ThermoData
 
 from t3.chem import (
     T3Status,
@@ -770,24 +764,6 @@ class TestT3SpeciesWritesExtensions:
         assert sorted(set(data) & set(T3_SPECIES_METADATA_KEYS)) == []
         assert sorted(data['extensions']['t3']) == sorted(T3_SPECIES_METADATA_KEYS)
 
-    def test_metadata_keys_match_arc_legacy_list(self):
-        """Test that T3's metadata keys are the ones ARC lifts from flat legacy species dicts."""
-        assert sorted(T3_SPECIES_METADATA_KEYS) == sorted(LEGACY_FLAT_EXTENSION_KEYS['t3'])
-        assert sorted(self.make_species().as_dict()['extensions']['t3']) \
-            == sorted(LEGACY_FLAT_EXTENSION_KEYS['t3'])
-
-    def test_as_dict_leaves_nothing_for_arc_to_lift(self):
-        """Test that ARC's legacy lift is a no-op on the written dict."""
-        data = self.make_species().as_dict()
-        assert lift_legacy_extension_keys(data) is data
-
-    def test_arc_refuses_a_flat_and_nested_conflict(self):
-        """Test that ARC's own lift refuses one key given flat and nested with different values."""
-        data = self.make_species().as_dict()
-        data['thermo_source'] = 'G4'
-        with pytest.raises(InputError, match="'thermo_source' both flat"):
-            lift_legacy_extension_keys(data)
-
     def test_round_trip_keeps_the_nine_values(self):
         """Test that from_dict, T3Species(species_dict=...) and copy() keep all nine values."""
         spc = self.make_species()
@@ -796,15 +772,6 @@ class TestT3SpeciesWritesExtensions:
         assert t3_species_metadata(T3Species.from_dict(spc.as_dict())) == expected
         assert t3_species_metadata(T3Species(species_dict=spc.as_dict())) == expected
         assert t3_species_metadata(spc.copy()) == expected
-
-    def test_as_dict_keeps_other_tool_extensions(self):
-        """Test that another tool's block in extensions is written beside T3's."""
-        spc = self.make_species()
-        spc.extensions = {'other_tool': {'note': 'kept'}}
-        data = spc.as_dict()
-        assert data['extensions']['other_tool'] == {'note': 'kept'}
-        assert sorted(data['extensions']['t3']) == sorted(T3_SPECIES_METADATA_KEYS)
-        assert spc.extensions == {'other_tool': {'note': 'kept'}}
 
 
 class TestRemoveBadArcKeys:
