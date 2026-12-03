@@ -6,6 +6,7 @@ t3 tests test_chem module
 Tests for t3/chem.py - T3Species and T3Reaction classes
 """
 
+import copy
 import inspect
 import re
 
@@ -19,8 +20,39 @@ from t3.chem import (
     KineticsMethod,
     T3Species,
     T3Reaction,
+    T3_SPECIES_METADATA_KEYS,
     remove_bad_arc_keys,
+    take_t3_metadata,
 )
+
+
+# A species dict in the flat shape earlier T3 versions wrote to species.yml.
+FLAT_SPECIES_DICT = {
+    'label': 'CH4',
+    'smiles': 'C',
+    'thermo_method': 'QM',
+    'thermo_source': 'CBS-QB3',
+    'key': 1,
+    't3_status': 'Converged',
+    'created_at_iteration': 0,
+    'rmg_label': {'0': 'CH4'},
+}
+
+# The same dict with t3_status as as_dict writes it: the species_dict= path of T3Species.__init__
+# accepts only exact T3Status values, unlike from_dict.
+INIT_FLAT_SPECIES_DICT = {**FLAT_SPECIES_DICT, 't3_status': T3Status.CONVERGED.value}
+
+
+def t3_species_metadata(spc: T3Species) -> dict:
+    """Return the nine T3 metadata attributes of a species, by name."""
+    return {key: getattr(spc, key) for key in T3_SPECIES_METADATA_KEYS}
+
+
+def nest_species_dict(flat: dict) -> dict:
+    """Return a copy of a flat species dict with its T3 metadata moved under extensions['t3']."""
+    nested = {key: value for key, value in flat.items() if key not in T3_SPECIES_METADATA_KEYS}
+    nested['extensions'] = {'t3': {key: value for key, value in flat.items() if key in T3_SPECIES_METADATA_KEYS}}
+    return nested
 
 
 class TestT3Status:
@@ -178,17 +210,7 @@ class TestT3Species:
 
     def test_species_from_dict(self):
         """Test from_dict class method reconstructs species."""
-        original_data = {
-            'label': 'CH4',
-            'smiles': 'C',
-            'thermo_method': 'QM',
-            'thermo_source': 'CBS-QB3',
-            'key': 1,
-            't3_status': 'Converged',
-            'created_at_iteration': 0,
-            'rmg_label': {'0': 'CH4'},
-        }
-        spc = T3Species.from_dict(original_data.copy())
+        spc = T3Species.from_dict(FLAT_SPECIES_DICT.copy())
         assert spc.label == 'CH4'
         assert spc.qm_label == 's1_CH4'
         assert spc.rmg_label == {0: 'CH4'}
@@ -581,6 +603,93 @@ class TestT3Reaction:
         assert reconstructed.t3_status == T3Status.CONVERGED
         assert reconstructed.created_at_iteration == 2
         assert reconstructed.reasons == ['sensitivity']
+
+
+class TestT3SpeciesMetadataShapes:
+    """Tests for reading T3 species metadata nested under extensions['t3'] and flat."""
+
+    def test_from_dict_reads_nested_block(self):
+        """Test that from_dict takes the nine values from extensions['t3']."""
+        spc = T3Species.from_dict(nest_species_dict(FLAT_SPECIES_DICT))
+        assert spc.key == 1
+        assert spc.qm_label == 's1_CH4'
+        assert spc.rmg_label == {0: 'CH4'}
+        assert spc.thermo_method == ThermoMethod.QM
+        assert spc.thermo_source == 'CBS-QB3'
+        assert spc.t3_status == T3Status.CONVERGED
+        assert spc.created_at_iteration == 0
+
+    def test_init_species_dict_reads_nested_block(self):
+        """Test that T3Species(species_dict=...) takes the nine values from extensions['t3']."""
+        spc = T3Species(species_dict=nest_species_dict(INIT_FLAT_SPECIES_DICT))
+        assert spc.key == 1
+        assert spc.rmg_label == {0: 'CH4'}
+        assert spc.thermo_method == ThermoMethod.QM
+        assert spc.thermo_source == 'CBS-QB3'
+        assert spc.t3_status == T3Status.CONVERGED
+
+    def test_flat_and_nested_dicts_load_the_same_metadata(self):
+        """Test that FLAT_SPECIES_DICT and its nested twin give equal metadata on both readers."""
+        T3Species.reset_counter()
+        from_flat = t3_species_metadata(T3Species.from_dict(FLAT_SPECIES_DICT.copy()))
+        from_nested = t3_species_metadata(T3Species.from_dict(nest_species_dict(FLAT_SPECIES_DICT)))
+        assert from_flat == from_nested
+        init_flat = t3_species_metadata(T3Species(species_dict=INIT_FLAT_SPECIES_DICT.copy()))
+        init_nested = t3_species_metadata(T3Species(species_dict=nest_species_dict(INIT_FLAT_SPECIES_DICT)))
+        assert init_flat == init_nested == from_flat
+
+    def test_flat_and_nested_conflict_is_refused(self):
+        """Test that a key given flat and nested with different values raises on both readers."""
+        conflicting = nest_species_dict(FLAT_SPECIES_DICT)
+        conflicting['thermo_source'] = 'G4'
+        with pytest.raises(ValueError, match="'thermo_source' both flat"):
+            T3Species.from_dict(conflicting)
+        with pytest.raises(ValueError, match="'thermo_source' both flat"):
+            T3Species(species_dict=conflicting)
+
+    def test_flat_and_nested_agreement_is_accepted(self):
+        """Test that a key given flat and nested with equal values loads."""
+        agreeing = nest_species_dict(FLAT_SPECIES_DICT)
+        agreeing['thermo_source'] = 'CBS-QB3'
+        assert T3Species.from_dict(agreeing).thermo_source == 'CBS-QB3'
+
+    def test_unknown_t3_key_is_refused(self):
+        """Test that a name outside T3's metadata keys in extensions['t3'] raises."""
+        unknown = nest_species_dict(FLAT_SPECIES_DICT)
+        unknown['extensions']['t3']['added_by_a_newer_t3'] = 1
+        with pytest.raises(ValueError, match='added_by_a_newer_t3'):
+            T3Species.from_dict(unknown)
+
+    def test_malformed_t3_block_is_refused(self):
+        """Test that a non-dict extensions['t3'] block raises."""
+        with pytest.raises(ValueError, match="extensions\\['t3'\\] must be a dict"):
+            T3Species.from_dict({'label': 'CH4', 'smiles': 'C', 'extensions': {'t3': ['key']}})
+
+    @pytest.mark.parametrize('extensions', [[], '', {'t3': []}, {'t3': ''}])
+    def test_empty_but_malformed_extensions_are_refused(self, extensions):
+        """Test that an empty non-dict extensions value or t3 block raises instead of reading as absent."""
+        with pytest.raises(ValueError, match='must be a dict'):
+            take_t3_metadata({'label': 'CH4', 'extensions': extensions}, T3_SPECIES_METADATA_KEYS)
+
+    def test_from_dict_does_not_mutate_input(self):
+        """Test that from_dict leaves the caller's dict as it was."""
+        nested = nest_species_dict(FLAT_SPECIES_DICT)
+        snapshot = copy.deepcopy(nested)
+        T3Species.from_dict(nested)
+        assert nested == snapshot
+
+    def test_drops_empty_extensions_after_taking_t3_block(self):
+        """Test that no extensions key reaches ARCSpecies once T3's block is taken out."""
+        arc_dict, metadata = take_t3_metadata(nest_species_dict(FLAT_SPECIES_DICT), T3_SPECIES_METADATA_KEYS)
+        assert 'extensions' not in arc_dict
+        assert metadata['key'] == 1
+
+    def test_keeps_other_tool_extensions(self):
+        """Test that another tool's block under extensions is passed on, not dropped."""
+        nested = nest_species_dict(FLAT_SPECIES_DICT)
+        nested['extensions']['other_tool'] = {'note': 'kept'}
+        arc_dict, _ = take_t3_metadata(nested, T3_SPECIES_METADATA_KEYS)
+        assert arc_dict['extensions'] == {'other_tool': {'note': 'kept'}}
 
 
 class TestRemoveBadArcKeys:
