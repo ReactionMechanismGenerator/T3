@@ -991,6 +991,15 @@ class TestArkaneExplorerAdapterFinalNetworkPayload:
         assert adapter.explore() is True, adapter.reasons
         assert adapter.get_networks()[0].endswith('network0_full.py')
 
+    def test_indistinguishable_path_reactions_are_refused(self, tmp_path, monkeypatch):
+        """Two path reactions sharing both the label and the transition state reach the reasons."""
+        block = VALID_NETWORK_PY[VALID_NETWORK_PY.index('reaction('):VALID_NETWORK_PY.index('network(')]
+        duplicated = VALID_NETWORK_PY.replace('network(', block + 'network(', 1)
+        adapter = self._explore_with_final(tmp_path, monkeypatch, final_content=duplicated)
+        assert adapter.explore() is False
+        assert any("'CH2O+H=methoxy'" in reason and "'TS1'" in reason for reason in adapter.reasons), \
+            adapter.reasons
+
     def test_index_suffixed_network_labels_still_match_base_labelled_output(self, tmp_path, monkeypatch):
         """Defect 5: RMG names the same species by base label in output.py ('CH2O') and by
         base + index in the network file ('CH2O(1)'). The payload check must compare on the stripped
