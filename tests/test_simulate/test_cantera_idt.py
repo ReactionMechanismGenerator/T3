@@ -978,6 +978,28 @@ def test_running_argmax_rows_is_bounded():
     assert tracker.best_indices.tolist() == [4998, 0]
 
 
+def test_forward_sa_raises_when_sensitivity_fails(monkeypatch):
+    """Test that a failing sensitivity read raises, naming the observable, parameter and step,
+    instead of being recorded as a zero coefficient."""
+    import pytest
+
+    class FailingReactorNet(ct.ReactorNet):
+        def sensitivity(self, *args, **kwargs):
+            raise ct.CanteraError('injected sensitivity failure')
+
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.iteration = 4
+    t3.set_paths()
+    t3.t3['sensitivity']['idt_criterion'] = 'max_dOHdt'
+    ct_adapter = _make_idt_adapter(t3)
+    infile = ct_adapter.paths['cantera annotated']
+    x = {'methane(1)': 0.095, 'O2(2)': 0.19, 'N2': 0.715}
+    monkeypatch.setattr(ct, 'ReactorNet', FailingReactorNet)
+    with pytest.raises(RuntimeError, match=r'observable "temperature" to parameter 0 at step 0'):
+        ct_adapter._simulate_idt_forward_sa(r=0, t=1600.0, p=10.0, x=x, phi=1.0, infile=infile,
+                                            max_idt=1e-4, sa_observable='temperature')
+
+
 def teardown_module():
     """
     A method that is run after all unit tests in this module.

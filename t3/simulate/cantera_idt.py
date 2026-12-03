@@ -623,6 +623,10 @@ class CanteraIDT(SimulateAdapter):
         Returns:
             (idt, kinetics_sa, thermo_sa) where kinetics_sa and thermo_sa are dicts
             mapping parameter index to SA coefficient at t=IDT.
+
+        Raises:
+            RuntimeError: If a sensitivity coefficient cannot be read at some step. This has
+                never been observed to fire.
         """
         model = ct.Solution(infile=infile)
         model.TPX = t, p * 1e5, x
@@ -665,8 +669,10 @@ class CanteraIDT(SimulateAdapter):
             for j in range(n_params):
                 try:
                     sa_row[j] = net.sensitivity(obs_name, j)
-                except (ct.CanteraError, IndexError):
-                    sa_row[j] = 0.0
+                except (ct.CanteraError, IndexError) as e:
+                    raise RuntimeError(f'Forward IDT SA could not read the sensitivity of observable '
+                                       f'"{obs_name}" to parameter {j} at step {tracker.n_samples} '
+                                       f'(t = {time_:.6e} s): {e}') from e
             values = (np.array([reactor.thermo.T]) if species_indices is None
                       else np.asarray(reactor.thermo.X, dtype=np.float64)[species_indices])
             tracker.update(time_, values, sa_row)
