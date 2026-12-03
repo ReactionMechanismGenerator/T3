@@ -1093,6 +1093,7 @@ class T3:
             species_dict=self.species,
             reaction_keys=unconverged_rxn_keys,
             reaction_dict=self.reactions,
+            iteration=self.iteration,
         )
         if len(converged_spc_keys) or len(converged_rxn_keys):
             # we calculated something, add to thermo/kinetic library
