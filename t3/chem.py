@@ -52,6 +52,10 @@ T3_EXTENSION_NAME = 't3'
 T3_SPECIES_METADATA_KEYS = ('key', 'qm_label', 'rmg_label', 'thermo_method', 'thermo_source',
                             'thermo_comment', 't3_status', 'created_at_iteration', 'reasons')
 
+T3_REACTION_METADATA_KEYS = ('kinetics_method', 'kinetics_source', 'kinetics_comment', 't3_status', 't3_index',
+                             'rmg_index', 'created_at_iteration', 'reasons', 'qm_label', 'rmg_label',
+                             'reactant_keys', 'product_keys', 'is_pressure_dependent')
+
 
 def take_t3_metadata(entry: dict, keys: tuple[str, ...]) -> tuple[dict, dict]:
     """
@@ -482,11 +486,22 @@ class T3Reaction(ARCReaction):
         """
         Extended dictionary representation including T3 metadata.
         Serializes Enums to string values to ensure clean YAML output.
+
+        T3's metadata keys are written only under ``extensions['t3']``, never at the top level.
+        Blocks other tools hold in ``extensions`` are written alongside it.
+
+        Args:
+            reset_atom_ids (bool, optional): Whether to reset the atom IDs in the written graphs.
+            report_family (bool, optional): Whether to write the reaction family.
+
+        Returns:
+            dict: The reaction dictionary.
         """
         data = super().as_dict(reset_atom_ids=reset_atom_ids, report_family=report_family)
         kinetics_method_val = self.kinetics_method.value if self.kinetics_method else None
         t3_status_val = self.t3_status.value if isinstance(self.t3_status, T3Status) else self.t3_status
-        data.update({
+        extensions = data.setdefault('extensions', dict())
+        extensions[T3_EXTENSION_NAME] = {
             "kinetics_method": kinetics_method_val,
             "kinetics_source": self.kinetics_source,
             "kinetics_comment": self.kinetics_comment,
@@ -500,7 +515,7 @@ class T3Reaction(ARCReaction):
             "reactant_keys": self.reactant_keys,
             "product_keys": self.product_keys,
             "is_pressure_dependent": self.is_pressure_dependent,
-        })
+        }
         return data
 
     @classmethod
@@ -512,17 +527,24 @@ class T3Reaction(ARCReaction):
 
         This separates T3-specific metadata (passed to __init__) from
         standard ARC attributes (loaded via ARCReaction.from_dict).
+        T3's metadata is read from ``extensions['t3']`` and from flat top-level keys alike (see
+        ``take_t3_metadata``). No file committed to this repository carries the flat shape; it is
+        read for ``reactions.yml`` files written by earlier T3 versions. A name given both ways with
+        different values is refused. The input dictionary is not modified.
+
+        Args:
+            reaction_dict (dict): A dictionary written by ``as_dict``, in either shape.
+            species_list (list, optional): Species to match the reactants and products against.
+
+        Raises:
+            ValueError: If the T3 metadata is malformed or conflicting.
+
+        Returns:
+            T3Reaction: The reconstructed reaction.
         """
-        t3_keys = {
-            "kinetics_method", "kinetics_source", "kinetics_comment",
-            "t3_status", "t3_index", "rmg_index", "created_at_iteration", "reasons",
-            "qm_label", "rmg_label", "reactant_keys", "product_keys",
-            "rmg_reaction_family",
-        }
-        t3_kwargs = {}
-        for k in t3_keys:
-            if k in reaction_dict:
-                t3_kwargs[k] = reaction_dict.pop(k)
+        reaction_dict, t3_kwargs = take_t3_metadata(reaction_dict, T3_REACTION_METADATA_KEYS)
+        if 'rmg_reaction_family' in reaction_dict:
+            t3_kwargs['rmg_reaction_family'] = reaction_dict.pop('rmg_reaction_family')
         obj = cls(**t3_kwargs, **reaction_dict)
         ARCReaction.from_dict(obj, reaction_dict, species_list=species_list)
 

@@ -26,6 +26,7 @@ from t3.chem import (
     KineticsMethod,
     T3Species,
     T3Reaction,
+    T3_REACTION_METADATA_KEYS,
     T3_SPECIES_METADATA_KEYS,
     remove_bad_arc_keys,
     take_t3_metadata,
@@ -502,14 +503,14 @@ class TestT3Reaction:
         )
         data = rxn.as_dict()
 
-        assert data['kinetics_method'] == KineticsMethod.LIBRARY
-        assert data['kinetics_source'] == 'BurkeH2O2'
-        assert data['t3_index'] == 1
-        assert data['rmg_index'] == 5
-        assert data['t3_status'] == T3Status.CONVERGED
-        assert data['created_at_iteration'] == 2
-        assert data['reactant_keys'] == [1, 2]
-        assert data['product_keys'] == [3]
+        assert data['extensions']['t3']['kinetics_method'] == KineticsMethod.LIBRARY
+        assert data['extensions']['t3']['kinetics_source'] == 'BurkeH2O2'
+        assert data['extensions']['t3']['t3_index'] == 1
+        assert data['extensions']['t3']['rmg_index'] == 5
+        assert data['extensions']['t3']['t3_status'] == T3Status.CONVERGED
+        assert data['extensions']['t3']['created_at_iteration'] == 2
+        assert data['extensions']['t3']['reactant_keys'] == [1, 2]
+        assert data['extensions']['t3']['product_keys'] == [3]
 
     def test_reaction_from_dict(self):
         """Test from_dict class method reconstructs reaction."""
@@ -526,6 +527,61 @@ class TestT3Reaction:
         assert rxn.kinetics_method == KineticsMethod.LIBRARY
         assert rxn.t3_index == 1
         assert rxn.t3_status == T3Status.CONVERGED
+
+    @staticmethod
+    def make_reaction(test_species: dict) -> T3Reaction:
+        """Return a reaction with every T3 metadata attribute set."""
+        return T3Reaction(r_species=[test_species['H'], test_species['CH4']],
+                          p_species=[test_species['H2'], test_species['CH3']],
+                          kinetics_method=KineticsMethod.LIBRARY, kinetics_source='BurkeH2O2',
+                          kinetics_comment='from a test', t3_status=T3Status.CONVERGED, t3_index=1, rmg_index=5,
+                          created_at_iteration=2, reasons=['sensitivity'], qm_label='r1', rmg_label='H + CH4',
+                          reactant_keys=[1, 2], product_keys=[3, 4], is_pressure_dependent=False)
+
+    def test_reaction_as_dict_nests_metadata_and_writes_none_flat(self, test_species):
+        """Test that no reaction metadata key is top-level and extensions['t3'] holds exactly them."""
+        data = self.make_reaction(test_species).as_dict()
+        assert sorted(set(data) & set(T3_REACTION_METADATA_KEYS)) == []
+        assert sorted(data['extensions']['t3']) == sorted(T3_REACTION_METADATA_KEYS)
+
+    def test_reaction_metadata_block_round_trips(self, test_species):
+        """Test that the extensions block as_dict writes gives back every T3 metadata value in from_dict."""
+        rxn = self.make_reaction(test_species)
+        expected = {key: getattr(rxn, key) for key in T3_REACTION_METADATA_KEYS}
+        written = rxn.as_dict()
+        restored = T3Reaction.from_dict({'reactants': written['reactants'], 'products': written['products'],
+                                         'extensions': written['extensions']})
+        assert {key: getattr(restored, key) for key in T3_REACTION_METADATA_KEYS} == expected
+        assert restored.is_pressure_dependent is False
+
+    def test_reaction_from_dict_flat_and_nested_agree(self):
+        """Test that a flat reaction dict and its nested twin load the same metadata."""
+        flat = {'kinetics_method': 'Library', 'kinetics_source': 'BurkeH2O2', 't3_index': 1,
+                't3_status': 'converged', 'is_pressure_dependent': True,
+                'reactants': ['H', 'CH4'], 'products': ['H2', 'CH3']}
+        nested = {'reactants': ['H', 'CH4'], 'products': ['H2', 'CH3'],
+                  'extensions': {'t3': {key: value for key, value in flat.items()
+                                        if key in T3_REACTION_METADATA_KEYS}}}
+        from_flat = T3Reaction.from_dict(dict(flat))
+        from_nested = T3Reaction.from_dict(nested)
+        for key in T3_REACTION_METADATA_KEYS:
+            assert getattr(from_flat, key) == getattr(from_nested, key), key
+        assert from_nested.kinetics_method == KineticsMethod.LIBRARY
+        assert from_nested.is_pressure_dependent is True
+
+    def test_reaction_from_dict_refuses_flat_and_nested_conflict(self):
+        """Test that a reaction key given flat and nested with different values raises."""
+        conflicting = {'reactants': ['H', 'CH4'], 'products': ['H2', 'CH3'], 't3_index': 1,
+                       'extensions': {'t3': {'t3_index': 2}}}
+        with pytest.raises(ValueError, match="'t3_index' both flat"):
+            T3Reaction.from_dict(conflicting)
+
+    def test_reaction_from_dict_refuses_unknown_t3_key(self):
+        """Test that a name outside T3's reaction metadata keys in extensions['t3'] raises."""
+        unknown = {'reactants': ['H', 'CH4'], 'products': ['H2', 'CH3'],
+                   'extensions': {'t3': {'added_by_a_newer_t3': 1}}}
+        with pytest.raises(ValueError, match='added_by_a_newer_t3'):
+            T3Reaction.from_dict(unknown)
 
     def test_reaction_repr(self, test_species):
         """Test __repr__ method."""
