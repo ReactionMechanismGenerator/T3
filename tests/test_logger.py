@@ -11,6 +11,7 @@ import shutil
 
 import arc
 
+from t3.chem import T3Species, T3Status
 from t3.common import TEST_DATA_BASE_PATH, t3_path
 import t3.logger as logger
 
@@ -192,6 +193,58 @@ def test_log_max_time_reached():
         with open(os.path.join(log_project_directory, 't3.log')) as f:
             lines = f.readlines()
         assert 'Terminating T3 due to time limit.\n' in lines
+    finally:
+        shutil.rmtree(log_project_directory, ignore_errors=True)
+
+
+def capture_log(monkeypatch, logger_object) -> list[str]:
+    """Replace ``logger_object.log`` with a recorder and return the list it appends messages to."""
+    messages = list()
+    monkeypatch.setattr(logger_object, 'log', lambda message, level='info': messages.append(message))
+    return messages
+
+
+def unconverged_species(key: int, status: T3Status, created_at_iteration: int | None = 1) -> T3Species:
+    """Build a minimal T3Species with a given key, status and creation iteration."""
+    return T3Species(label=f's{key}', qm_label=f's{key}', smiles='C', t3_index=key, t3_status=status,
+                     created_at_iteration=created_at_iteration, reasons=['SA observable'])
+
+
+def test_log_unconverged_reports_each_status(monkeypatch):
+    """Test that FAILED, PENDING and SKIPPED entries each print their own status"""
+    try:
+        logger_object = init_logger()
+        messages = capture_log(monkeypatch, logger_object)
+        species_dict = {0: unconverged_species(0, T3Status.FAILED),
+                        1: unconverged_species(1, T3Status.PENDING),
+                        2: unconverged_species(2, T3Status.SKIPPED)}
+        logger_object.log_unconverged_species_and_reactions(species_keys=[0, 1, 2],
+                                                            species_dict=species_dict,
+                                                            reaction_keys=list(),
+                                                            reaction_dict=dict(),
+                                                            iteration=3)
+        lines = {line.split(':')[0]: line for line in messages if line[:1].isdigit()}
+        assert 'status: Failed' in lines['0']
+        assert 'status: Pending' in lines['1']
+        assert 'status: Skipped' in lines['2']
+    finally:
+        shutil.rmtree(log_project_directory, ignore_errors=True)
+
+
+def test_log_unconverged_names_reporting_and_creation_iteration(monkeypatch):
+    """Test that the reported iteration and the creation iteration are printed with distinct labels"""
+    try:
+        logger_object = init_logger()
+        messages = capture_log(monkeypatch, logger_object)
+        logger_object.log_unconverged_species_and_reactions(species_keys=[0],
+                                                            species_dict={0: unconverged_species(0, T3Status.FAILED)},
+                                                            reaction_keys=list(),
+                                                            reaction_dict=dict(),
+                                                            iteration=3)
+        assert '\nThe following species did not converge in iteration 3:' in messages
+        species_line = [line for line in messages if line.startswith('0: ')][0]
+        assert 'created at iteration 1' in species_line
+        assert 'iteration 3' not in species_line
     finally:
         shutil.rmtree(log_project_directory, ignore_errors=True)
 
