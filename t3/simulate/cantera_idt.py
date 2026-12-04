@@ -234,9 +234,16 @@ class CanteraIDT(SimulateAdapter):
         """
         Simulate one reactor at fixed (T, P, X) and return its IDT in seconds.
 
+        Every criterion integrates to ``max_idt``: the IDT is the argmax of a
+        derivative, a global property of the trace, so no stop taken from a
+        partial trace can know it has passed ignition. A point that does not
+        ignite within ``max_idt`` returns ``None`` through ``compute_idt``.
+
         The optional ``apparatus`` and ``return_time_history`` arguments serve
         versioned experimental points. When omitted, this method follows the
         existing adapter/subclass reactor and global IDT-criterion behavior.
+        With ``return_time_history=True`` the full trace is returned instead of
+        an IDT, with the initial state prepended at ``t = 0``.
         """
         if not math.isfinite(max_idt):
             raise ValueError(f'max_idt must be a finite integration horizon, got {max_idt!r}')
@@ -253,22 +260,10 @@ class CanteraIDT(SimulateAdapter):
             # Versioned extrapolated criteria define their baseline at the
             # exact initial state, before the first integrator step.
             time_history.append(reactor.thermo.state, t=0.0)
-        t_, counter = 0.0, 0
-        use_radical_early_exit = (not return_time_history
-                                  and self.idt_criterion != 'max_dTdt'
-                                  and self.radical_label is not None)
+        t_ = 0.0
         while t_ < max_idt:
             t_ = net.step()
             time_history.append(reactor.thermo.state, t=t_)
-            if use_radical_early_exit and counter % 100 == 0:
-                concentrations = np.asarray(time_history.X[:, time_history.species_index(self.radical_label)],
-                                            dtype=np.float64)
-                max_c_idx = int(np.argmax(concentrations))
-                if (concentrations[max_c_idx] > concentrations[-1] * 1.2
-                        and len(concentrations) > max_c_idx * 1.1
-                        and time_history.t[-1] > time_history.t[max_c_idx] * 1.2):
-                    break
-            counter += 1
         if return_time_history:
             return time_history
         radical = self.radical_label
