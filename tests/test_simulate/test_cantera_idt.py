@@ -10,6 +10,7 @@ import math
 import os
 import shutil
 import tempfile
+from unittest.mock import patch
 
 import cantera as ct
 import pytest
@@ -1102,6 +1103,94 @@ def test_adjoint_sa_max_radical_dt_uses_prescan():
     assert prescan_calls[0] is not None, '_prescan_radical returned None'
     assert prescan_calls[0] != 'temperature', \
         'Adjoint SA should use a radical species, not temperature, for max_radical_dt'
+
+
+def _ch4_phi1_adapter(criterion: str, temperatures: list[float]):
+    """Build an adjoint-SA adapter on the reduced CH4 model (iteration 4), 10 bar, phi = 1, one reactor per T."""
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.iteration = 4
+    t3.set_paths()
+    t3.rmg['reactors'] = [{'type': 'gas batch constant T P', 'T': T, 'P': 10, 'termination_rate_ratio': 0.01}
+                          for T in temperatures]
+    t3.rmg['species'] = [{'label': 'methane', 'smiles': 'C', 'concentration': 0, 'role': 'fuel',
+                          'equivalence_ratios': [1.0]},
+                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
+                         {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
+    t3.t3['sensitivity']['idt_criterion'] = criterion
+    t3.t3['sensitivity']['idt_sa_method'] = 'adjoint'
+    t3.t3['sensitivity']['save_sa_yaml'] = False
+    return _make_idt_adapter(t3)
+
+
+def _run_adjoint_sa_with_spy(ct_adapter):
+    """Run the real adjoint SA, recording what each real ``_simulate_idt_adjoint_sa`` call returned."""
+    original = ct_adapter._simulate_idt_adjoint_sa
+    returned = dict()
+
+    def spy(**kwargs):
+        result = original(**kwargs)
+        returned[(kwargs['r'], kwargs['t'])] = result
+        return result
+
+    with patch.object(ct_adapter, '_simulate_idt_adjoint_sa', side_effect=spy):
+        top_sa = ct_adapter.get_sa_coefficients()
+    return returned, top_sa
+
+
+def _sa_entries_at(sa_dict: dict, r: int, T: float) -> list:
+    """Return every (token, phi, P) under which ``sa_dict`` holds an entry for reactor ``r`` at ``T``."""
+    return [(token, phi, P) for token in ('kinetics', 'thermo')
+            for phi, p_data in sa_dict[token]['IDT'].get(r, {}).items()
+            for P, t_data in p_data.items() if T in t_data]
+
+
+def test_adjoint_sa_skips_point_the_shared_detection_voids(caplog):
+    """
+    At 800 K, 10 bar, phi = 1 on the reduced CH4 model, ``max_radical_dt`` selects O2(2), which never grows.
+    The production path voids the point by the growth clause. The adjoint SA path used to report the
+    first sample time (1.1095359569543538e-11 s) with 29 kinetic and 8 thermo coefficients there.
+    It now shares the production detection, so the point must be skipped: no crash (the call returns),
+    no silent zero (no entry at all under 800 K, neither real nor zero coefficients), and one log line.
+    """
+    ct_adapter = _ch4_phi1_adapter('max_radical_dt', [800.0])
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        returned, top_sa = _run_adjoint_sa_with_spy(ct_adapter)
+
+    # The production path voids this point; the adjoint path must reach the same verdict.
+    assert ct_adapter.reactor_idt_dict[0][1.0][10.0][800.0] is None
+    assert returned[(0, 800.0)] == (None, dict(), dict())
+    # Intended skip, not a silent zero: no entry under 800 K in the full or the top-X dict.
+    assert _sa_entries_at(ct_adapter.idt_sa_dict, 0, 800.0) == []
+    assert _sa_entries_at(top_sa, 0, 800.0) == []
+    skipped = [rec for rec in caplog.records if 'point skipped' in rec.getMessage()]
+    assert len(skipped) == 1
+    assert 'T=800.0 K' in skipped[0].getMessage()
+
+
+def test_adjoint_sa_reports_coefficients_where_ignition_is_detected(caplog):
+    """
+    Control for the skip test: under ``max_dOHdt``, 800 K does not ignite within the horizon and 1600 K does.
+    The same consumer must skip 800 K with one log line and write non-zero coefficients under 1600 K, so an
+    absent entry means a skip and a present entry carries real sensitivities. Production and adjoint SA must
+    agree on which of the two points ignited.
+    """
+    ct_adapter = _ch4_phi1_adapter('max_dOHdt', [800.0, 1600.0])
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        returned, top_sa = _run_adjoint_sa_with_spy(ct_adapter)
+
+    assert ct_adapter.reactor_idt_dict[0][1.0][10.0][800.0] is None
+    assert returned[(0, 800.0)] == (None, dict(), dict())
+    assert _sa_entries_at(top_sa, 0, 800.0) == []
+
+    production_idt = ct_adapter.reactor_idt_dict[1][1.0][10.0][1600.0]
+    adjoint_idt, kinetics_sa, thermo_sa = returned[(1, 1600.0)]
+    assert production_idt is not None and adjoint_idt is not None
+    assert abs(adjoint_idt - production_idt) <= 1e-3 * production_idt
+    assert len(kinetics_sa) > 0 and all(v != 0 for v in kinetics_sa.values())
+    assert sorted(_sa_entries_at(top_sa, 1, 1600.0)) == [('kinetics', 1.0, 10.0), ('thermo', 1.0, 10.0)]
+    assert any(v != 0 for v in top_sa['kinetics']['IDT'][1][1.0][10.0][1600.0].values())
+    skipped = [rec.getMessage() for rec in caplog.records if 'point skipped' in rec.getMessage()]
+    assert len(skipped) == 1 and 'T=800.0 K' in skipped[0]
 
 
 def teardown_module():

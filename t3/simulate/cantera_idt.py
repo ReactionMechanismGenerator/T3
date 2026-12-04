@@ -596,9 +596,16 @@ class CanteraIDT(SimulateAdapter):
                 extracted at each time step. If ``None``, determined automatically
                 from ``self.idt_criterion`` and ``self.radical_label``.
 
+        The ignition sample is located by :func:`find_idt_index`, the same detection
+        (with the same guards) that :func:`compute_idt` applies on the production path,
+        so this path cannot report an ignition that the production path voids.
+
         Returns:
             (idt, kinetics_sa, thermo_sa) where kinetics_sa and thermo_sa are dicts
-            mapping parameter index to SA coefficient at t=IDT.
+            mapping parameter index to SA coefficient at t=IDT. When no ignition is
+            detected (fewer than two samples, or any guard of :func:`find_idt_index`
+            voids the point), returns ``(None, {}, {})``: no coefficient is reported,
+            neither a real one nor a zero. The caller skips such a point.
         """
         model = ct.Solution(infile=infile)
         model.TPX = t, p * 1e5, x
@@ -645,36 +652,17 @@ class CanteraIDT(SimulateAdapter):
         if len(time_history.t) < 2:
             return None, dict(), dict()
 
-        # Determine IDT index
-        times = time_history.t
-        if self.idt_criterion == 'max_dTdt':
-            T_data = time_history.T
-            dt = np.diff(times)
-            dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-            dTdt = np.diff(T_data) / dt
-            idt_idx = int(np.argmax(dTdt))
-            if idt_idx > len(times) - 10 or times[idt_idx] < 1e-12:
-                return None, dict(), dict()
-            if T_data[idt_idx] - T_data[0] < 50:
-                return None, dict(), dict()
-        else:
+        radical = None
+        if self.idt_criterion != 'max_dTdt':
             # For max_radical_dt, find best radical first
             radical = self.radical_label
             if self.idt_criterion == 'max_radical_dt':
                 radical = self._find_best_radical(time_history) or radical
-            if radical is None:
-                return None, dict(), dict()
-            conc = np.asarray(time_history.X[:, time_history.species_index(radical)], dtype=np.float64)
-            if all(c == 0 for c in conc):
-                return None, dict(), dict()
-            dt = np.diff(times)
-            dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-            dc_dt = np.diff(conc) / dt
-            idt_idx = int(np.argmax(dc_dt))
-            if idt_idx > len(times) - 10 or times[idt_idx] < 1e-12:
-                return None, dict(), dict()
+        idt_idx = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
+        if idt_idx is None:
+            return None, dict(), dict()
 
-        idt = float(times[idt_idx])
+        idt = float(time_history.t[idt_idx])
         sa_at_idt = sa_history[idt_idx]
 
         kinetics_sa: dict[int, float] = dict()
@@ -692,6 +680,13 @@ class CanteraIDT(SimulateAdapter):
         """
         Run adjoint (Cantera built-in) IDT sensitivity analysis. A single simulation per
         condition extracts dln[observable]/dln[k_i] at t=IDT.
+
+        A working point where no ignition is detected (``_simulate_idt_adjoint_sa``
+        returns ``None``) is skipped with one info log line: it gets no entry under its
+        temperature, rather than an entry of zero coefficients. This matches the
+        brute-force path, where :func:`compute_idt_sa` skips a point whose nominal IDT
+        is ``None``. Stopping instead would void SA for every other point of the reactor
+        because one point (typically a low temperature) did not ignite within the horizon.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -744,6 +739,8 @@ class CanteraIDT(SimulateAdapter):
                     sa_observable=sa_observable,
                 )
                 if idt is None:
+                    py_logger.info(f'Adjoint SA: no ignition detected for reactor {r} at T={T} K, '
+                                   f'P={P} bar, phi={phi}; point skipped')
                     continue
 
                 for token, sa_data in [('kinetics', kin_sa), ('thermo', thermo_sa)]:
@@ -1251,6 +1248,76 @@ def worker(task: tuple,
             os.remove(perturbed_model_path)
 
 
+def find_idt_index(time_history: ct.SolutionArray,
+                   radical_label: str | None = None,
+                   criterion: str = 'max_dOHdt',
+                   warn_on_radical_floor: bool = True,
+                   ) -> int | None:
+    """
+    Locate the ignition sample of a trace, or report that the trace did not ignite.
+
+    This is the single IDT detection of the module: :func:`compute_idt` (the production
+    path, whose result brute-force SA also reads) and the forward/adjoint SA path both
+    call it, so every path applies the same guards to the same trace.
+
+    Args:
+        time_history (ct.SolutionArray): The trace, with a ``t`` extra column.
+        radical_label (str, optional): The species watched by the radical criteria.
+        criterion (str): ``'max_dTdt'``; any other value is treated as a radical
+            criterion (``'max_dOHdt'``, ``'max_radical_dt'``).
+        warn_on_radical_floor (bool): Whether a trace refused only by
+            ``MIN_RADICAL_PEAK_MOLE_FRACTION`` logs a warning carrying the peak and the
+            floor. A very dilute mixture can truly ignite below the floor, so that
+            ``None`` must not be silent; brute-force SA reruns pass ``False``.
+
+    Returns:
+        int | None: The index of the ignition sample in ``time_history``, or ``None``
+        when a guard voids the point:
+
+        - ``max_dTdt``: fewer than two samples; the steepest rise falls within the last
+          10 samples (late index) or before 1e-12 s; or the temperature at that sample
+          is under 50 K above the initial one.
+        - radical criteria: no radical label; an all-zero trace; the steepest rise falls
+          within the last 10 samples (late index) or before 1e-12 s; the peak is
+          under 100 times the first sample (growth clause); or the peak mole fraction
+          is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor).
+    """
+    times = time_history.t
+    if criterion == 'max_dTdt':
+        T_data = time_history.T
+        if len(T_data) < 2:
+            return None
+        dt = np.diff(times)
+        dt = np.where(dt == 0, np.finfo(float).tiny, dt)
+        dTdt = np.diff(T_data) / dt
+        idt_index = int(np.argmax(dTdt))
+        if idt_index > len(times) - 10 or float(times[idt_index]) < 1e-12:
+            return None
+        if T_data[idt_index] - T_data[0] < 50:  # less than 50K rise → no real ignition
+            return None
+        return idt_index
+
+    if radical_label is None:
+        return None
+    concentration = np.asarray(time_history.X[:, time_history.species_index(radical_label)], dtype=np.float64)
+    if all(c == 0 for c in concentration):
+        return None
+    dt = np.diff(times)
+    dt = np.where(dt == 0, np.finfo(float).tiny, dt)
+    dc_dt = np.diff(concentration) / dt
+    idt_index = int(np.argmax(dc_dt))
+    peak = float(max(concentration))
+    if idt_index > len(times) - 10 or float(times[idt_index]) < 1e-12 or peak < concentration[0] * 100:
+        return None
+    if peak < MIN_RADICAL_PEAK_MOLE_FRACTION:
+        if warn_on_radical_floor:
+            py_logger.warning(f'No ignition reported: {radical_label} peaks at mole fraction {peak:.3g}, below the '
+                              f'radical floor MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}. '
+                              f'A very dilute mixture can ignite with a smaller radical pool.')
+        return None
+    return idt_index
+
+
 def compute_idt(time_history: ct.SolutionArray,
                 radical_label: str | None = None,
                 criterion: str = 'max_dOHdt',
@@ -1262,13 +1329,9 @@ def compute_idt(time_history: ct.SolutionArray,
     Find the IDT using the specified criterion. Returns ``None`` if the trajectory
     looks degenerate (no real ignition).
 
-    For the radical criteria, a trace is no ignition when the radical's peak mole
-    fraction stays below ``MIN_RADICAL_PEAK_MOLE_FRACTION`` or below 100 times its
-    first sample, or when the d[X]/dt peak falls in the last 10 samples.
-    When ``MIN_RADICAL_PEAK_MOLE_FRACTION`` is the only clause that refuses the
-    trace, a warning carrying the peak and the floor is logged unless
-    ``warn_on_radical_floor`` is ``False``: a very dilute mixture can truly
-    ignite below the floor, so that ``None`` must not be silent.
+    The detection itself, with all its guards, is :func:`find_idt_index`; this
+    function converts the index to a time and optionally plots the trace.
+    ``warn_on_radical_floor`` is passed to it.
 
     Criteria:
         - ``max_dOHdt``: time of maximum d[OH]/dt; falls back to d[H]/dt
@@ -1281,22 +1344,15 @@ def compute_idt(time_history: ct.SolutionArray,
         figs_path = os.path.join(figs_path, 'IDTs')
         os.makedirs(figs_path, exist_ok=True)
     times = time_history.t
+    idt_index = find_idt_index(time_history, radical_label=radical_label, criterion=criterion,
+                               warn_on_radical_floor=warn_on_radical_floor)
+    if idt_index is None:
+        return None
+    idt = float(times[idt_index])
 
     if criterion == 'max_dTdt':
-        T_data = time_history.T
-        if len(T_data) < 2:
-            return None
-        dt = np.diff(times)
-        dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-        dTdt = np.diff(T_data) / dt
-        idt_index = int(np.argmax(dTdt))
-        idt = float(times[idt_index])
-        if idt_index > len(times) - 10 or idt < 1e-12:
-            return None
-        T_rise = T_data[idt_index] - T_data[0]
-        if T_rise < 50:  # less than 50K rise → no real ignition
-            return None
         if figs_path is not None and fig_name is not None:
+            T_data = time_history.T
             fig, ax = plt.subplots()
             try:
                 ax.plot(times, T_data)
@@ -1314,27 +1370,10 @@ def compute_idt(time_history: ct.SolutionArray,
         return idt
 
     # max_dOHdt or max_radical_dt: use radical concentration
-    if radical_label is None:
-        return None
-    concentration = np.asarray(time_history.X[:, time_history.species_index(radical_label)], dtype=np.float64)
-    if all(c == 0 for c in concentration):
-        return None
-    dt = np.diff(times)
-    dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-    dc_dt = np.diff(concentration) / dt
-    idt_index_dc_dt = int(np.argmax(dc_dt))
-    idt_index_c = int(np.argmax(concentration))
-    idt = float(times[idt_index_dc_dt])
-    peak = float(max(concentration))
-    if idt_index_dc_dt > len(times) - 10 or idt < 1e-12 or peak < concentration[0] * 100:
-        return None
-    if peak < MIN_RADICAL_PEAK_MOLE_FRACTION:
-        if warn_on_radical_floor:
-            py_logger.warning(f'No ignition reported: {radical_label} peaks at mole fraction {peak:.3g}, below the '
-                              f'radical floor MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}. '
-                              f'A very dilute mixture can ignite with a smaller radical pool.')
-        return None
     if figs_path is not None and fig_name is not None:
+        concentration = np.asarray(time_history.X[:, time_history.species_index(radical_label)], dtype=np.float64)
+        idt_index_dc_dt = idt_index
+        idt_index_c = int(np.argmax(concentration))
         fig, ax = plt.subplots()
         try:
             ax.plot(times, concentration)
