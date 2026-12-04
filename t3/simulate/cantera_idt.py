@@ -278,9 +278,7 @@ class CanteraIDT(SimulateAdapter):
             time_history.append(reactor.thermo.state, t=t_)
         if return_time_history:
             return time_history
-        radical = self.radical_label
-        if self.idt_criterion == 'max_radical_dt':
-            radical = self._find_best_radical(time_history) or radical
+        radical = self._select_idt_radical(time_history)
         return compute_idt(time_history=time_history,
                            radical_label=radical,
                            criterion=self.idt_criterion,
@@ -333,6 +331,28 @@ class CanteraIDT(SimulateAdapter):
             return oh or h
         # max_radical_dt: defer to simulation-time selection, but set a default fallback
         return oh or h
+
+    def _select_idt_radical(self, time_history: ct.SolutionArray) -> str | None:
+        """
+        Return the species the IDT criterion watches on this trace.
+
+        - ``max_dTdt``: ``None`` (not radical-based).
+        - ``max_dOHdt``: the init-time label from :meth:`determine_radical_label`.
+        - ``max_radical_dt``: the species :meth:`_find_best_radical` selects on
+          ``time_history``, falling back to the init-time label if it selects none.
+
+        The production path (:meth:`simulate_idt_for_a_point`) and the
+        forward/adjoint SA path (:meth:`_simulate_idt_adjoint_sa`) both call this,
+        so they hand the shared detection the same species.
+
+        Args:
+            time_history (ct.SolutionArray): The full trace.
+        """
+        if self.idt_criterion == 'max_dTdt':
+            return None
+        if self.idt_criterion == 'max_radical_dt':
+            return self._find_best_radical(time_history) or self.radical_label
+        return self.radical_label
 
     def _find_best_radical(self, time_history: ct.SolutionArray) -> str | None:
         """
@@ -652,12 +672,7 @@ class CanteraIDT(SimulateAdapter):
         if len(time_history.t) < 2:
             return None, dict(), dict()
 
-        radical = None
-        if self.idt_criterion != 'max_dTdt':
-            # For max_radical_dt, find best radical first
-            radical = self.radical_label
-            if self.idt_criterion == 'max_radical_dt':
-                radical = self._find_best_radical(time_history) or radical
+        radical = self._select_idt_radical(time_history)
         idt_idx = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
         if idt_idx is None:
             return None, dict(), dict()

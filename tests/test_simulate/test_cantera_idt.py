@@ -20,6 +20,7 @@ from arc.common import almost_equal_lists, read_yaml_file
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import almost_equal, run_minimal
+import t3.simulate.cantera_idt as cantera_idt_module
 from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
                                      calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
@@ -1191,6 +1192,30 @@ def test_adjoint_sa_reports_coefficients_where_ignition_is_detected(caplog):
     assert any(v != 0 for v in top_sa['kinetics']['IDT'][1][1.0][10.0][1600.0].values())
     skipped = [rec.getMessage() for rec in caplog.records if 'point skipped' in rec.getMessage()]
     assert len(skipped) == 1 and 'T=800.0 K' in skipped[0]
+
+
+def test_production_and_adjoint_sa_watch_the_same_species():
+    """
+    Under ``max_radical_dt`` the production path and the forward/adjoint SA path select the watched species
+    through one method, so both hand the shared detection the same label at the same point.
+    """
+    ct_adapter = _ch4_phi1_adapter('max_radical_dt', [1600.0])
+    phis, combos = ct_adapter.get_concentration_combinations()
+    point = dict(r=0, t=1600.0, p=10.0, x=combos[phis.index(1.0)], phi=1.0,
+                 infile=ct_adapter.paths['cantera annotated'])
+    original_find_idt_index = cantera_idt_module.find_idt_index
+    labels = list()
+
+    def spy_find_idt_index(time_history, radical_label=None, **kwargs):
+        labels.append(radical_label)
+        return original_find_idt_index(time_history, radical_label=radical_label, **kwargs)
+
+    with patch('t3.simulate.cantera_idt.find_idt_index', side_effect=spy_find_idt_index):
+        ct_adapter.simulate_idt_for_a_point(save_fig=False, **point)
+        ct_adapter._simulate_idt_adjoint_sa(**point)
+
+    assert len(labels) == 2
+    assert labels[0] is not None and labels[0] == labels[1]
 
 
 def teardown_module():
