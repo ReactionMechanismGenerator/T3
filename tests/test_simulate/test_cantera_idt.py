@@ -24,9 +24,11 @@ import t3.simulate.cantera_idt as cantera_idt_module
 from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
                                      calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
-                                     get_h298, get_pressure_from_cantera, get_t_and_p_lists, get_top_sa_coefficients,
-                                     MIN_RADICAL_PEAK_MOLE_FRACTION, perturb_enthalpy,
-                                     perturb_reaction_rate_coefficient, plot_idt_vs_temperature, worker)
+                                     get_atomic_number, get_electron_count, get_h298, get_pressure_from_cantera,
+                                     get_t_and_p_lists, get_top_sa_coefficients, MIN_RADICAL_PEAK_MOLE_FRACTION,
+                                     perturb_enthalpy, perturb_reaction_rate_coefficient, plot_idt_vs_temperature,
+                                     worker)
+from t3.simulate.cantera_rcm import CanteraRCM
 from t3.utils.fix_cantera import fix_cantera
 
 
@@ -251,7 +253,12 @@ IGNITING_POINTS = {'ch4_25': 24, 'ch4_band': 20, 'c7_cut': 4}
 MAX_APPARENT_EA_KCAL = 100.0
 
 
-def _idt_grid_adapter(iteration: int, fuel: tuple[str, str], t_range: list[float]) -> CanteraIDT:
+def _idt_grid_adapter(iteration: int,
+                      fuel: tuple[str, str],
+                      t_range: list[float],
+                      criterion: str = 'max_dOHdt',
+                      adapter_class: type = CanteraIDT,
+                      ) -> CanteraIDT:
     """
     Build a CanteraIDT adapter for one of T3's test models with a fuel/O2/N2 mixture at phi = 1 and 10 bar.
 
@@ -259,6 +266,8 @@ def _idt_grid_adapter(iteration: int, fuel: tuple[str, str], t_range: list[float
         iteration (int): The test-data iteration whose Cantera model is used.
         fuel (tuple[str, str]): The fuel label and SMILES.
         t_range (list[float]): The reactor's [T_min, T_max] in K.
+        criterion (str): The IDT criterion the adapter uses.
+        adapter_class (type): ``CanteraIDT`` or a subclass of it, such as ``CanteraRCM``.
 
     Returns:
         CanteraIDT: The adapter, with ``rmg['reactors'][0]`` holding the reactor spec.
@@ -273,25 +282,31 @@ def _idt_grid_adapter(iteration: int, fuel: tuple[str, str], t_range: list[float
                           'equivalence_ratios': [1.0]},
                          {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
-    return _make_idt_adapter(t3)
+    t3.t3['sensitivity']['idt_criterion'] = criterion
+    return adapter_class(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger,
+                         atol=t3.rmg['model']['atol'], rtol=t3.rmg['model']['rtol'])
 
 
 @functools.lru_cache(maxsize=None)
-def _production_and_full_horizon_idts(grid: str) -> tuple[tuple[float, float | None, float | None], ...]:
+def _production_and_full_horizon_idts(grid: str,
+                                      criterion: str = 'max_dOHdt',
+                                      ) -> tuple[tuple[float, float | None, float | None, str | None], ...]:
     """
     Compute, for every point of an ``IDT_GRIDS`` grid, the IDT the production path reports and the IDT
     ``compute_idt`` finds over the full-horizon trace (``return_time_history=True``, run to ``max_idt``).
 
-    Cached per grid so the identity gate and the tripwires share one set of simulations.
+    Cached per (grid, criterion) so the identity gate and the tripwires share one set of simulations.
 
     Args:
         grid (str): A key of ``IDT_GRIDS``.
+        criterion (str): The IDT criterion, ``'max_dOHdt'`` or ``'max_radical_dt'``.
 
     Returns:
-        tuple: ``(T, production IDT, full-horizon IDT)`` per point, in grid order.
+        tuple: ``(T, production IDT, full-horizon IDT, watched species)`` per point, in grid order. The watched
+        species is the one the criterion selects on the full-horizon trace.
     """
     iteration, fuel, t_range, num_t_points, keep = IDT_GRIDS[grid]
-    adapter = _idt_grid_adapter(iteration, fuel, t_range)
+    adapter = _idt_grid_adapter(iteration, fuel, t_range, criterion=criterion)
     phis, concentration_combinations = adapter.get_concentration_combinations()
     t_list, p_list = get_t_and_p_lists(adapter.rmg['reactors'][0], num_t_points=num_t_points)
     if keep is not None:
@@ -302,9 +317,10 @@ def _production_and_full_horizon_idts(grid: str) -> tuple[tuple[float, float | N
     for t in t_list:
         production = adapter.simulate_idt_for_a_point(t=t, **point)
         time_history = adapter.simulate_idt_for_a_point(t=t, return_time_history=True, **point)
-        full_horizon = compute_idt(time_history=time_history, radical_label=adapter.radical_label,
+        watched = adapter._select_idt_radical(time_history)
+        full_horizon = compute_idt(time_history=time_history, radical_label=watched,
                                    criterion=adapter.idt_criterion)
-        rows.append((t, production, full_horizon))
+        rows.append((t, production, full_horizon, watched))
     return tuple(rows)
 
 
@@ -315,14 +331,48 @@ def test_production_idt_equals_full_horizon_idt(grid):
     full-horizon trace of the same criterion: nothing may cut the trace short of ``max_idt``.
     """
     rows = _production_and_full_horizon_idts(grid)
-    assert sum(full is not None for _, _, full in rows) == IGNITING_POINTS[grid]
-    mismatches = [(t, production, full) for t, production, full in rows if production != full]
+    assert sum(full is not None for _, _, full, _ in rows) == IGNITING_POINTS[grid]
+    mismatches = [(t, production, full) for t, production, full, _ in rows if production != full]
     assert mismatches == []
+
+
+@pytest.mark.parametrize('grid', sorted(IDT_GRIDS))
+def test_max_radical_dt_production_idt_equals_full_horizon_idt(grid):
+    """
+    The identity gate for ``max_radical_dt``: the production IDT equals the full-horizon IDT, exactly.
+
+    The count comes first and is the part that can fail: while the criterion selected O2 (the oxidiser) it
+    returned ``None`` at every point, and ``None == None`` would pass the identity check vacuously. It must
+    return a value at every point where ``max_dOHdt`` ignites, and every pick on these grids is an OH species.
+    """
+    rows = _production_and_full_horizon_idts(grid, criterion='max_radical_dt')
+    assert sum(production is not None for _, production, _, _ in rows) == IGNITING_POINTS[grid]
+    mismatches = [(t, production, full) for t, production, full, _ in rows if production != full]
+    assert mismatches == []
+    assert {watched.split('(')[0] for _, production, _, watched in rows if production is not None} == {'OH'}
+
+
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_radical_dt'])
+def test_rcm_production_idt_equals_full_horizon_idt(criterion):
+    """
+    ``CanteraRCM`` overrides only the reactor, so it inherits the criterion and the detection; one igniting
+    point of the reduced CH4 model must report the full-horizon IDT exactly under either radical criterion.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [1200, 1200], criterion=criterion, adapter_class=CanteraRCM)
+    phis, concentration_combinations = adapter.get_concentration_combinations()
+    point = dict(r=0, t=1200.0, p=10.0, x=concentration_combinations[0], phi=phis[0],
+                 infile=adapter.paths['cantera annotated'], save_fig=False)
+    production = adapter.simulate_idt_for_a_point(**point)
+    time_history = adapter.simulate_idt_for_a_point(return_time_history=True, **point)
+    full_horizon = compute_idt(time_history=time_history, radical_label=adapter._select_idt_radical(time_history),
+                               criterion=criterion)
+    assert production is not None
+    assert production == full_horizon
 
 
 def test_non_igniting_point_terminates_and_returns_none():
     """The 800 K point of the reduced CH4 grid never ignites within ``max_idt``: it must still end and report None."""
-    t, production, full = _production_and_full_horizon_idts('ch4_25')[0]
+    t, production, full, _ = _production_and_full_horizon_idts('ch4_25')[0]
     assert t == 800.0
     assert production is None and full is None
 
@@ -333,7 +383,7 @@ def test_tripwire_idt_monotonic_in_t_methane(grid):
     Tripwire: the CH4 IDT falls as T rises across the shipped grids (no NTC region for this model).
     It caught the truncated IDTs on these grids; it does not fire on them today.
     """
-    idts = [production for _, production, _ in _production_and_full_horizon_idts(grid) if production is not None]
+    idts = [production for _, production, _, _ in _production_and_full_horizon_idts(grid) if production is not None]
     assert len(idts) == IGNITING_POINTS[grid]
     rises = [(a, b) for a, b in zip(idts, idts[1:]) if b >= a]
     assert rises == []
@@ -348,7 +398,8 @@ def test_tripwire_no_idt_jump_between_neighbouring_points(grid):
     as on C7H16. It does not fire on the shipped grids today.
     """
     gas_constant_kcal = ct.gas_constant / 4184e3
-    points = [(t, production) for t, production, _ in _production_and_full_horizon_idts(grid) if production is not None]
+    points = [(t, production) for t, production, _, _ in _production_and_full_horizon_idts(grid)
+              if production is not None]
     assert len(points) == IGNITING_POINTS[grid]
     jumps = list()
     for (t_1, idt_1), (t_2, idt_2) in zip(points, points[1:]):
@@ -423,6 +474,48 @@ def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
         shutil.rmtree(work_dir, ignore_errors=True)
     assert idt_dict[0][1.0][10.0][780.0] is None
     assert _radical_floor_warnings(caplog) == []
+
+
+def test_get_atomic_number():
+    """Cantera resolves standard labels (Ni as nickel, D as deuterium); the map covers only what Cantera rejects."""
+    standard = ('H', 'C', 'N', 'O', 'Ar', 'He', 'Si', 'D')
+    assert [get_atomic_number(label) for label in standard] == [1, 6, 7, 8, 18, 2, 14, 1]
+    assert [get_atomic_number(label) for label in ('T', 'Ci', 'Oi', 'X')] == [1, 6, 8, 0]
+    for label in ('Ni', 'Q', 'Ni15'):
+        with pytest.raises(ValueError):
+            get_atomic_number(label)
+
+
+def test_get_electron_count():
+    """``Σ Z × stoichiometry − charge``: odd for OH, H and CH3, even for O2, atomic O, CH2 and H2O."""
+    def species(composition: dict, charge: float = 0.0) -> ct.Species:
+        return ct.Species('s', composition, charge=charge)
+    counts = {name: get_electron_count(species(composition)) for name, composition in
+              [('OH', {'O': 1, 'H': 1}), ('H', {'H': 1}), ('CH3', {'C': 1, 'H': 3}), ('O2', {'O': 2}),
+               ('O', {'O': 1}), ('CH2', {'C': 1, 'H': 2}), ('H2O', {'H': 2, 'O': 1}), ('OD', {'O': 1, 'D': 1})]}
+    assert counts == {'OH': 9, 'H': 1, 'CH3': 9, 'O2': 16, 'O': 8, 'CH2': 8, 'H2O': 10, 'OD': 9}
+    assert get_electron_count(species({'H': 3, 'O': 1}, charge=1.0)) == 10  # H3O+
+    with pytest.raises(ValueError):
+        get_electron_count(species({'Ni': 1, 'H': 1}))
+
+
+def test_find_best_radical_skips_even_electron_species():
+    """
+    R1 keeps odd-electron species only: on a reduced CH4 trace at 1600 K, where O2 peaks above the pick, the
+    pick is the non-inert odd-electron species with the highest peak, and it is OH.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000], criterion='max_radical_dt')
+    phis, concentration_combinations = adapter.get_concentration_combinations()
+    time_history = adapter.simulate_idt_for_a_point(r=0, t=1600.0, p=10.0, x=concentration_combinations[0],
+                                                    phi=phis[0], infile=adapter.paths['cantera annotated'],
+                                                    save_fig=False, return_time_history=True)
+    pick = adapter._find_best_radical(time_history)
+    peaks = {spc.name: float(time_history.X[:, i].max()) for i, spc in enumerate(adapter.model.species())}
+    odd = [name for name in peaks if get_electron_count(adapter.model.species(name)) % 2 == 1
+           and adapter.model.species_index(name) not in adapter.inert_index_list]
+    assert peaks['O2(2)'] > peaks[pick]
+    assert pick == max(odd, key=lambda name: peaks[name])
+    assert pick.split('(')[0] == 'OH'
 
 
 def test_get_concentration_combinations():
@@ -1147,11 +1240,13 @@ def _sa_entries_at(sa_dict: dict, r: int, T: float) -> list:
 
 def test_adjoint_sa_skips_point_the_shared_detection_voids(caplog):
     """
-    At 800 K, 10 bar, phi = 1 on the reduced CH4 model, ``max_radical_dt`` selects O2(2), which never grows.
-    The production path voids the point by the growth clause. The adjoint SA path used to report the
-    first sample time (1.1095359569543538e-11 s) with 29 kinetic and 8 thermo coefficients there.
-    It now shares the production detection, so the point must be skipped: no crash (the call returns),
-    no silent zero (no entry at all under 800 K, neither real nor zero coefficients), and one log line.
+    At 800 K, 10 bar, phi = 1 on the reduced CH4 model, the point does not ignite within the horizon.
+    Before R1, ``max_radical_dt`` selected O2(2), which never grows: the production path voided the point by the
+    growth clause, while the adjoint SA path reported the first sample time (1.1095359569543538e-11 s) with 29
+    kinetic and 8 thermo coefficients. Under R1 the pick is CH3OO(26), whose d[X]/dt peaks in the last 10
+    samples, so the late-index clause voids it. Either way the adjoint path shares the production detection, so
+    the point must be skipped: no crash (the call returns), no silent zero (no entry at all under 800 K, neither
+    real nor zero coefficients), and one log line.
     """
     ct_adapter = _ch4_phi1_adapter('max_radical_dt', [800.0])
     with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):

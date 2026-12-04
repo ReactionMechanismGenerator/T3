@@ -36,6 +36,16 @@ DELTA_K = 0.05  # *(1 + 5%) rate-coefficient perturbation for kinetics brute-for
 # Smallest peak mole fraction of the watched radical that counts as a radical pool (0.1 ppm). Below it the
 # radical is initiation residue, not an ignition; a fuel diluted to 0.02 % still ignites with ~1 ppm OH.
 MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
+# Atomic numbers of element labels RMG mechanisms may declare and that Cantera's Element() rejects (T, Ci, Oi, X),
+# plus D, which Cantera 3.2 resolves as deuterium. get_atomic_number() asks Cantera first and reads this map only
+# for a label Cantera rejects; any other rejected label raises. Tripwire: no species composition in T3's test
+# data uses a mapped label (only Ar, C, H, He, N, Ne and O appear), so the map does not fire on anything shipped
+# here. It exists so an isotope- or site-labelled mechanism gets a defined electron count, not a CanteraError.
+NONSTANDARD_ELEMENT_ATOMIC_NUMBERS = {'D': 1, 'T': 1, 'Ci': 6, 'Oi': 8, 'X': 0}
+# Refused rather than resolved: Cantera reads 'Ni' as nickel (Z = 28), while a mechanism naming isotopic nitrogen
+# in the Ci/Oi style would mean Z = 7. The readings differ in parity, so either guess could silently move a
+# species into or out of the odd-electron filter of max_radical_dt. No test mechanism declares 'Ni'.
+AMBIGUOUS_ELEMENT_LABELS = ('Ni',)
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 P_UNIT_CONVERSION = {'bar': 1, 'atm': 1.01325, 'Pa': 1e-5}
 
@@ -356,18 +366,49 @@ class CanteraIDT(SimulateAdapter):
 
     def _find_best_radical(self, time_history: ct.SolutionArray) -> str | None:
         """
-        Scan all species in the simulation history and return the label of the
-        radical with the highest peak concentration. Candidates are non-inert
-        species with ≤3 heavy atoms (C, N, O, S).
+        Return the species ``max_radical_dt`` watches on this trace, by the rule named R1.
+
+        R1: among candidates that are non-inert and have at most 3 heavy atoms, keep
+        those with an odd electron count (``Σ Z(element) × stoichiometry − charge``,
+        see :func:`get_electron_count`) and return the one with the highest peak mole
+        fraction. Returns ``None`` if no species survives the filter.
+
+        What R1 is not:
+
+        - **Not a spin test.** An odd electron count implies an open shell, but not
+          the converse: atomic O and triplet CH2 have even electron counts and are
+          excluded, though both are radicals. The filter keeps the oxidiser (O2, 16
+          electrons) and closed-shell products out of the ranking; it does not test
+          multiplicity.
+        - **Not a new criterion.** ``max_dOHdt`` does not call this method.
+        - **Not a heuristic to tune.** No weighting, no tie-break beyond peak mole
+          fraction, no threshold constant.
+
+        Measured limit: on the methane and heptane grids in T3's test data, R1 picks
+        an OH species at every igniting point. On the ammonia grid the pick follows
+        the mixture: ``NO`` at an equivalence ratio of 0.5, where NO outpeaks OH, and
+        ``OH`` at 1.0. Where the pick is ``NO``, ``max_radical_dt`` and the default
+        ``max_dOHdt`` report different delays (1500 K, 1 bar: 1.9026 ms against
+        1.9034 ms).
+
+        Args:
+            time_history (ct.SolutionArray): The full trace.
+
+        Raises:
+            ValueError: If a candidate's composition holds an element label that
+                :func:`get_atomic_number` cannot resolve.
         """
         best_label, best_peak = None, 0.0
+        mole_fractions = time_history.X  # Read once: each X access copies the whole history.
         for i, spc in enumerate(self.model.species()):
             if i in self.inert_index_list:
                 continue
             heavy = sum(v for el, v in spc.composition.items() if el not in ('H', 'He', 'Ar', 'Ne', 'Kr', 'Xe'))
             if heavy > 3:
                 continue
-            conc = np.asarray(time_history.X[:, time_history.species_index(spc.name)], dtype=np.float64)
+            if get_electron_count(spc) % 2 == 0:
+                continue
+            conc = np.asarray(mole_fractions[:, time_history.species_index(spc.name)], dtype=np.float64)
             peak = float(np.max(conc))
             if peak > best_peak:
                 best_peak = peak
@@ -1261,6 +1302,48 @@ def worker(task: tuple,
     finally:
         if os.path.exists(perturbed_model_path):
             os.remove(perturbed_model_path)
+
+
+def get_atomic_number(label: str) -> int:
+    """
+    Return the atomic number an element label in a species composition stands for.
+
+    Cantera's element table is asked first. Only a label Cantera rejects is read from
+    ``NONSTANDARD_ELEMENT_ATOMIC_NUMBERS``; anything else it rejects raises rather than
+    being guessed (a trailing ``i`` is not a safe isotope marker: ``Si`` is silicon).
+    A label in ``AMBIGUOUS_ELEMENT_LABELS`` raises before Cantera is asked.
+
+    Args:
+        label (str): The element label, as in ``ct.Species.composition``.
+
+    Raises:
+        ValueError: If the label is ambiguous or cannot be resolved.
+    """
+    if label in AMBIGUOUS_ELEMENT_LABELS:
+        raise ValueError(f'Element label {label!r} is ambiguous: Cantera reads it as nickel (Z = 28), while a '
+                         f'mechanism may mean isotopic nitrogen (Z = 7). Cannot count electrons.')
+    try:
+        return ct.Element(label).atomic_number
+    except ct.CanteraError:
+        if label in NONSTANDARD_ELEMENT_ATOMIC_NUMBERS:
+            return NONSTANDARD_ELEMENT_ATOMIC_NUMBERS[label]
+        raise ValueError(f'Cannot resolve element label {label!r} to an atomic number: Cantera rejects it and '
+                         f'NONSTANDARD_ELEMENT_ATOMIC_NUMBERS does not map it.') from None
+
+
+def get_electron_count(species: ct.Species) -> int:
+    """
+    Return a species' electron count, ``Σ Z(element) × stoichiometry − charge``.
+
+    Args:
+        species (ct.Species): The species.
+
+    Raises:
+        ValueError: If an element label in its composition cannot be resolved
+            (see :func:`get_atomic_number`).
+    """
+    electrons = sum(get_atomic_number(label) * count for label, count in species.composition.items())
+    return round(electrons - species.charge)
 
 
 def find_idt_index(time_history: ct.SolutionArray,
