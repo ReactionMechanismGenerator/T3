@@ -5,6 +5,7 @@ t3 tests test_cantera_idt module
 """
 
 import functools
+import logging
 import math
 import os
 import shutil
@@ -22,8 +23,8 @@ from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arr
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
                                      calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
                                      get_h298, get_pressure_from_cantera, get_t_and_p_lists, get_top_sa_coefficients,
-                                     perturb_enthalpy, perturb_reaction_rate_coefficient,
-                                     plot_idt_vs_temperature)
+                                     MIN_RADICAL_PEAK_MOLE_FRACTION, perturb_enthalpy,
+                                     perturb_reaction_rate_coefficient, plot_idt_vs_temperature, worker)
 from t3.utils.fix_cantera import fix_cantera
 
 
@@ -353,6 +354,73 @@ def test_tripwire_no_idt_jump_between_neighbouring_points(grid):
         if abs(apparent_ea) > MAX_APPARENT_EA_KCAL:
             jumps.append((t_1, t_2, idt_1, idt_2, apparent_ea))
     assert jumps == []
+
+
+def test_compute_idt_radical_floor():
+    """
+    A radical that never leaves the noise floor is not an ignition, even when its d[X]/dt peaks early enough
+    to pass the horizon clause; a weak ignition in a dilute mixture still is.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    _, concentration_combinations = adapter.get_concentration_combinations()
+    point = dict(r=0, p=10.0, phi=1.0, infile=adapter.paths['cantera annotated'], save_fig=False)
+    # Stoichiometric CH4/air at 780 K: no temperature rise within max_idt, OH peaks near 1.5e-11.
+    assert adapter.simulate_idt_for_a_point(t=780.0, x=concentration_combinations[0], **point) is None
+    # Stoichiometric CH4/O2 at 0.2 % and 0.02 % in N2: ignitions with a 21 K and a 2 K rise, OH peaks near 1e-6.
+    for t, reactive_fraction in [(1200.0, 2e-3), (1400.0, 2e-4)]:
+        dilute = {'methane(1)': reactive_fraction / 3, 'O2(2)': 2 * reactive_fraction / 3, 'N2': 1 - reactive_fraction}
+        assert adapter.simulate_idt_for_a_point(t=t, x=dilute, **point) is not None
+
+
+def _radical_floor_warnings(caplog) -> list[logging.LogRecord]:
+    """Return the WARNING records ``t3.simulate.cantera_idt`` emitted, selected by ``levelno``."""
+    return [record for record in caplog.records
+            if record.name == 't3.simulate.cantera_idt' and record.levelno == logging.WARNING]
+
+
+def test_radical_floor_refusal_warns_on_the_production_path(caplog):
+    """
+    When the radical floor is the only clause that refuses an ignition, the production path logs one warning
+    per point carrying the peak and the floor, so a real ignition of a very dilute mixture is not lost in silence.
+    ``save_fig=False`` here shows the warning does not hang on the figure flag.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['reactors'][0]['T'] = 780.0
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        idt_dict = adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False)
+    assert idt_dict[0][1.0][10.0][780.0] is None
+    warnings = _radical_floor_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert f'MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}' in message
+    peak = float(message.split('peaks at mole fraction ')[1].split(',')[0])
+    assert 100 * 1.65352e-25 < peak < MIN_RADICAL_PEAK_MOLE_FRACTION
+
+
+def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
+    """
+    The brute-force SA worker reruns the whole grid once per species and per reaction, so the same refusal must
+    not warn there: the 780 K point that warns on the production path emits no warning through ``worker``.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['reactors'][0]['T'] = 780.0
+    work_dir = tempfile.mkdtemp()
+    try:
+        with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+            idt_dict = worker(task=('kinetics', 0),
+                              model_path=adapter.paths['cantera annotated'],
+                              work_dir=work_dir,
+                              t3=adapter.t3,
+                              paths=adapter.paths,
+                              rmg=adapter.rmg,
+                              logger=adapter.logger,
+                              atol=adapter.atol,
+                              rtol=adapter.rtol,
+                              )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    assert idt_dict[0][1.0][10.0][780.0] is None
+    assert _radical_floor_warnings(caplog) == []
 
 
 def test_get_concentration_combinations():
