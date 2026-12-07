@@ -13,6 +13,7 @@ import tempfile
 from unittest.mock import patch
 
 import cantera as ct
+import numpy as np
 import pytest
 import yaml
 
@@ -21,13 +22,13 @@ from arc.common import almost_equal_lists, read_yaml_file
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import almost_equal, run_minimal
 import t3.simulate.cantera_idt as cantera_idt_module
-from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arrhenius_rate_coefficient,
-                                     calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
-                                     calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
-                                     get_atomic_number, get_electron_count, get_h298, get_pressure_from_cantera,
-                                     get_t_and_p_lists, get_top_sa_coefficients, MIN_RADICAL_PEAK_MOLE_FRACTION,
-                                     perturb_enthalpy, perturb_reaction_rate_coefficient, plot_idt_vs_temperature,
-                                     worker)
+from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal,
+                                     calculate_arrhenius_rate_coefficient, calculate_troe_rate_coefficient,
+                                     calculate_chebyshev_rate_coefficient, calculate_plog_rate_coefficient,
+                                     compute_idt, compute_idt_sa, find_idt_index, get_Ea_units, get_atomic_number,
+                                     get_electron_count, get_h298, get_pressure_from_cantera, get_t_and_p_lists,
+                                     get_top_sa_coefficients, MIN_RADICAL_PEAK_MOLE_FRACTION, perturb_enthalpy,
+                                     perturb_reaction_rate_coefficient, plot_idt_vs_temperature, worker)
 from t3.simulate.cantera_rcm import CanteraRCM
 from t3.utils.fix_cantera import fix_cantera
 
@@ -407,6 +408,120 @@ def test_tripwire_no_idt_jump_between_neighbouring_points(grid):
         if abs(apparent_ea) > MAX_APPARENT_EA_KCAL:
             jumps.append((t_1, t_2, idt_1, idt_2, apparent_ea))
     assert jumps == []
+
+
+@functools.lru_cache(maxsize=None)
+def _grid_production_traces(grid: str) -> tuple[CanteraIDT, tuple[tuple[float, ct.SolutionArray], ...]]:
+    """
+    Return an adapter and the production trace of every point of an ``IDT_GRIDS`` grid: the full-horizon trace
+    without the ``t = 0`` row that ``return_time_history=True`` prepends, so the same samples the production
+    path hands the detection. The trace is criterion-independent; the caller sets ``adapter.idt_criterion``.
+
+    Args:
+        grid (str): A key of ``IDT_GRIDS``.
+    """
+    iteration, fuel, t_range, num_t_points, keep = IDT_GRIDS[grid]
+    adapter = _idt_grid_adapter(iteration, fuel, t_range)
+    phis, concentration_combinations = adapter.get_concentration_combinations()
+    t_list, p_list = get_t_and_p_lists(adapter.rmg['reactors'][0], num_t_points=num_t_points)
+    if keep is not None:
+        t_list = [t_list[i] for i in keep]
+    point = dict(r=0, p=p_list[0], x=concentration_combinations[0], phi=phis[0],
+                 infile=adapter.paths['cantera annotated'], save_fig=False)
+    return adapter, tuple((t, adapter.simulate_idt_for_a_point(t=t, return_time_history=True, **point)[1:])
+                          for t in t_list)
+
+
+def _independent_verdict(time_history: ct.SolutionArray, label: str | None, criterion: str) -> tuple:
+    """
+    Read every refusal clause of the detection independently of ``find_idt_index`` and return
+    ``(index or None, first clause that fires or None, horizon_ended)``, the clauses in the order the module
+    documents them. It is the step-1 probe of the refusals plan, kept as the detection record's regression test.
+    """
+    times, temperatures = np.asarray(time_history.t), np.asarray(time_history.T)
+    if len(times) < 2:
+        return None, Refusal.FEW_SAMPLES, False
+    step = np.where(np.diff(times) == 0, np.finfo(float).tiny, np.diff(times))
+    t_index = int(np.argmax(np.diff(temperatures) / step))
+    horizon_ended = bool(t_index > len(times) - 10 and temperatures[-1] > temperatures[0])
+    if criterion == 'max_dTdt':
+        clauses = [(Refusal.LATE_INDEX, t_index > len(times) - 10),
+                   (Refusal.BEFORE_1E_12_S, times[t_index] < 1e-12),
+                   (Refusal.SMALL_RISE, temperatures[t_index] - temperatures[0] < 50)]
+        index = t_index
+    elif label is None:
+        return None, Refusal.NO_RADICAL_LABEL, horizon_ended
+    else:
+        c = np.asarray(time_history.X[:, time_history.species_index(label)], dtype=np.float64)
+        if not np.any(c):
+            return None, Refusal.ALL_ZERO, horizon_ended
+        index = int(np.argmax(np.diff(c) / step))
+        clauses = [(Refusal.LATE_INDEX, index > len(times) - 10),
+                   (Refusal.BEFORE_1E_12_S, times[index] < 1e-12),
+                   (Refusal.NO_GROWTH, c.max() < 100 * c[0]),
+                   (Refusal.BELOW_RADICAL_FLOOR, c.max() < MIN_RADICAL_PEAK_MOLE_FRACTION)]
+    fired = [refusal for refusal, holds in clauses if holds]
+    return (None, fired[0], horizon_ended) if fired else (index, None, horizon_ended)
+
+
+# The only refusals on the shipped grids, measured: ch4_25's 800 K point, voided by the late index under every
+# criterion. Every other point of the three grids ignites under all three criteria.
+GRID_REFUSALS = {'ch4_25': {(800.0, criterion): Refusal.LATE_INDEX
+                            for criterion in ('max_dOHdt', 'max_radical_dt', 'max_dTdt')},
+                 'ch4_band': dict(),
+                 'c7_cut': dict()}
+
+
+@pytest.mark.parametrize('grid', sorted(IDT_GRIDS))
+def test_detection_matches_an_independent_reading_of_each_clause(grid):
+    """
+    At every point of the shipped grids and under every criterion, the detection record agrees with an
+    independent reading of each clause: same index, same refusal (the first clause that fires), same
+    ``horizon_ended``. The refused set is asserted first, so an empty grid cannot pass.
+    """
+    adapter, traces = _grid_production_traces(grid)
+    refused, mismatches = dict(), list()
+    for t, time_history in traces:
+        for criterion in ('max_dOHdt', 'max_radical_dt', 'max_dTdt'):
+            adapter.idt_criterion = criterion
+            label = adapter._select_idt_radical(time_history)
+            detection = find_idt_index(time_history, radical_label=label, criterion=criterion)
+            expected = _independent_verdict(time_history, label, criterion)
+            if detection.refusal is not None:
+                refused[(t, criterion)] = detection.refusal
+            if (detection.index, detection.refusal, detection.horizon_ended) != expected or detection.watched != label:
+                mismatches.append((t, criterion, detection, expected))
+    assert refused == GRID_REFUSALS[grid]
+    assert mismatches == []
+
+
+def _one_sample_trace() -> ct.SolutionArray:
+    """A one-sample trace of the reduced CH4 model whose OH mole fraction is not zero."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [1200, 1200])
+    model = ct.Solution(infile=adapter.paths['cantera annotated'])
+    model.TPX = 1200.0, 10e5, {'methane(1)': 0.095, 'O2(2)': 0.19, 'N2': 0.714, 'OH(6)': 1e-3}
+    time_history = ct.SolutionArray(model, extra='t')
+    time_history.append(model.state, t=1e-6)
+    return time_history
+
+
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_radical_dt', 'max_dTdt'])
+def test_one_sample_trace_is_refused_by_the_two_sample_clause(criterion):
+    """
+    The two-sample clause sits at the top of the detection and covers every criterion: a one-sample trace under a
+    radical criterion is refused as ``FEW_SAMPLES``, where it used to reach ``np.argmax`` of an empty array.
+    """
+    detection = find_idt_index(_one_sample_trace(), radical_label='OH(6)', criterion=criterion)
+    assert detection == Detection(index=None, refusal=Refusal.FEW_SAMPLES, horizon_ended=False,
+                                  watched=None if criterion == 'max_dTdt' else 'OH(6)', peak=None)
+
+
+def test_detection_holds_an_index_or_a_refusal():
+    """A ``Detection`` carries exactly one of an index and a refusal."""
+    with pytest.raises(ValueError):
+        Detection(index=None, refusal=None, horizon_ended=False, watched=None, peak=None)
+    with pytest.raises(ValueError):
+        Detection(index=3, refusal=Refusal.LATE_INDEX, horizon_ended=False, watched=None, peak=None)
 
 
 def test_compute_idt_radical_floor():
@@ -1254,7 +1369,8 @@ def test_adjoint_sa_skips_point_the_shared_detection_voids(caplog):
 
     # The production path voids this point; the adjoint path must reach the same verdict.
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][800.0] is None
-    assert returned[(0, 800.0)] == (None, dict(), dict())
+    assert returned[(0, 800.0)][:3] == (None, dict(), dict())
+    assert returned[(0, 800.0)][3].refusal is Refusal.LATE_INDEX
     # Intended skip, not a silent zero: no entry under 800 K in the full or the top-X dict.
     assert _sa_entries_at(ct_adapter.idt_sa_dict, 0, 800.0) == []
     assert _sa_entries_at(top_sa, 0, 800.0) == []
@@ -1275,11 +1391,12 @@ def test_adjoint_sa_reports_coefficients_where_ignition_is_detected(caplog):
         returned, top_sa = _run_adjoint_sa_with_spy(ct_adapter)
 
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][800.0] is None
-    assert returned[(0, 800.0)] == (None, dict(), dict())
+    assert returned[(0, 800.0)][:3] == (None, dict(), dict())
     assert _sa_entries_at(top_sa, 0, 800.0) == []
 
     production_idt = ct_adapter.reactor_idt_dict[1][1.0][10.0][1600.0]
-    adjoint_idt, kinetics_sa, thermo_sa = returned[(1, 1600.0)]
+    adjoint_idt, kinetics_sa, thermo_sa, detection = returned[(1, 1600.0)]
+    assert detection.refusal is None and detection.index is not None
     assert production_idt is not None and adjoint_idt is not None
     assert abs(adjoint_idt - production_idt) <= 1e-3 * production_idt
     assert len(kinetics_sa) > 0 and all(v != 0 for v in kinetics_sa.values())
