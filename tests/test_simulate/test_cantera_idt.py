@@ -23,13 +23,14 @@ from arc.common import almost_equal_lists, read_yaml_file
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import almost_equal, run_minimal
 import t3.simulate.cantera_idt as cantera_idt_module
-from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal,
+from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal, WorkerResult,
                                      calculate_arrhenius_rate_coefficient, calculate_troe_rate_coefficient,
                                      calculate_chebyshev_rate_coefficient, calculate_plog_rate_coefficient,
                                      compute_idt, compute_idt_sa, find_idt_index, get_Ea_units, get_atomic_number,
                                      get_electron_count, get_h298, get_pressure_from_cantera, get_t_and_p_lists,
                                      get_top_sa_coefficients, MIN_RADICAL_PEAK_MOLE_FRACTION, perturb_enthalpy,
-                                     perturb_reaction_rate_coefficient, plot_idt_vs_temperature, worker)
+                                     perturb_reaction_rate_coefficient, plot_idt_vs_temperature,
+                                     summarize_brute_force_sa, worker)
 from t3.simulate.cantera_rcm import CanteraRCM
 from t3.utils.fix_cantera import fix_cantera
 
@@ -616,13 +617,14 @@ def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
     """
     The brute-force SA worker reruns the whole grid once per species and per reaction, so the same refusal must
     not warn there: the 780 K point that warns on the production path emits no warning through ``worker``.
+    The refusal travels back as data instead, with the clause and ``horizon_ended``.
     """
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
     adapter.rmg['reactors'][0]['T'] = 780.0
     work_dir = tempfile.mkdtemp()
     try:
         with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
-            idt_dict = worker(task=('kinetics', 0),
+            result = worker(task=('kinetics', 0),
                               model_path=adapter.paths['cantera annotated'],
                               work_dir=work_dir,
                               t3=adapter.t3,
@@ -634,7 +636,9 @@ def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
                               )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-    assert idt_dict[0][1.0][10.0][780.0] is None
+    assert result.perturbed is True
+    assert result.idt[0][1.0][10.0][780.0] is None
+    assert result.refusals == {(0, 1.0, 10.0, 780.0): (Refusal.BELOW_RADICAL_FLOOR, True)}
     assert _radical_floor_warnings(caplog) == []
 
 
@@ -1505,7 +1509,8 @@ def teardown_module():
 class _RecordingExecutor:
     """
     A stand-in for ``ProcessPoolExecutor`` that runs nothing: it records the keyword arguments of every
-    ``submit`` and returns a finished future holding an empty result (the sandbox refuses the real pool's socket).
+    ``submit`` and returns a finished future holding an unperturbed result (the sandbox refuses the real pool's
+    socket).
     """
     submits: list[dict] = list()
 
@@ -1521,7 +1526,7 @@ class _RecordingExecutor:
     def submit(self, fn, *args, **kwargs):
         _RecordingExecutor.submits.append(kwargs)
         future = cf.Future()
-        future.set_result(dict())
+        future.set_result(WorkerResult(idt=dict(), refusals=dict(), perturbed=False))
         return future
 
 
@@ -1565,3 +1570,97 @@ def test_sensitivity_max_idt_defaults_to_one_second():
     assert adapter.max_idt == 1.0
     _, detections = adapter.detect_idt_for_all_reactors(save_fig=False)
     assert detections[(0, 1.0, 10.0, 800.0)].horizon_ended is True
+
+
+def _sa_warnings(caplog) -> list[str]:
+    """Return the messages of the WARNING records ``t3.simulate.cantera_idt`` emitted."""
+    return [record.getMessage() for record in _radical_floor_warnings(caplog)]
+
+
+def test_compute_idt_sa_reports_dropped_and_unperturbed_coefficients(caplog):
+    """
+    Two igniting points and two kinetics tasks: task 0's perturbed trace at 1100 K was refused (late index, horizon
+    ended), and task 1 could not be perturbed. ``dropped`` must hold all three misses with their reasons, and the
+    tally must count 1 reported, 1 dropped and 2 unperturbed, which sum to 2 tasks x 2 points. With 3 of 4
+    coefficients missing, the reliability warning fires.
+    """
+    reactor_idt_dict = {0: {1.0: {10.0: {1000.0: 1.0, 1100.0: 0.5, 1200.0: None}}}}
+    perturbed = {'thermo': {'IDT': dict()},
+                 'kinetics': {'IDT': {0: {0: {1.0: {10.0: {1000.0: 1.1, 1100.0: None, 1200.0: None}}}}, 1: dict()}}}
+    late = (Refusal.LATE_INDEX, True)
+    refusals = {'thermo': dict(), 'kinetics': {0: {(0, 1.0, 10.0, 1100.0): late, (0, 1.0, 10.0, 1200.0): late},
+                                               1: dict()}}
+    nominal = {(0, 1.0, 10.0, 1200.0): Detection(index=None, refusal=Refusal.LATE_INDEX, horizon_ended=True,
+                                                 watched='OH(6)', peak=1e-10)}
+    dropped = dict()
+    sa = compute_idt_sa(reactor_idt_dict, perturbed, delta_k=0.05, refusals=refusals, dropped=dropped)
+    assert len(dropped) == 2
+    assert dropped == {(0, 1.0, 10.0, 1000.0): [('kinetics', 1, 'unperturbed')],
+                       (0, 1.0, 10.0, 1100.0): [('kinetics', 0, late), ('kinetics', 1, 'unperturbed')]}
+    assert sa['kinetics']['IDT'][0][1.0][10.0][1000.0] == pytest.approx({0: 2.0})
+
+    tasks = {'total': 2, 'returned': 2, 'failed': 0, 'retried': 0, 'unperturbed': 1}
+    report = summarize_brute_force_sa(sa, dropped, reactor_idt_dict, nominal, tasks, max_idt=1.0)
+    assert report['coefficients'] == {'reported': 1, 'dropped': 1, 'unperturbed': 2}
+    assert sum(report['coefficients'].values()) == tasks['returned'] * 2
+    assert report['points_without_nominal_idt'] == [{'reactor': 0, 'phi': 1.0, 'P': 10.0, 'T': 1200.0,
+                                                     'refusal': Refusal.LATE_INDEX.value, 'horizon_ended': True}]
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        cantera_idt_module.log_brute_force_sa_report(report)
+    messages = [record.getMessage() for record in caplog.records]
+    assert 'SA completed: 2/2 tasks returned (0 failed, 0 retried, 1 unperturbed).' in messages
+    assert any(m.startswith('SA coefficients: 1 reported, 1 dropped, 2 unperturbed; 1 of 3 points') for m in messages)
+    warnings = _sa_warnings(caplog)
+    assert len(warnings) == 2
+    assert 'T=1100.0 K' in warnings[0] and '1 of 2 coefficients dropped' in warnings[0]
+    assert 'raise sensitivity.max_idt' in warnings[0]
+    assert 'SA results may be unreliable' in warnings[1] and '3/4' in warnings[1]
+
+
+def test_brute_force_sa_writes_its_report(caplog):
+    """
+    The brute-force path end to end, with the pool replaced by an in-process executor and the worker by a stub
+    (the real pool needs a socket the sandbox refuses): 800 K has no nominal IDT (horizon ended), and at 1600 K
+    kinetics task 0 is refused and thermo task 0 is unperturbed. The report file holds the tally, and the tally
+    is consistent: reported + dropped + unperturbed = tasks returned x igniting points. Under 10 % missing, no
+    reliability warning.
+    """
+    adapter = _ch4_phi1_adapter('max_dOHdt', [800.0, 1600.0], idt_sa_method='brute_force', save_sa_yaml=True)
+    adapter.simulate()
+    nominal = adapter.reactor_idt_dict
+    # A later production grid run at another horizon (800 K ignites at 2 s) must not replace the nominal reasons.
+    adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False, max_idt=2.0)
+
+    def stub_worker(task, *args, **kwargs):
+        if task == ('thermo', 0):
+            return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
+        idt = {r: {phi: {p: {t: None if (task == ('kinetics', 0) and t == 1600.0) or idt is None else idt * 1.01
+                             for t, idt in p_data.items()} for p, p_data in phi_data.items()}
+                   for phi, phi_data in r_data.items()} for r, r_data in nominal.items()}
+        refusals = {(0, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}
+        if task == ('kinetics', 0):
+            refusals[(1, 1.0, 10.0, 1600.0)] = (Refusal.HORIZON_ENDED, True)
+        return WorkerResult(idt=idt, refusals=refusals, perturbed=True)
+
+    class _InProcessExecutor(_RecordingExecutor):
+        def submit(self, fn, *args, **kwargs):
+            future = cf.Future()
+            future.set_result(fn(*args, **kwargs))
+            return future
+
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InProcessExecutor), \
+            patch('t3.simulate.cantera_idt.worker', stub_worker), \
+            caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        adapter._get_sa_coefficients_brute_force()
+    report = read_yaml_file(adapter.paths['SA IDT report'])
+    n_tasks = adapter.num_ct_species + adapter.num_ct_reactions
+    assert report['tasks'] == {'total': n_tasks, 'returned': n_tasks, 'failed': 0, 'retried': 0, 'unperturbed': 1}
+    assert report['coefficients'] == {'reported': n_tasks - 2, 'dropped': 1, 'unperturbed': 1}
+    assert sum(report['coefficients'].values()) == report['tasks']['returned'] * 1
+    assert report['points_without_nominal_idt'] == [{'reactor': 0, 'phi': 1.0, 'P': 10.0, 'T': 800.0,
+                                                     'refusal': Refusal.LATE_INDEX.value, 'horizon_ended': True}]
+    assert report['dropped_by_point'] == [{'reactor': 1, 'phi': 1.0, 'P': 10.0, 'T': 1600.0, 'dropped': 1,
+                                           'unperturbed': 1, 'of': n_tasks,
+                                           'reasons': {Refusal.HORIZON_ENDED.value: 1}, 'horizon_ended': 1}]
+    warnings = [m for m in _sa_warnings(caplog) if 'Brute-force SA' in m or 'unreliable' in m]
+    assert len(warnings) == 1 and 'T=1600.0 K' in warnings[0]

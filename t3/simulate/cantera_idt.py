@@ -35,6 +35,8 @@ py_logger = logging.getLogger(__name__)
 
 DELTA_H = 0.1  # +/- 0.1 kJ/mol enthalpy perturbation for thermo brute-force SA (default, overridable via schema)
 DELTA_K = 0.05  # *(1 + 5%) rate-coefficient perturbation for kinetics brute-force SA (default, overridable via schema)
+# Brute-force SA is flagged unreliable above this share of failed tasks, and above this share of missing coefficients.
+SA_UNRELIABLE_FRACTION = 0.1
 # Smallest peak mole fraction of the watched radical that counts as a radical pool (0.1 ppm). Below it the
 # radical is initiation residue, not an ignition; a fuel diluted to 0.02 % still ignites with ~1 ppm OH.
 MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
@@ -104,6 +106,22 @@ class Detection:
                              f'refusal={self.refusal!r}.')
 
 
+@dataclass(frozen=True)
+class WorkerResult:
+    """
+    What one brute-force SA task returns from its worker process: the perturbed IDTs, and what was refused and why.
+    It crosses the process boundary as the return value, so no log record has to.
+
+    Attributes:
+        idt (dict): The perturbed model's ``reactor_idt_dict[r][φ][P][T]``; empty when ``perturbed`` is False.
+        refusals (dict): ``(r, φ, P, T) -> (Refusal, horizon_ended)`` for every point the detection refused.
+        perturbed (bool): Whether the parameter could be perturbed at all; False means no point was simulated.
+    """
+    idt: dict
+    refusals: dict
+    perturbed: bool
+
+
 class CanteraIDT(SimulateAdapter):
     """
     CanteraIDT is a SimulateAdapter that runs ignition-delay-time (IDT) simulations
@@ -160,6 +178,8 @@ class CanteraIDT(SimulateAdapter):
         self.species_names_without_indices: list[str] = list()
         self.idt_sa_dict: dict = dict()
         self.experimental_smiles_lookup: dict[str, str | None] = dict()
+        # The detection of every point of the nominal run (simulate()), keyed by (r, φ, P, T).
+        self.detections: dict[tuple, Detection] = dict()
 
         sensitivity = self.t3.get('sensitivity', {})
         self.idt_criterion = sensitivity.get('idt_criterion', 'max_dOHdt')
@@ -202,13 +222,17 @@ class CanteraIDT(SimulateAdapter):
         """
         if self.logger is not None:
             self.logger.info('Running a simulation using CanteraIDT...')
-        self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt)
+        detections: dict[tuple, Detection] = dict()
+        self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
+                                                                   detections=detections)
+        self.detections = detections
 
     def simulate_idt_for_all_reactors(self,
                                       save_yaml: bool = True,
                                       save_fig: bool = True,
                                       energy: str = 'on',
                                       max_idt: float | None = None,
+                                      detections: dict | None = None,
                                       ) -> dict:
         """
         Simulate every (reactor, T, P, φ) working point and return a nested IDT dictionary.
@@ -229,15 +253,20 @@ class CanteraIDT(SimulateAdapter):
             energy (str): Cantera reactor energy mode (``'on' / 'off' / 'off after ignition'``).
             max_idt (float, optional): Hard upper bound on simulation time, seconds; ``sensitivity.max_idt``
                 (:attr:`max_idt`) when omitted.
+            detections (dict, optional): Filled, when given, with each point's :class:`Detection` keyed by
+                ``(r, φ, P, T)``. :meth:`simulate` passes it so that the nominal IDTs and their detections are
+                set together.
 
         Returns:
             dict: ``reactor_idt_dict[r][φ][P][T] = idt_seconds`` (or ``None`` on failure).
         """
         max_idt = self._horizon(max_idt)
-        reactor_idt_dict, detections = self.detect_idt_for_all_reactors(save_fig=save_fig, energy=energy,
-                                                                        max_idt=max_idt)
-        for (r, phi, P, T), detection in detections.items():
+        reactor_idt_dict, point_detections = self.detect_idt_for_all_reactors(save_fig=save_fig, energy=energy,
+                                                                              max_idt=max_idt)
+        for (r, phi, P, T), detection in point_detections.items():
             report_detection(detection, point=f'reactor {r}, T={T} K, P={P} bar, phi={phi}', max_idt=max_idt)
+        if detections is not None:
+            detections.update(point_detections)
         if save_yaml:
             os.makedirs(self.paths['figs'], exist_ok=True)
             save_yaml_file(os.path.join(self.paths['figs'], 'idt_dict.yaml'), reactor_idt_dict)
@@ -692,12 +721,14 @@ class CanteraIDT(SimulateAdapter):
             py_logger.info('Adaptive perturbation sizing enabled')
 
         sa_dict: dict[str, dict[str, dict]] = {'thermo': {'IDT': dict()}, 'kinetics': {'IDT': dict()}}
+        # sa_refusals[token][index][(r, φ, P, T)] = (Refusal, horizon_ended), stored with sa_dict's entry.
+        sa_refusals: dict[str, dict[int, dict]] = {'thermo': dict(), 'kinetics': dict()}
         tasks = ([('thermo', i) for i in range(self.num_ct_species)]
                  + [('kinetics', i) for i in range(self.num_ct_reactions)])
         os.makedirs(self.paths['SA'], exist_ok=True)
 
         total_tasks = len(tasks)
-        succeeded, failed, retried = 0, 0, 0
+        succeeded, failed, retried, unperturbed = 0, 0, 0, 0
         # Actual perturbation magnitude applied per (kind, index) task, so the SA
         # normalization matches the perturbation even when it varies (adaptive
         # per-species sizing, or a halved delta on retry).
@@ -741,8 +772,11 @@ class CanteraIDT(SimulateAdapter):
             for future in cf.as_completed(future_to_task):
                 task, task_delta_h, task_delta_k = future_to_task[future]
                 try:
-                    sa_dict[task[0]]['IDT'][task[1]] = future.result()
+                    result = future.result()
+                    sa_dict[task[0]]['IDT'][task[1]] = result.idt
+                    sa_refusals[task[0]][task[1]] = result.refusals
                     succeeded += 1
+                    unperturbed += not result.perturbed
                     task_deltas[task] = task_delta_h if task[0] == 'thermo' else task_delta_k
                 except Exception as e:
                     py_logger.warning(f"Task {task} failed: {e}. Scheduling retry with halved perturbation.")
@@ -760,8 +794,11 @@ class CanteraIDT(SimulateAdapter):
             for future in cf.as_completed(retry_future_to_task):
                 task, retry_delta_h, retry_delta_k = retry_future_to_task[future]
                 try:
-                    sa_dict[task[0]]['IDT'][task[1]] = future.result()
+                    result = future.result()
+                    sa_dict[task[0]]['IDT'][task[1]] = result.idt
+                    sa_refusals[task[0]][task[1]] = result.refusals
                     succeeded += 1
+                    unperturbed += not result.perturbed
                     task_deltas[task] = retry_delta_h if task[0] == 'thermo' else retry_delta_k
                 except Exception as e2:
                     failed += 1
@@ -769,24 +806,35 @@ class CanteraIDT(SimulateAdapter):
                         self.logger.error(f"Task {task} permanently failed after retry:\n{e2}\n"
                                           f"{traceback.format_exc()}")
 
-        py_logger.info(f"SA completed: {succeeded}/{total_tasks} succeeded "
-                       f"({failed} failed, {retried} retried)")
-        if total_tasks > 0 and failed / total_tasks > 0.1:
-            py_logger.warning(f"SA results may be unreliable (>10% failures: "
+        if total_tasks > 0 and failed / total_tasks > SA_UNRELIABLE_FRACTION:
+            py_logger.warning(f"SA results may be unreliable (>{SA_UNRELIABLE_FRACTION:.0%} failures: "
                               f"{failed}/{total_tasks} = {100 * failed / total_tasks:.1f}%)")
 
+        dropped: dict = dict()
         idt_sa_dict_all = compute_idt_sa(reactor_idt_dict=self.reactor_idt_dict,
                                          perturbed_idt_dict=sa_dict,
                                          delta_h=delta_h,
                                          delta_k=delta_k,
                                          task_deltas=task_deltas,
+                                         refusals=sa_refusals,
+                                         dropped=dropped,
                                          )
+        report = summarize_brute_force_sa(idt_sa_dict=idt_sa_dict_all,
+                                          dropped=dropped,
+                                          reactor_idt_dict=self.reactor_idt_dict,
+                                          nominal_detections=self.detections,
+                                          tasks={'total': total_tasks, 'returned': succeeded, 'failed': failed,
+                                                 'retried': retried, 'unperturbed': unperturbed},
+                                          max_idt=self.max_idt,
+                                          )
+        log_brute_force_sa_report(report)
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict_all,
                                                    top_species=top_SA_species,
                                                    top_reactions=top_SA_reactions)
         if save_yaml:
             save_yaml_file(path=self.paths['SA IDT dict'], content=idt_sa_dict_all)
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
+            save_yaml_file(path=self.paths['SA IDT report'], content=report)
         return self.idt_sa_dict
 
     def _simulate_idt_adjoint_sa(self,
@@ -1412,11 +1460,13 @@ def worker(task: tuple,
            rtol: float = 1e-8,
            sa_atol: float = 1e-6,
            sa_rtol: float = 1e-4,
-           ) -> dict:
+           ) -> WorkerResult:
     """
     Worker function (must be picklable for ProcessPoolExecutor) that perturbs a single
     parameter, builds a temporary CanteraIDT adapter against the perturbed model, and
-    returns the IDT dictionary for that perturbation.
+    returns the IDT dictionary for that perturbation with the refusal of every point
+    the detection voided, as a :class:`WorkerResult`. It logs no detection: it reruns
+    the whole grid once per parameter, and the parent tallies the refusals once per run.
 
     The integration tolerances are passed through so the perturbed run uses the same
     ``atol``/``rtol`` as the baseline run; otherwise the finite-difference SA
@@ -1447,8 +1497,12 @@ def worker(task: tuple,
             new_paths = {**paths, 'cantera annotated': perturbed_model_path}
             ct_idt_adapter = CanteraIDT(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
                                         atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
-            return ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on', max_idt=max_idt)[0]
-        return dict()
+            idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
+                                                                              max_idt=max_idt)
+            refusals = {key: (detection.refusal, detection.horizon_ended)
+                        for key, detection in detections.items() if detection.refusal is not None}
+            return WorkerResult(idt=idt_dict, refusals=refusals, perturbed=True)
+        return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
     finally:
         if os.path.exists(perturbed_model_path):
             os.remove(perturbed_model_path)
@@ -2044,6 +2098,8 @@ def compute_idt_sa(reactor_idt_dict: dict,
                    delta_h: float = DELTA_H,
                    delta_k: float = DELTA_K,
                    task_deltas: dict[tuple, float] | None = None,
+                   refusals: dict | None = None,
+                   dropped: dict | None = None,
                    ) -> dict:
     """
     Convert raw perturbed-IDT samples into normalized SA coefficients:
@@ -2056,6 +2112,13 @@ def compute_idt_sa(reactor_idt_dict: dict,
     delta that was actually applied (which can differ from ``delta_h``/``delta_k`` when
     adaptive per-species sizing is on or when a failed task was retried with a halved
     perturbation); the scalar ``delta_h``/``delta_k`` are used as the fallback.
+
+    A point whose nominal IDT is ``None`` gets no coefficient at all. At a point with a nominal IDT,
+    a task yields no coefficient when the detection refused its perturbed trace, or when the parameter
+    could not be perturbed (the task's IDT dict is empty). When ``dropped`` is given, each such miss is
+    recorded in it as ``dropped[(r, phi, P, T)]`` += ``(token, index, reason)``, where ``reason`` is
+    ``'unperturbed'`` or the worker's ``(Refusal, horizon_ended)`` read from
+    ``refusals[token][index][(r, phi, P, T)]`` (``None`` if ``refusals`` does not hold it).
 
     Returns a dict shaped ``{kind: {'IDT': {r: {phi: {P: {T: {param_index: coeff}}}}}}}``.
     """
@@ -2076,8 +2139,14 @@ def compute_idt_sa(reactor_idt_dict: dict,
                             try:
                                 perturbed_idt_value = perturbed_idt_data[r][phi][p][t]
                             except (KeyError, TypeError):
+                                if dropped is not None:
+                                    dropped.setdefault((r, phi, p, t), list()).append((token, index, 'unperturbed'))
                                 continue
                             if perturbed_idt_value is None:
+                                if dropped is not None:
+                                    reason = ((refusals or dict()).get(token, dict()).get(index, dict())
+                                              .get((r, phi, p, t)))
+                                    dropped.setdefault((r, phi, p, t), list()).append((token, index, reason))
                                 continue
                             delta_idt = perturbed_idt_value - idt
                             base_delta = delta_k if token == 'kinetics' else delta_h
@@ -2085,6 +2154,107 @@ def compute_idt_sa(reactor_idt_dict: dict,
                             sa_coeff = delta_idt / (idt * delta)
                             idt_sa_dict[token]['IDT'][r][phi][p][t][index] = sa_coeff
     return idt_sa_dict
+
+
+def summarize_brute_force_sa(idt_sa_dict: dict,
+                             dropped: dict,
+                             reactor_idt_dict: dict,
+                             nominal_detections: dict,
+                             tasks: dict,
+                             max_idt: float,
+                             ) -> dict:
+    """
+    Build the brute-force SA run report: what was computed, what is missing, and why.
+
+    Every returned task can yield one coefficient per point with a nominal IDT, so
+    ``reported + dropped + unperturbed == tasks['returned'] × points with a nominal IDT``. A coefficient is
+    *dropped* when the detection refused the perturbed trace, and *unperturbed* when the task's parameter
+    could not be perturbed.
+
+    Args:
+        idt_sa_dict (dict): :func:`compute_idt_sa`'s result.
+        dropped (dict): The ``dropped`` channel :func:`compute_idt_sa` filled.
+        reactor_idt_dict (dict): The nominal ``reactor_idt_dict[r][φ][P][T]``.
+        nominal_detections (dict): The nominal run's :class:`Detection` per ``(r, φ, P, T)``; a point missing
+            from it is reported with an unknown reason.
+        tasks (dict): The task counts: ``total``, ``returned``, ``failed``, ``retried``, ``unperturbed``.
+        max_idt (float): The integration horizon of the run, seconds.
+
+    Returns:
+        dict: The report, as written to ``SA/sa_idt_report.yaml``. Plain types only.
+    """
+    reported = sum(len(coefficients) for token in ('thermo', 'kinetics')
+                   for r_data in idt_sa_dict[token]['IDT'].values() for phi_data in r_data.values()
+                   for p_data in phi_data.values() for coefficients in p_data.values())
+    points, no_nominal_idt = 0, list()
+    for r, r_data in reactor_idt_dict.items():
+        for phi, phi_data in r_data.items():
+            for p, p_data in phi_data.items():
+                for t, idt in p_data.items():
+                    points += 1
+                    if idt is None:
+                        detection = nominal_detections.get((r, phi, p, t))
+                        known = detection is not None and detection.refusal is not None
+                        no_nominal_idt.append({'reactor': r, 'phi': phi, 'P': p, 'T': t,
+                                               'refusal': detection.refusal.value if known else None,
+                                               'horizon_ended': detection.horizon_ended if known else None})
+    dropped_by_point, n_dropped, n_unperturbed = list(), 0, 0
+    for (r, phi, p, t), entries in dropped.items():
+        reasons, horizon_ended, unperturbed = dict(), 0, 0
+        for _, _, reason in entries:
+            if reason == 'unperturbed':
+                unperturbed += 1
+                continue
+            clause = reason[0].value if reason is not None and reason[0] is not None else 'reason not recorded'
+            reasons[clause] = reasons.get(clause, 0) + 1
+            horizon_ended += bool(reason is not None and reason[1])
+        n_dropped += sum(reasons.values())
+        n_unperturbed += unperturbed
+        dropped_by_point.append({'reactor': r, 'phi': phi, 'P': p, 'T': t, 'dropped': sum(reasons.values()),
+                                 'unperturbed': unperturbed, 'of': tasks['returned'], 'reasons': reasons,
+                                 'horizon_ended': horizon_ended})
+    return {'method': 'brute_force',
+            'max_idt': max_idt,
+            'tasks': dict(tasks),
+            'points': points,
+            'coefficients': {'reported': reported, 'dropped': n_dropped, 'unperturbed': n_unperturbed},
+            'points_without_nominal_idt': no_nominal_idt,
+            'dropped_by_point': dropped_by_point,
+            }
+
+
+def log_brute_force_sa_report(report: dict) -> None:
+    """
+    Log a brute-force SA report at the frequency of the run, never of the perturbation: one task line, one
+    coefficient line, one warning per working point that lost a coefficient to a refusal, and one warning when
+    more than ``SA_UNRELIABLE_FRACTION`` of the coefficients are missing.
+
+    Args:
+        report (dict): :func:`summarize_brute_force_sa`'s report.
+    """
+    tasks, coefficients = report['tasks'], report['coefficients']
+    py_logger.info(f"SA completed: {tasks['returned']}/{tasks['total']} tasks returned ({tasks['failed']} failed, "
+                   f"{tasks['retried']} retried, {tasks['unperturbed']} unperturbed).")
+    no_idt = report['points_without_nominal_idt']
+    reasons = '; '.join(f"T={point['T']} K: {point['refusal']}{', horizon ended' if point['horizon_ended'] else ''}"
+                        for point in no_idt)
+    py_logger.info(f"SA coefficients: {coefficients['reported']} reported, {coefficients['dropped']} dropped, "
+                   f"{coefficients['unperturbed']} unperturbed; {len(no_idt)} of {report['points']} points have no "
+                   f"nominal IDT{f' ({reasons})' if no_idt else ''}.")
+    for point in report['dropped_by_point']:
+        if not point['dropped']:
+            continue
+        clauses = '; '.join(f'{clause} {count}' for clause, count in point['reasons'].items())
+        advice = '; raise sensitivity.max_idt' if point['horizon_ended'] else ''
+        py_logger.warning(f"Brute-force SA at reactor {point['reactor']}, T={point['T']} K, P={point['P']} bar, "
+                          f"phi={point['phi']}: {point['dropped']} of {point['of']} coefficients dropped ({clauses}; "
+                          f"horizon ended {point['horizon_ended']}){advice}.")
+    total = sum(coefficients.values())
+    missing = coefficients['dropped'] + coefficients['unperturbed']
+    if total > 0 and missing / total > SA_UNRELIABLE_FRACTION:
+        py_logger.warning(f'SA results may be unreliable (>{SA_UNRELIABLE_FRACTION:.0%} of coefficients missing: '
+                          f'{missing}/{total} = {100 * missing / total:.1f}%, {coefficients["dropped"]} dropped and '
+                          f'{coefficients["unperturbed"]} unperturbed).')
 
 
 def get_top_sa_coefficients(idt_sa_dict: dict,

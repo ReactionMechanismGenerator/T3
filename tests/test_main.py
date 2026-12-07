@@ -369,6 +369,7 @@ def test_set_paths(minimal_project_directory):
         'SA dict': os.path.join(iteration_directory, 'SA', 'sa.yaml'),
         'SA IDT dict': os.path.join(iteration_directory, 'SA', 'sa_idt.yaml'),
         'SA IDT dict top X': os.path.join(iteration_directory, 'SA', 'sa_idt_top_x.yaml'),
+        'SA IDT report': os.path.join(iteration_directory, 'SA', 'sa_idt_report.yaml'),
         'SA solver': os.path.join(iteration_directory, 'SA', 'solver'),
         'cantera annotated': os.path.join(iteration_directory, 'RMG', 'cantera_from_ck', 'chem_annotated.yaml'),
         'chem annotated': os.path.join(iteration_directory, 'RMG', 'chemkin', 'chem_annotated.inp'),

@@ -646,6 +646,7 @@ class T3:
             'SA dict': os.path.join(iteration_path, 'SA', 'sa.yaml'),
             'SA IDT dict': os.path.join(iteration_path, 'SA', 'sa_idt.yaml'),
             'SA IDT dict top X': os.path.join(iteration_path, 'SA', 'sa_idt_top_x.yaml'),
+            'SA IDT report': os.path.join(iteration_path, 'SA', 'sa_idt_report.yaml'),
             'SA solver': os.path.join(iteration_path, 'SA', 'solver'),
             'SA input': os.path.join(iteration_path, 'SA', 'input.py'),
             'PDep SA': os.path.join(iteration_path, 'PDep_SA'),
