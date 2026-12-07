@@ -890,13 +890,7 @@ class CanteraIDT(SimulateAdapter):
         # Store sensitivity matrix at each time step
         sa_history: list[np.ndarray] = list()
 
-        # Determine the observable for adjoint SA extraction.
-        if sa_observable is not None:
-            obs_name = sa_observable
-        elif self.idt_criterion == 'max_dTdt':
-            obs_name = 'temperature'
-        else:
-            obs_name = self.radical_label or 'temperature'
+        obs_name = self._adjoint_observable(sa_observable)
 
         time_ = 0.0
         while time_ < max_idt:
@@ -932,6 +926,20 @@ class CanteraIDT(SimulateAdapter):
 
         return idt, kinetics_sa, thermo_sa, detection
 
+    def _adjoint_observable(self, sa_observable: str | None) -> str:
+        """
+        Return the observable whose sensitivities the adjoint SA path extracts: ``sa_observable`` when given,
+        else ``'temperature'`` under ``max_dTdt``, else the init-time radical label.
+
+        Args:
+            sa_observable (str | None): The observable a caller holds for the reactor, e.g. the prescan's pick.
+        """
+        if sa_observable is not None:
+            return sa_observable
+        if self.idt_criterion == 'max_dTdt':
+            return 'temperature'
+        return self.radical_label or 'temperature'
+
     def _get_sa_coefficients_adjoint(self) -> dict | None:
         """
         Run adjoint (Cantera built-in) IDT sensitivity analysis. A single simulation per
@@ -943,6 +951,14 @@ class CanteraIDT(SimulateAdapter):
         brute-force path, where :func:`compute_idt_sa` skips a point whose nominal IDT
         is ``None``. Stopping instead would void SA for every other point of the reactor
         because one point (typically a low temperature) did not ignite within the horizon.
+
+        One observable is held per reactor (under ``max_radical_dt``, the prescan's pick at
+        the median point), so every row of the matrix is the same quantity. A point whose
+        own pick differs still locates its ignition by its own pick: its coefficients are
+        d ln[observable]/d ln p at another species' ignition time. Each such point logs
+        one info line, and each reactor with any logs one warning carrying their count.
+        The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and
+        each point's ``idt_species``.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -954,6 +970,7 @@ class CanteraIDT(SimulateAdapter):
         equivalence_ratios, concentration_combinations = self.get_concentration_combinations()
 
         idt_sa_dict: dict = {'thermo': {'IDT': dict()}, 'kinetics': {'IDT': dict()}}
+        report: dict = {'method': 'adjoint', 'max_idt': self.max_idt, 'reactors': list()}
 
         for r, reactor in enumerate(self.rmg['reactors']):
             T_list, P_list = get_t_and_p_lists(reactor)
@@ -987,6 +1004,10 @@ class CanteraIDT(SimulateAdapter):
                 sa_observable = self._prescan_radical(infile=infile, T=T_mid, P=P_mid, X=X_mid, max_idt=self.max_idt)
                 py_logger.info(f'Adjoint SA: prescan selected radical "{sa_observable}" '
                                f'at T={T_mid} K, P={P_mid} bar')
+            observable = self._adjoint_observable(sa_observable)
+            reactor_report = {'reactor': r, 'observable': observable, 'igniting': 0, 'mismatched': 0,
+                              'points': list()}
+            report['reactors'].append(reactor_report)
 
             for T, P, X, phi in points:
                 key_phi = phi if phi is not None else 0
@@ -994,17 +1015,32 @@ class CanteraIDT(SimulateAdapter):
                     r=r, t=T, p=P, x=X, phi=phi, infile=infile, max_idt=self.max_idt,
                     sa_observable=sa_observable,
                 )
+                reactor_report['points'].append({'phi': key_phi, 'P': P, 'T': T, 'idt': idt,
+                                                 'idt_species': detection.watched,
+                                                 'refusal': None if detection.refusal is None else detection.refusal.value,
+                                                 'horizon_ended': detection.horizon_ended})
                 if idt is None:
                     horizon = (f'; the trace ended while the mixture was still heating at max_idt = {self.max_idt:g} s, '
                                f'raise sensitivity.max_idt' if detection.horizon_ended else '')
                     py_logger.info(f'Adjoint SA: no ignition detected for reactor {r} at T={T} K, '
                                    f'P={P} bar, phi={phi} ({describe_refusal(detection)}{horizon}); point skipped')
                     continue
+                reactor_report['igniting'] += 1
+                if detection.watched is not None and detection.watched != observable:
+                    reactor_report['mismatched'] += 1
+                    py_logger.info(f'Adjoint SA, reactor {r}, T={T} K, P={P} bar, phi={phi}: ignition located by '
+                                   f'{detection.watched}; coefficients are for {observable} at that time.')
 
                 for token, sa_data in [('kinetics', kin_sa), ('thermo', thermo_sa)]:
                     sa_node = idt_sa_dict[token]['IDT'][r]
                     sa_node.setdefault(key_phi, {}).setdefault(P, {}).setdefault(T, {})
                     sa_node[key_phi][P][T].update(sa_data)
+            if reactor_report['mismatched']:
+                py_logger.warning(f"Adjoint SA, reactor {r}: at {reactor_report['mismatched']} of "
+                                  f"{reactor_report['igniting']} igniting points the ignition was located by another "
+                                  f"species than the held observable {observable}; their coefficients are "
+                                  f"d ln[{observable}]/d ln p at that species' ignition time (see the info lines"
+                                  f"{' and SA/sa_idt_report.yaml' if save_yaml else ''}).")
 
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict,
                                                    top_species=top_SA_species,
@@ -1013,6 +1049,7 @@ class CanteraIDT(SimulateAdapter):
             os.makedirs(self.paths['SA'], exist_ok=True)
             save_yaml_file(path=self.paths['SA IDT dict'], content=idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
+            save_yaml_file(path=self.paths['SA IDT report'], content=report)
         return self.idt_sa_dict
 
     def _map_experimental_composition(self, composition) -> tuple[dict | None, str | None]:

@@ -1664,3 +1664,85 @@ def test_brute_force_sa_writes_its_report(caplog):
                                            'reasons': {Refusal.HORIZON_ENDED.value: 1}, 'horizon_ended': 1}]
     warnings = [m for m in _sa_warnings(caplog) if 'Brute-force SA' in m or 'unreliable' in m]
     assert len(warnings) == 1 and 'T=1600.0 K' in warnings[0]
+
+
+def _nh3_adjoint_adapter(T, P, phis) -> CanteraIDT:
+    """Build an adjoint-SA, ``max_radical_dt`` adapter on the NH3 test model (iteration 0) for one reactor."""
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.iteration = 0
+    t3.set_paths()
+    t3.rmg['reactors'] = [{'type': 'gas batch constant T P', 'T': T, 'P': P, 'termination_rate_ratio': 0.01}]
+    t3.rmg['species'] = [{'label': 'NH3', 'smiles': 'N', 'concentration': 0, 'role': 'fuel',
+                          'equivalence_ratios': phis},
+                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
+                         {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
+    t3.t3['sensitivity']['idt_criterion'] = 'max_radical_dt'
+    t3.t3['sensitivity']['idt_sa_method'] = 'adjoint'
+    t3.t3['sensitivity']['save_sa_yaml'] = True
+    return _make_idt_adapter(t3)
+
+
+def _detection_only_adjoint_point(adapter: CanteraIDT):
+    """
+    Return a stand-in for ``adapter._simulate_idt_adjoint_sa`` that integrates the point and runs the real
+    detection on its trace, but registers no sensitivity parameter, so it returns no coefficient. On the NH3 model
+    (1,074 parameters) the real call takes about 4 minutes per point; the reporting under test needs only the
+    detection. ``test_adjoint_sa_reports_a_non_igniting_median`` drives the real call end to end.
+    """
+    def detection_only(r, t, p, x, phi, infile, energy='on', max_idt=None, sa_observable=None):
+        time_history = adapter._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt)
+        detection = find_idt_index(time_history, radical_label=adapter._select_idt_radical(time_history),
+                                   criterion=adapter.idt_criterion)
+        idt = None if detection.index is None else float(time_history.t[detection.index])
+        return idt, dict(), dict(), detection
+    return detection_only
+
+
+def test_adjoint_sa_reports_a_point_read_at_another_species_ignition(caplog):
+    """
+    NH3, 1500 K, 1 bar, phi in {0.5, 1.0}, ``max_radical_dt``: the median point (phi = 1.0) prescans OH(27), which
+    the adjoint SA path holds as the reactor's observable. At phi = 0.5 the point's own pick is NO(14), which
+    outpeaks OH in the lean mixture, so that row is d ln[OH(27)]/d ln p read at NO(14)'s ignition time. Both points
+    ignite (counted first); the row is kept, one info line names the point, one warning per reactor carries the
+    count, and the run report records the observable and each point's ``idt_species``. The sensitivity extraction
+    is skipped (see ``_detection_only_adjoint_point``); the prescan, detection and reporting are real.
+    """
+    adapter = _nh3_adjoint_adapter(1500, 1, [0.5, 1.0])
+    with patch.object(adapter, '_simulate_idt_adjoint_sa', side_effect=_detection_only_adjoint_point(adapter)), \
+            caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        adapter.get_sa_coefficients()
+    report = read_yaml_file(adapter.paths['SA IDT report'])
+    (reactor,) = report['reactors']
+    assert reactor['igniting'] == 2
+    assert reactor['observable'] == 'OH(27)'
+    species = {point['phi']: point['idt_species'] for point in reactor['points']}
+    assert species == {0.5: 'NO(14)', 1.0: 'OH(27)'}
+    assert reactor['mismatched'] == 1
+    assert sorted(phi for _, phi, _ in _sa_entries_at(adapter.idt_sa_dict, 0, 1500.0)) == [0.5, 0.5, 1.0, 1.0]
+    lines = [record.getMessage() for record in caplog.records if 'ignition located by' in record.getMessage()]
+    assert len(lines) == 1 and 'phi=0.5' in lines[0] and 'NO(14)' in lines[0] and 'OH(27)' in lines[0]
+    warnings = [m for m in _sa_warnings(caplog) if m.startswith('Adjoint SA, reactor 0:')]
+    assert len(warnings) == 1 and 'at 1 of 2 igniting points' in warnings[0]
+
+
+def test_adjoint_sa_reports_a_non_igniting_median(caplog):
+    """
+    Reduced CH4 on [790, 809.5, 830] K, ``max_radical_dt``: the median 809.5 K does not ignite, so the prescan
+    holds CH3OO(26); the only igniting point, 830 K, locates its ignition by OH(6). The real adjoint call runs
+    end to end: the row is kept with real coefficients, and the info line, the warning and the report say so.
+    """
+    adapter = _ch4_phi1_adapter('max_radical_dt', [800.0], save_sa_yaml=True)
+    adapter.rmg['reactors'][0]['T'] = [790.0, 809.5, 830.0]
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        adapter.get_sa_coefficients()
+    (reactor,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    assert reactor['igniting'] == 1
+    assert reactor['observable'] == 'CH3OO(26)'
+    assert [(point['T'], point['idt_species']) for point in reactor['points'] if point['refusal'] is None] == \
+        [(830.0, 'OH(6)')]
+    assert reactor['mismatched'] == 1
+    assert any(v != 0 for v in adapter.idt_sa_dict['kinetics']['IDT'][0][1.0][10.0][830.0].values())
+    lines = [record.getMessage() for record in caplog.records if 'ignition located by' in record.getMessage()]
+    assert len(lines) == 1 and 'T=830.0 K' in lines[0]
+    warnings = [m for m in _sa_warnings(caplog) if m.startswith('Adjoint SA, reactor 0:')]
+    assert len(warnings) == 1 and 'at 1 of 1 igniting points' in warnings[0]
