@@ -4,6 +4,7 @@
 t3 tests test_cantera_idt module
 """
 
+import concurrent.futures as cf
 import functools
 import logging
 import math
@@ -588,7 +589,7 @@ def test_horizon_ended_trace_is_refused_with_one_warning(criterion, caplog):
     assert len(warnings) == 1
     message = warnings[0].getMessage()
     assert 'No ignition within max_idt = 1 s at reactor 0, T=780.0 K' in message
-    assert 'still heating' in message and 'Raise max_idt' in message
+    assert 'still heating' in message and 'Raise sensitivity.max_idt' in message
     if criterion == 'max_dOHdt':
         assert 'OH(6) peaks at mole fraction' in message
     else:
@@ -1360,8 +1361,11 @@ def test_adjoint_sa_max_radical_dt_uses_prescan():
         'Adjoint SA should use a radical species, not temperature, for max_radical_dt'
 
 
-def _ch4_phi1_adapter(criterion: str, temperatures: list[float]):
-    """Build an adjoint-SA adapter on the reduced CH4 model (iteration 4), 10 bar, phi = 1, one reactor per T."""
+def _ch4_phi1_adapter(criterion: str, temperatures: list[float], **sensitivity):
+    """
+    Build an adjoint-SA adapter on the reduced CH4 model (iteration 4), 10 bar, phi = 1, one reactor per T.
+    Extra keyword arguments are set in the ``sensitivity`` block before the adapter reads it.
+    """
     t3 = run_minimal(project_directory=TEST_DIR_IDT)
     t3.iteration = 4
     t3.set_paths()
@@ -1374,6 +1378,7 @@ def _ch4_phi1_adapter(criterion: str, temperatures: list[float]):
     t3.t3['sensitivity']['idt_criterion'] = criterion
     t3.t3['sensitivity']['idt_sa_method'] = 'adjoint'
     t3.t3['sensitivity']['save_sa_yaml'] = False
+    t3.t3['sensitivity'].update(sensitivity)
     return _make_idt_adapter(t3)
 
 
@@ -1495,3 +1500,68 @@ def teardown_module():
             sa_path = os.path.join(test_dir_path, f'iteration_{iteration}', 'SA')
             if os.path.isdir(sa_path):
                 shutil.rmtree(sa_path, ignore_errors=True)
+
+
+class _RecordingExecutor:
+    """
+    A stand-in for ``ProcessPoolExecutor`` that runs nothing: it records the keyword arguments of every
+    ``submit`` and returns a finished future holding an empty result (the sandbox refuses the real pool's socket).
+    """
+    submits: list[dict] = list()
+
+    def __init__(self, max_workers=None):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def submit(self, fn, *args, **kwargs):
+        _RecordingExecutor.submits.append(kwargs)
+        future = cf.Future()
+        future.set_result(dict())
+        return future
+
+
+def test_sensitivity_max_idt_reaches_every_horizon():
+    """
+    ``sensitivity.max_idt`` reaches every live horizon. ch4_25's 800 K point ignites at 1.572 s: at the 1 s default
+    it is refused, at 2 s the production path and the adjoint SA path both report it, the prescan integrates to
+    2 s, every brute-force task is submitted with 2 s, and an experimental point's horizon floor is 2 s.
+    """
+    adapter = _ch4_phi1_adapter('max_radical_dt', [800.0], max_idt=2.0)
+    assert adapter.max_idt == 2.0
+    with patch.object(adapter, '_prescan_radical', wraps=adapter._prescan_radical) as prescan:
+        returned, _ = _run_adjoint_sa_with_spy(adapter)
+    production = adapter.reactor_idt_dict[0][1.0][10.0][800.0]
+    assert production == pytest.approx(1.572, rel=1e-3)
+    adjoint_idt, kinetics_sa, _, detection = returned[(0, 800.0)]
+    assert detection.refusal is None and len(kinetics_sa) > 0
+    assert abs(adjoint_idt - production) <= 1e-3 * production
+    assert prescan.call_args.kwargs['max_idt'] == 2.0
+
+    _RecordingExecutor.submits.clear()
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _RecordingExecutor):
+        adapter._get_sa_coefficients_brute_force()
+    assert len(_RecordingExecutor.submits) == adapter.num_ct_species + adapter.num_ct_reactions
+    assert {submit['max_idt'] for submit in _RecordingExecutor.submits} == {2.0}
+
+    point = {'temperature': {'value': 1200.0, 'units': 'K'}, 'pressure': {'value': 10.0, 'units': 'bar'},
+             'composition': [{'smiles': 'C', 'mole_fraction': 0.095057},
+                             {'smiles': '[O][O]', 'mole_fraction': 0.190114},
+                             {'smiles': 'N#N', 'mole_fraction': 0.714829}],
+             'apparatus': 'shock tube', 'ignition_definition': {'target': 'temperature', 'type': 'd/dt max'},
+             'idt': {'value': 2.5, 'units': 'ms'}, 'source': {'doi': '10.0000/example', 'record': 'one point'}}
+    with patch.object(adapter, 'simulate_idt_for_a_point', wraps=adapter.simulate_idt_for_a_point) as simulate:
+        adapter._compare_versioned_experiment({'version': 1, 'points': [point]})
+    assert simulate.call_args.kwargs['max_idt'] == 2.0
+
+
+def test_sensitivity_max_idt_defaults_to_one_second():
+    """Without the key, every horizon is the 1 s default, and 800 K stays refused as horizon-ended."""
+    adapter = _ch4_phi1_adapter('max_dOHdt', [800.0])
+    assert adapter.max_idt == 1.0
+    _, detections = adapter.detect_idt_for_all_reactors(save_fig=False)
+    assert detections[(0, 1.0, 10.0, 800.0)].horizon_ended is True

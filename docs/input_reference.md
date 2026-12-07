@@ -119,6 +119,12 @@ t3:
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
                                 # 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)
+    max_idt: 1.0  # optional, integration horizon of every IDT trace (production and both SA
+                  # methods), Units: s, default: 1.0. A point whose trace ends while the
+                  # mixture is still heating is refused with a warning; raise this to resolve it.
+                  # A horizon ending between two heat-release stages is not detected and can
+                  # report the first stage as the ignition, so set this well above the
+                  # longest expected IDT.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,
