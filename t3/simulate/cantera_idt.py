@@ -60,6 +60,9 @@ class Refusal(str, Enum):
     criterion, ``SMALL_RISE`` serves ``max_dTdt`` only, and the other members serve the radical criteria
     (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
     :func:`find_idt_index` checks them; a later clause may also hold.
+
+    ``HORIZON_ENDED`` is the radical criteria's last clause: the trace ended while the mixture was still
+    heating (:func:`trace_ended_heating`). Under ``max_dTdt`` such a trace is already refused as ``LATE_INDEX``.
     """
     FEW_SAMPLES = 'fewer than two samples'
     SMALL_RISE = 'temperature rise under 50 K'
@@ -69,6 +72,7 @@ class Refusal(str, Enum):
     BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
     NO_GROWTH = 'peak under 100 times the first sample'
     BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
+    HORIZON_ENDED = 'trace ended while the mixture was still heating'
 
 
 @dataclass(frozen=True)
@@ -219,8 +223,8 @@ class CanteraIDT(SimulateAdapter):
         """
         reactor_idt_dict, detections = self.detect_idt_for_all_reactors(save_fig=save_fig, energy=energy,
                                                                         max_idt=max_idt)
-        for detection in detections.values():
-            report_detection(detection)
+        for (r, phi, P, T), detection in detections.items():
+            report_detection(detection, point=f'reactor {r}, T={T} K, P={P} bar, phi={phi}', max_idt=max_idt)
         if save_yaml:
             os.makedirs(self.paths['figs'], exist_ok=True)
             save_yaml_file(os.path.join(self.paths['figs'], 'idt_dict.yaml'), reactor_idt_dict)
@@ -346,7 +350,7 @@ class CanteraIDT(SimulateAdapter):
             return self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
                                          apparatus=apparatus, prepend_initial_state=True)
         idt, detection = self._detect_point(r, t, p, x, phi, infile, save_fig, energy, max_idt, apparatus)
-        report_detection(detection)
+        report_detection(detection, point=f'reactor {r}, T={t} K, P={p} bar, phi={phi}', max_idt=max_idt)
         return idt
 
     def _integrate_point(self,
@@ -1544,7 +1548,13 @@ def find_idt_index(time_history: ct.SolutionArray,
           the initial one.
         - radical criteria: no radical label; an all-zero trace; late index; before
           1e-12 s; the peak is under 100 times the first sample (growth clause); the
-          peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor).
+          peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor);
+          the trace ended while the mixture was still heating (``horizon_ended``). The
+          last clause is physical and independent of the watched species: a completed
+          ignition puts the steepest temperature rise at the ignition, not at the end of
+          the window, so a radical peak found on such a trace precedes the ignition
+          (780 K reduced CH4 under ``max_radical_dt``: CH3OO at 0.232 s, against a true
+          ignition at 2.827 s).
 
         ``horizon_ended`` is computed on every trace of two or more samples, under every criterion.
     """
@@ -1583,6 +1593,8 @@ def find_idt_index(time_history: ct.SolutionArray,
         return refused(Refusal.NO_GROWTH, peak=peak)
     if peak < MIN_RADICAL_PEAK_MOLE_FRACTION:
         return refused(Refusal.BELOW_RADICAL_FLOOR, peak=peak)
+    if horizon_ended:
+        return refused(Refusal.HORIZON_ENDED, peak=peak)
     return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=watched, peak=peak)
 
 
@@ -1602,19 +1614,31 @@ def describe_refusal(detection: Detection) -> str:
     return f'{detection.watched or "temperature"} refused: {detection.refusal.value}'
 
 
-def report_detection(detection: Detection) -> None:
+def report_detection(detection: Detection, point: str, max_idt: float) -> None:
     """
     Log a production-path detection: the caller-side reporting that replaced the detection's own warning.
 
     Called once per working point by :meth:`CanteraIDT.simulate_idt_for_a_point` and
-    :meth:`CanteraIDT.simulate_idt_for_all_reactors`, never inside a brute-force SA worker. A trace refused by
-    the radical floor logs one warning, since a very dilute mixture can truly ignite below the floor; an
-    ignition or any other refusal logs nothing.
+    :meth:`CanteraIDT.simulate_idt_for_all_reactors`, never inside a brute-force SA worker. At most one
+    warning per point:
+
+    - a refused trace that ended while the mixture was still heating: the horizon in use, the clause that
+      refused it, and the advice to raise the horizon;
+    - otherwise, a trace refused by the radical floor, since a very dilute mixture can truly ignite below it.
+
+    An ignition or any other refusal logs nothing.
 
     Args:
         detection (Detection): The detection of one working point.
+        point (str): The working point, for the message (``'T=800.0 K, P=10.0 bar, phi=1.0'``).
+        max_idt (float): The integration horizon the trace was run to, seconds.
     """
-    if detection.refusal is Refusal.BELOW_RADICAL_FLOOR:
+    if detection.refusal is not None and detection.horizon_ended:
+        clause = '' if detection.refusal is Refusal.HORIZON_ENDED else f'; {describe_refusal(detection)}'
+        py_logger.warning(f'No ignition within max_idt = {max_idt:g} s at {point}: the trace ended while the '
+                          f'mixture was still heating (steepest temperature rise at the horizon{clause}). '
+                          f'Raise max_idt to resolve this point.')
+    elif detection.refusal is Refusal.BELOW_RADICAL_FLOOR:
         py_logger.warning(f'No ignition reported: {describe_refusal(detection)}. '
                           f'A very dilute mixture can ignite with a smaller radical pool.')
 

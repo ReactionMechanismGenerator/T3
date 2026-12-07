@@ -459,7 +459,8 @@ def _independent_verdict(time_history: ct.SolutionArray, label: str | None, crit
         clauses = [(Refusal.LATE_INDEX, index > len(times) - 10),
                    (Refusal.BEFORE_1E_12_S, times[index] < 1e-12),
                    (Refusal.NO_GROWTH, c.max() < 100 * c[0]),
-                   (Refusal.BELOW_RADICAL_FLOOR, c.max() < MIN_RADICAL_PEAK_MOLE_FRACTION)]
+                   (Refusal.BELOW_RADICAL_FLOOR, c.max() < MIN_RADICAL_PEAK_MOLE_FRACTION),
+                   (Refusal.HORIZON_ENDED, horizon_ended)]
     fired = [refusal for refusal, holds in clauses if holds]
     return (None, fired[0], horizon_ended) if fired else (index, None, horizon_ended)
 
@@ -550,9 +551,35 @@ def test_radical_floor_refusal_warns_on_the_production_path(caplog):
     """
     When the radical floor is the only clause that refuses an ignition, the production path logs one warning
     per point carrying the peak and the floor, so a real ignition of a very dilute mixture is not lost in silence.
-    ``save_fig=False`` here shows the warning does not hang on the figure flag.
+    The point is stoichiometric CH4/O2 at 0.002 % in N2, 1400 K: OH peaks near 4.8e-9, and the trace did not end
+    while heating, so the floor, not the horizon, is the reason. ``save_fig=False`` shows the warning does not hang
+    on the figure flag.
     """
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    dilute = {'methane(1)': 2e-5 / 3, 'O2(2)': 4e-5 / 3, 'N2': 1 - 2e-5}
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        idt = adapter.simulate_idt_for_a_point(r=0, t=1400.0, p=10.0, x=dilute, phi=1.0,
+                                               infile=adapter.paths['cantera annotated'], save_fig=False)
+    assert idt is None
+    warnings = _radical_floor_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert f'MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}' in message
+    assert 'max_idt' not in message
+    peak = float(message.split('peaks at mole fraction ')[1].split(',')[0])
+    assert 1e-9 < peak < MIN_RADICAL_PEAK_MOLE_FRACTION
+
+
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_radical_dt'])
+def test_horizon_ended_trace_is_refused_with_one_warning(criterion, caplog):
+    """
+    780 K stoichiometric CH4/air on the reduced model ignites at 2.827 s, past the 1 s horizon; its trace ends
+    while the mixture is still heating (+0.375 K, steepest rise in the last samples). Under ``max_radical_dt`` the
+    detection used to report CH3OO(26)'s peak at 0.232 s as the IDT, a pre-ignition value; under ``max_dOHdt`` the
+    floor voided it. Under both, the point is now refused, with exactly one warning that gives the horizon in use
+    and says to raise it; under ``max_dOHdt`` it also carries the floor clause that refused OH first.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000], criterion=criterion)
     adapter.rmg['reactors'][0]['T'] = 780.0
     with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
         idt_dict = adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False)
@@ -560,9 +587,28 @@ def test_radical_floor_refusal_warns_on_the_production_path(caplog):
     warnings = _radical_floor_warnings(caplog)
     assert len(warnings) == 1
     message = warnings[0].getMessage()
-    assert f'MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}' in message
-    peak = float(message.split('peaks at mole fraction ')[1].split(',')[0])
-    assert 100 * 1.65352e-25 < peak < MIN_RADICAL_PEAK_MOLE_FRACTION
+    assert 'No ignition within max_idt = 1 s at reactor 0, T=780.0 K' in message
+    assert 'still heating' in message and 'Raise max_idt' in message
+    if criterion == 'max_dOHdt':
+        assert 'OH(6) peaks at mole fraction' in message
+    else:
+        assert 'peaks at mole fraction' not in message
+
+
+def test_horizon_ended_refusal_is_the_last_radical_clause():
+    """
+    The horizon clause refuses only a trace no earlier clause refused: at 780 K it is the reason under
+    ``max_radical_dt`` (CH3OO(26) passes every other clause) and not under ``max_dOHdt`` (the floor refuses OH
+    first). Both records carry ``horizon_ended``.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000], criterion='max_radical_dt')
+    trace_780 = adapter._integrate_point(t=780.0, p=10.0, x=adapter.get_concentration_combinations()[1][0],
+                                         infile=adapter.paths['cantera annotated'])
+    radical = find_idt_index(trace_780, radical_label=adapter._select_idt_radical(trace_780),
+                             criterion='max_radical_dt')
+    oh = find_idt_index(trace_780, radical_label='OH(6)', criterion='max_dOHdt')
+    assert (radical.watched, radical.refusal, radical.horizon_ended) == ('CH3OO(26)', Refusal.HORIZON_ENDED, True)
+    assert (oh.refusal, oh.horizon_ended) == (Refusal.BELOW_RADICAL_FLOOR, True)
 
 
 def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
