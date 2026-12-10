@@ -33,6 +33,9 @@ py_logger = logging.getLogger(__name__)
 
 DELTA_H = 0.1  # +/- 0.1 kJ/mol enthalpy perturbation for thermo brute-force SA (default, overridable via schema)
 DELTA_K = 0.05  # *(1 + 5%) rate-coefficient perturbation for kinetics brute-force SA (default, overridable via schema)
+# Smallest peak mole fraction of the watched radical that counts as a radical pool (0.1 ppm). Below it the
+# radical is initiation residue, not an ignition; a fuel diluted to 0.02 % still ignites with ~1 ppm OH.
+MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 P_UNIT_CONVERSION = {'bar': 1, 'atm': 1.01325, 'Pa': 1e-5}
 
@@ -131,6 +134,7 @@ class CanteraIDT(SimulateAdapter):
                                       save_fig: bool = True,
                                       energy: str = 'on',
                                       max_idt: float = 1.0,
+                                      warn_on_radical_floor: bool = True,
                                       ) -> dict:
         """
         Simulate every (reactor, T, P, φ) working point and return a nested IDT dictionary.
@@ -146,6 +150,9 @@ class CanteraIDT(SimulateAdapter):
             save_fig (bool): Whether to draw IDT(1000/T) plots.
             energy (str): Cantera reactor energy mode (``'on' / 'off' / 'off after ignition'``).
             max_idt (float): Hard upper bound on simulation time, seconds.
+            warn_on_radical_floor (bool): Whether to log a warning for each point whose ignition
+                ``compute_idt`` refuses only because the radical peak is below
+                ``MIN_RADICAL_PEAK_MOLE_FRACTION``. SA perturbation runs pass ``False``.
 
         Returns:
             dict: ``reactor_idt_dict[r][φ][P][T] = idt_seconds`` (or ``None`` on failure).
@@ -168,7 +175,8 @@ class CanteraIDT(SimulateAdapter):
                 max_idt=max_idt,
                 mode=mode,
             )
-            results = [self.simulate_idt_for_a_point(*args) for args in combinations]
+            results = [self.simulate_idt_for_a_point(*args, warn_on_radical_floor=warn_on_radical_floor)
+                       for args in combinations]
             idt_dict: dict = dict()
             for (_, T, P, _, phi, *_), idt in zip(combinations, results):
                 key_phi = phi if phi is not None else 0
@@ -230,13 +238,24 @@ class CanteraIDT(SimulateAdapter):
                                  max_idt: float = 1.0,
                                  apparatus: str | None = None,
                                  return_time_history: bool = False,
+                                 warn_on_radical_floor: bool = True,
                                  ) -> float | ct.SolutionArray | None:
         """
         Simulate one reactor at fixed (T, P, X) and return its IDT in seconds.
 
+        Every criterion integrates to ``max_idt``: the IDT is the argmax of a
+        derivative, a global property of the trace, so no stop taken from a
+        partial trace can know it has passed ignition. A point that does not
+        ignite within ``max_idt`` returns ``None`` through ``compute_idt``.
+
         The optional ``apparatus`` and ``return_time_history`` arguments serve
         versioned experimental points. When omitted, this method follows the
         existing adapter/subclass reactor and global IDT-criterion behavior.
+        With ``return_time_history=True`` the full trace is returned instead of
+        an IDT, with the initial state prepended at ``t = 0``.
+
+        ``warn_on_radical_floor`` is passed to ``compute_idt``: whether a point
+        refused only by ``MIN_RADICAL_PEAK_MOLE_FRACTION`` logs a warning.
         """
         if not math.isfinite(max_idt):
             raise ValueError(f'max_idt must be a finite integration horizon, got {max_idt!r}')
@@ -253,22 +272,10 @@ class CanteraIDT(SimulateAdapter):
             # Versioned extrapolated criteria define their baseline at the
             # exact initial state, before the first integrator step.
             time_history.append(reactor.thermo.state, t=0.0)
-        t_, counter = 0.0, 0
-        use_radical_early_exit = (not return_time_history
-                                  and self.idt_criterion != 'max_dTdt'
-                                  and self.radical_label is not None)
+        t_ = 0.0
         while t_ < max_idt:
             t_ = net.step()
             time_history.append(reactor.thermo.state, t=t_)
-            if use_radical_early_exit and counter % 100 == 0:
-                concentrations = np.asarray(time_history.X[:, time_history.species_index(self.radical_label)],
-                                            dtype=np.float64)
-                max_c_idx = int(np.argmax(concentrations))
-                if (concentrations[max_c_idx] > concentrations[-1] * 1.2
-                        and len(concentrations) > max_c_idx * 1.1
-                        and time_history.t[-1] > time_history.t[max_c_idx] * 1.2):
-                    break
-            counter += 1
         if return_time_history:
             return time_history
         radical = self.radical_label
@@ -279,6 +286,7 @@ class CanteraIDT(SimulateAdapter):
                            criterion=self.idt_criterion,
                            figs_path=self.paths['figs'],
                            fig_name=fig_name if save_fig else None,
+                           warn_on_radical_floor=warn_on_radical_floor,
                            )
 
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
@@ -1234,6 +1242,7 @@ def worker(task: tuple,
                                         atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
             return ct_idt_adapter.simulate_idt_for_all_reactors(save_yaml=False,
                                                                 save_fig=False,
+                                                                warn_on_radical_floor=False,
                                                                 energy='on',
                                                                 max_idt=max_idt)
         return dict()
@@ -1247,10 +1256,19 @@ def compute_idt(time_history: ct.SolutionArray,
                 criterion: str = 'max_dOHdt',
                 figs_path: str | None = None,
                 fig_name: str | None = None,
+                warn_on_radical_floor: bool = True,
                 ) -> float | None:
     """
     Find the IDT using the specified criterion. Returns ``None`` if the trajectory
     looks degenerate (no real ignition).
+
+    For the radical criteria, a trace is no ignition when the radical's peak mole
+    fraction stays below ``MIN_RADICAL_PEAK_MOLE_FRACTION`` or below 100 times its
+    first sample, or when the d[X]/dt peak falls in the last 10 samples.
+    When ``MIN_RADICAL_PEAK_MOLE_FRACTION`` is the only clause that refuses the
+    trace, a warning carrying the peak and the floor is logged unless
+    ``warn_on_radical_floor`` is ``False``: a very dilute mixture can truly
+    ignite below the floor, so that ``None`` must not be silent.
 
     Criteria:
         - ``max_dOHdt``: time of maximum d[OH]/dt; falls back to d[H]/dt
@@ -1307,9 +1325,14 @@ def compute_idt(time_history: ct.SolutionArray,
     idt_index_dc_dt = int(np.argmax(dc_dt))
     idt_index_c = int(np.argmax(concentration))
     idt = float(times[idt_index_dc_dt])
-    if (idt_index_dc_dt > len(times) - 10
-            or idt < 1e-12
-            or max(concentration) < concentration[0] * 100):
+    peak = float(max(concentration))
+    if idt_index_dc_dt > len(times) - 10 or idt < 1e-12 or peak < concentration[0] * 100:
+        return None
+    if peak < MIN_RADICAL_PEAK_MOLE_FRACTION:
+        if warn_on_radical_floor:
+            py_logger.warning(f'No ignition reported: {radical_label} peaks at mole fraction {peak:.3g}, below the '
+                              f'radical floor MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}. '
+                              f'A very dilute mixture can ignite with a smaller radical pool.')
         return None
     if figs_path is not None and fig_name is not None:
         fig, ax = plt.subplots()

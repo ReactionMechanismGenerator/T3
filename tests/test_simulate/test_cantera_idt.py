@@ -4,11 +4,15 @@
 t3 tests test_cantera_idt module
 """
 
+import functools
+import logging
+import math
 import os
 import shutil
 import tempfile
 
 import cantera as ct
+import pytest
 import yaml
 
 from arc.common import almost_equal_lists, read_yaml_file
@@ -19,8 +23,8 @@ from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, calculate_arr
                                      calculate_troe_rate_coefficient, calculate_chebyshev_rate_coefficient,
                                      calculate_plog_rate_coefficient, compute_idt, compute_idt_sa, get_Ea_units,
                                      get_h298, get_pressure_from_cantera, get_t_and_p_lists, get_top_sa_coefficients,
-                                     perturb_enthalpy, perturb_reaction_rate_coefficient,
-                                     plot_idt_vs_temperature)
+                                     MIN_RADICAL_PEAK_MOLE_FRACTION, perturb_enthalpy,
+                                     perturb_reaction_rate_coefficient, plot_idt_vs_temperature, worker)
 from t3.utils.fix_cantera import fix_cantera
 
 
@@ -230,6 +234,193 @@ def test_simulate_rmg_heptane():
     ct_adapter.simulate()
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][1500.0] is not None
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][1500.0] > 0
+
+
+# T grids that T3's own test data defines, at 10 bar and phi = 1:
+# (iteration, (fuel label, fuel SMILES), T range, number of T points, indices kept or None for all).
+# 'c7_cut' keeps 1254.90, 1280.00, 1333.33 and 1600.00 K of the 25-point C7H16 grid to bound the run time.
+IDT_GRIDS = {'ch4_25': (4, ('methane', 'C'), [800, 2000], 25, None),
+             'ch4_band': (4, ('methane', 'C'), [1140, 1400], 20, None),
+             'c7_cut': (3, ('n-heptane', 'CCCCCCC'), [1000, 1600], 25, (13, 14, 16, 24)),
+             }
+IGNITING_POINTS = {'ch4_25': 24, 'ch4_band': 20, 'c7_cut': 4}
+# Tripwire bound on |d ln(IDT) / d(1/T)| * R between neighbouring grid points, in kcal/mol.
+# Gas-phase ignition delays show apparent activation energies of tens of kcal/mol, NTC included.
+MAX_APPARENT_EA_KCAL = 100.0
+
+
+def _idt_grid_adapter(iteration: int, fuel: tuple[str, str], t_range: list[float]) -> CanteraIDT:
+    """
+    Build a CanteraIDT adapter for one of T3's test models with a fuel/O2/N2 mixture at phi = 1 and 10 bar.
+
+    Args:
+        iteration (int): The test-data iteration whose Cantera model is used.
+        fuel (tuple[str, str]): The fuel label and SMILES.
+        t_range (list[float]): The reactor's [T_min, T_max] in K.
+
+    Returns:
+        CanteraIDT: The adapter, with ``rmg['reactors'][0]`` holding the reactor spec.
+    """
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.iteration = iteration
+    t3.set_paths()
+    if iteration == 3:
+        fix_cantera(model_path=t3.paths['cantera annotated'])
+    t3.rmg['reactors'] = [{'type': 'gas batch constant T P', 'T': t_range, 'P': 10, 'termination_rate_ratio': 0.01}]
+    t3.rmg['species'] = [{'label': fuel[0], 'smiles': fuel[1], 'concentration': 0, 'role': 'fuel',
+                          'equivalence_ratios': [1.0]},
+                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
+                         {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
+    return _make_idt_adapter(t3)
+
+
+@functools.lru_cache(maxsize=None)
+def _production_and_full_horizon_idts(grid: str) -> tuple[tuple[float, float | None, float | None], ...]:
+    """
+    Compute, for every point of an ``IDT_GRIDS`` grid, the IDT the production path reports and the IDT
+    ``compute_idt`` finds over the full-horizon trace (``return_time_history=True``, run to ``max_idt``).
+
+    Cached per grid so the identity gate and the tripwires share one set of simulations.
+
+    Args:
+        grid (str): A key of ``IDT_GRIDS``.
+
+    Returns:
+        tuple: ``(T, production IDT, full-horizon IDT)`` per point, in grid order.
+    """
+    iteration, fuel, t_range, num_t_points, keep = IDT_GRIDS[grid]
+    adapter = _idt_grid_adapter(iteration, fuel, t_range)
+    phis, concentration_combinations = adapter.get_concentration_combinations()
+    t_list, p_list = get_t_and_p_lists(adapter.rmg['reactors'][0], num_t_points=num_t_points)
+    if keep is not None:
+        t_list = [t_list[i] for i in keep]
+    point = dict(r=0, p=p_list[0], x=concentration_combinations[0], phi=phis[0],
+                 infile=adapter.paths['cantera annotated'], save_fig=False)
+    rows = list()
+    for t in t_list:
+        production = adapter.simulate_idt_for_a_point(t=t, **point)
+        time_history = adapter.simulate_idt_for_a_point(t=t, return_time_history=True, **point)
+        full_horizon = compute_idt(time_history=time_history, radical_label=adapter.radical_label,
+                                   criterion=adapter.idt_criterion)
+        rows.append((t, production, full_horizon))
+    return tuple(rows)
+
+
+@pytest.mark.parametrize('grid', sorted(IDT_GRIDS))
+def test_production_idt_equals_full_horizon_idt(grid):
+    """
+    The IDT the production path reports equals, exactly, the IDT ``compute_idt`` finds over the
+    full-horizon trace of the same criterion: nothing may cut the trace short of ``max_idt``.
+    """
+    rows = _production_and_full_horizon_idts(grid)
+    assert sum(full is not None for _, _, full in rows) == IGNITING_POINTS[grid]
+    mismatches = [(t, production, full) for t, production, full in rows if production != full]
+    assert mismatches == []
+
+
+def test_non_igniting_point_terminates_and_returns_none():
+    """The 800 K point of the reduced CH4 grid never ignites within ``max_idt``: it must still end and report None."""
+    t, production, full = _production_and_full_horizon_idts('ch4_25')[0]
+    assert t == 800.0
+    assert production is None and full is None
+
+
+@pytest.mark.parametrize('grid', ['ch4_25', 'ch4_band'])
+def test_tripwire_idt_monotonic_in_t_methane(grid):
+    """
+    Tripwire: the CH4 IDT falls as T rises across the shipped grids (no NTC region for this model).
+    It caught the truncated IDTs on these grids; it does not fire on them today.
+    """
+    idts = [production for _, production, _ in _production_and_full_horizon_idts(grid) if production is not None]
+    assert len(idts) == IGNITING_POINTS[grid]
+    rises = [(a, b) for a, b in zip(idts, idts[1:]) if b >= a]
+    assert rises == []
+
+
+@pytest.mark.parametrize('grid', sorted(IDT_GRIDS))
+def test_tripwire_no_idt_jump_between_neighbouring_points(grid):
+    """
+    Tripwire: between neighbouring grid points, the apparent activation energy
+    ``R * |d ln(IDT) / d(1/T)|`` stays below ``MAX_APPARENT_EA_KCAL``.
+    Unlike the monotonicity tripwire, it also catches a wrong curve that is smooth and monotone,
+    as on C7H16. It does not fire on the shipped grids today.
+    """
+    gas_constant_kcal = ct.gas_constant / 4184e3
+    points = [(t, production) for t, production, _ in _production_and_full_horizon_idts(grid) if production is not None]
+    assert len(points) == IGNITING_POINTS[grid]
+    jumps = list()
+    for (t_1, idt_1), (t_2, idt_2) in zip(points, points[1:]):
+        apparent_ea = gas_constant_kcal * math.log(idt_1 / idt_2) / (1 / t_1 - 1 / t_2)
+        if abs(apparent_ea) > MAX_APPARENT_EA_KCAL:
+            jumps.append((t_1, t_2, idt_1, idt_2, apparent_ea))
+    assert jumps == []
+
+
+def test_compute_idt_radical_floor():
+    """
+    A radical that never leaves the noise floor is not an ignition, even when its d[X]/dt peaks early enough
+    to pass the horizon clause; a weak ignition in a dilute mixture still is.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    _, concentration_combinations = adapter.get_concentration_combinations()
+    point = dict(r=0, p=10.0, phi=1.0, infile=adapter.paths['cantera annotated'], save_fig=False)
+    # Stoichiometric CH4/air at 780 K: no temperature rise within max_idt, OH peaks near 1.5e-11.
+    assert adapter.simulate_idt_for_a_point(t=780.0, x=concentration_combinations[0], **point) is None
+    # Stoichiometric CH4/O2 at 0.2 % and 0.02 % in N2: ignitions with a 21 K and a 2 K rise, OH peaks near 1e-6.
+    for t, reactive_fraction in [(1200.0, 2e-3), (1400.0, 2e-4)]:
+        dilute = {'methane(1)': reactive_fraction / 3, 'O2(2)': 2 * reactive_fraction / 3, 'N2': 1 - reactive_fraction}
+        assert adapter.simulate_idt_for_a_point(t=t, x=dilute, **point) is not None
+
+
+def _radical_floor_warnings(caplog) -> list[logging.LogRecord]:
+    """Return the WARNING records ``t3.simulate.cantera_idt`` emitted, selected by ``levelno``."""
+    return [record for record in caplog.records
+            if record.name == 't3.simulate.cantera_idt' and record.levelno == logging.WARNING]
+
+
+def test_radical_floor_refusal_warns_on_the_production_path(caplog):
+    """
+    When the radical floor is the only clause that refuses an ignition, the production path logs one warning
+    per point carrying the peak and the floor, so a real ignition of a very dilute mixture is not lost in silence.
+    ``save_fig=False`` here shows the warning does not hang on the figure flag.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['reactors'][0]['T'] = 780.0
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        idt_dict = adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False)
+    assert idt_dict[0][1.0][10.0][780.0] is None
+    warnings = _radical_floor_warnings(caplog)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert f'MIN_RADICAL_PEAK_MOLE_FRACTION = {MIN_RADICAL_PEAK_MOLE_FRACTION:.0e}' in message
+    peak = float(message.split('peaks at mole fraction ')[1].split(',')[0])
+    assert 100 * 1.65352e-25 < peak < MIN_RADICAL_PEAK_MOLE_FRACTION
+
+
+def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
+    """
+    The brute-force SA worker reruns the whole grid once per species and per reaction, so the same refusal must
+    not warn there: the 780 K point that warns on the production path emits no warning through ``worker``.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['reactors'][0]['T'] = 780.0
+    work_dir = tempfile.mkdtemp()
+    try:
+        with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+            idt_dict = worker(task=('kinetics', 0),
+                              model_path=adapter.paths['cantera annotated'],
+                              work_dir=work_dir,
+                              t3=adapter.t3,
+                              paths=adapter.paths,
+                              rmg=adapter.rmg,
+                              logger=adapter.logger,
+                              atol=adapter.atol,
+                              rtol=adapter.rtol,
+                              )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    assert idt_dict[0][1.0][10.0][780.0] is None
+    assert _radical_floor_warnings(caplog) == []
 
 
 def test_get_concentration_combinations():
