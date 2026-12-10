@@ -22,7 +22,6 @@ from arc.common import almost_equal_lists, read_yaml_file
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import almost_equal, run_minimal
-import t3.simulate.cantera_idt as cantera_idt_module
 from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal, WorkerResult,
                                      calculate_arrhenius_rate_coefficient, calculate_troe_rate_coefficient,
                                      calculate_chebyshev_rate_coefficient, calculate_plog_rate_coefficient,
@@ -30,7 +29,7 @@ from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Re
                                      get_electron_count, get_h298, get_pressure_from_cantera, get_t_and_p_lists,
                                      get_top_sa_coefficients, MIN_RADICAL_PEAK_MOLE_FRACTION, perturb_enthalpy,
                                      perturb_reaction_rate_coefficient, plot_idt_vs_temperature,
-                                     summarize_brute_force_sa, worker)
+                                     log_brute_force_sa_report, summarize_brute_force_sa, worker)
 from t3.simulate.cantera_rcm import CanteraRCM
 from t3.utils.fix_cantera import fix_cantera
 
@@ -1470,7 +1469,7 @@ def test_production_and_adjoint_sa_watch_the_same_species():
     phis, combos = ct_adapter.get_concentration_combinations()
     point = dict(r=0, t=1600.0, p=10.0, x=combos[phis.index(1.0)], phi=1.0,
                  infile=ct_adapter.paths['cantera annotated'])
-    original_find_idt_index = cantera_idt_module.find_idt_index
+    original_find_idt_index = find_idt_index
     labels = list()
 
     def spy_find_idt_index(time_history, radical_label=None, **kwargs):
@@ -1606,7 +1605,7 @@ def test_compute_idt_sa_reports_dropped_and_unperturbed_coefficients(caplog):
     assert report['points_without_nominal_idt'] == [{'reactor': 0, 'phi': 1.0, 'P': 10.0, 'T': 1200.0,
                                                      'refusal': Refusal.LATE_INDEX.value, 'horizon_ended': True}]
     with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
-        cantera_idt_module.log_brute_force_sa_report(report)
+        log_brute_force_sa_report(report)
     messages = [record.getMessage() for record in caplog.records]
     assert 'SA completed: 2/2 tasks returned (0 failed, 0 retried, 1 unperturbed).' in messages
     assert any(m.startswith('SA coefficients: 1 reported, 1 dropped, 2 unperturbed; 1 of 3 points') for m in messages)
