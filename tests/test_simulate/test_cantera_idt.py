@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import shutil
+import sys
 import tempfile
 from unittest.mock import patch
 
@@ -34,8 +35,28 @@ from t3.simulate.cantera_rcm import CanteraRCM
 from t3.utils.fix_cantera import fix_cantera
 
 
-TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
-TEST_DIR_IDT = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test')
+SHARED_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
+SHARED_TEST_DIR_IDT = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test')
+# setup_module rebinds both to this worker's own copy, so no test writes into the shared tree.
+TEST_DIR = SHARED_TEST_DIR
+TEST_DIR_IDT = SHARED_TEST_DIR_IDT
+# The root of this worker's copy. Under xdist every worker runs the module teardown, so it may remove this root only.
+_WORKER_ROOT = None
+# Outputs an earlier run may have left in the shared tree; a worker's copy starts without them.
+_RUN_OUTPUTS = shutil.ignore_patterns('Figures', 'SA', 'log_archive', '*.log')
+
+
+def setup_module():
+    """
+    Copy the two shared project trees into a root that belongs to this worker alone, and point the module at it.
+    """
+    global TEST_DIR, TEST_DIR_IDT, _WORKER_ROOT
+    worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
+    _WORKER_ROOT = tempfile.mkdtemp(prefix=f't3_cantera_idt_{worker}_')
+    TEST_DIR = os.path.join(_WORKER_ROOT, os.path.basename(SHARED_TEST_DIR))
+    TEST_DIR_IDT = os.path.join(_WORKER_ROOT, os.path.basename(SHARED_TEST_DIR_IDT))
+    shutil.copytree(SHARED_TEST_DIR, TEST_DIR, ignore=_RUN_OUTPUTS)
+    shutil.copytree(SHARED_TEST_DIR_IDT, TEST_DIR_IDT, ignore=_RUN_OUTPUTS)
 
 
 def _make_idt_adapter(t3):
@@ -1486,23 +1507,61 @@ def test_production_and_adjoint_sa_watch_the_same_species():
 
 def teardown_module():
     """
-    A method that is run after all unit tests in this module.
-    Delete all project directories created during these unit tests.
+    A method that is run after all unit tests in this module, once per xdist worker.
+    Delete this worker's own root and nothing else: the shared tree and other workers' roots stay untouched.
     """
-    for test_dir_path in [TEST_DIR, TEST_DIR_IDT]:
-        log_archive = os.path.join(test_dir_path, 'log_archive')
-        if os.path.isdir(log_archive):
-            shutil.rmtree(log_archive, ignore_errors=True)
-        log_file = os.path.join(test_dir_path, 't3.log')
-        if os.path.isfile(log_file):
-            os.remove(log_file)
-        for iteration in [0, 1, 2, 3, 4, 5]:
-            figs_path = os.path.join(test_dir_path, f'iteration_{iteration}', 'Figures')
-            if os.path.isdir(figs_path):
-                shutil.rmtree(figs_path, ignore_errors=True)
-            sa_path = os.path.join(test_dir_path, f'iteration_{iteration}', 'SA')
-            if os.path.isdir(sa_path):
-                shutil.rmtree(sa_path, ignore_errors=True)
+    global TEST_DIR, TEST_DIR_IDT, _WORKER_ROOT
+    # Cached adapters hold paths under the root removed below.
+    _production_and_full_horizon_idts.cache_clear()
+    _grid_production_traces.cache_clear()
+    if _WORKER_ROOT is not None:
+        shutil.rmtree(_WORKER_ROOT, ignore_errors=True)
+    TEST_DIR, TEST_DIR_IDT, _WORKER_ROOT = SHARED_TEST_DIR, SHARED_TEST_DIR_IDT, None
+
+
+def test_teardown_removes_only_its_own_workers_paths(tmp_path, monkeypatch):
+    """
+    A module teardown removes only paths its own worker created. Under xdist each worker runs the teardown, so a
+    teardown that removes a shared path deletes figures another worker is still writing. Stand-ins for that other
+    worker: a PNG in the shared test-data tree, and a PNG under a sibling worker's root. Both must survive.
+    """
+    module = sys.modules[__name__]
+    own_root = tmp_path / 'own'
+    own_png = own_root / 'cantera_idt_test' / 'iteration_4' / 'Figures' / 'IDTs' / 'own.png'
+    sibling_png = tmp_path / 'sibling' / 'cantera_idt_test' / 'iteration_4' / 'Figures' / 'IDTs' / 'sibling.png'
+    sentinel = f'other_worker_{os.getpid()}_{tmp_path.name}'
+    shared_pngs = [os.path.join(SIMULATE_TEST_DATA_BASE_PATH, project, f'iteration_{iteration}', subdir, 'IDTs',
+                                f'{sentinel}.png')
+                   for project in ('cantera_simulator_test', 'cantera_idt_test')
+                   for iteration in (0, 4)
+                   for subdir in ('Figures', 'SA')]
+    for path in [own_png, sibling_png, *shared_pngs]:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write('png')
+    monkeypatch.setattr(module, '_WORKER_ROOT', str(own_root), raising=False)
+    monkeypatch.setattr(module, 'TEST_DIR', TEST_DIR)
+    monkeypatch.setattr(module, 'TEST_DIR_IDT', TEST_DIR_IDT)
+    try:
+        teardown_module()
+        assert [path for path in shared_pngs if not os.path.isfile(path)] == []
+        assert sibling_png.is_file()
+        assert not own_root.exists()
+    finally:
+        # Remove only the sentinel files: removing a shared directory here would be the very race under test.
+        for path in shared_pngs:
+            if os.path.isfile(path):
+                os.remove(path)
+
+
+def test_module_project_directories_live_under_the_worker_root():
+    """Every project directory this module's tests write into lies under this worker's own root."""
+    worker_root = getattr(sys.modules[__name__], '_WORKER_ROOT', None)
+    assert worker_root is not None
+    for project_directory in (TEST_DIR, TEST_DIR_IDT):
+        t3 = run_minimal(project_directory=project_directory, iteration=4, set_paths=True)
+        for key in ('figs', 'SA'):
+            assert os.path.commonpath([t3.paths[key], worker_root]) == worker_root
 
 
 class _RecordingExecutor:
