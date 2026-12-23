@@ -1493,3 +1493,51 @@ class TestTransitionStateStatmechDetection(object):
         network = self._parse(self.E0_ONLY + self.WITH_MODES + self.BY_REFERENCE + self.EMPTY_MODES)
         assert network.transition_state_labels == ('TS1', 'TS2', 'TS3', 'TS4')
         assert network.ts_labels_with_statmech == frozenset({'TS2', 'TS3'})
+
+
+class TestIndistinguishablePathReactions:
+    """
+    Two path reactions under one label are refused only when nothing else tells them apart.
+
+    RMG routinely writes the same ``reaction<N>`` label on two path reactions with different
+    transition states; those files must still parse. Sharing the label and the transition state,
+    or sharing the label while either reaction has no transition state, leaves the two blocks
+    indistinguishable, and that is refused.
+    """
+
+    @staticmethod
+    def _variant(name):
+        return os.path.join(PDEP_NETWORK_VARIANTS_DIR, f'network_duplicate_label_{name}.py')
+
+    def test_shared_label_with_distinct_transition_states_is_accepted(self):
+        network = parse_pdep_network_file(path=self._variant('distinct_ts'))
+        assert [(r.label, r.transition_state) for r in network.path_reactions] == \
+            [('reaction9', 'TS8'), ('reaction9', 'TS9')]
+
+    def test_shared_label_and_transition_state_is_refused(self):
+        with pytest.raises(ValueError, match=r"'reaction9'.*'TS8'.*'TS8'"):
+            parse_pdep_network_file(path=self._variant('shared_ts'))
+
+    def test_shared_label_with_a_missing_transition_state_is_refused(self):
+        with pytest.raises(ValueError) as excinfo:
+            parse_pdep_network_file(path=self._variant('no_ts'))
+        message = str(excinfo.value)
+        assert "'reaction9'" in message
+        assert "'TS8'" in message
+        assert 'no transition state recorded' in message
+        assert 'None' not in message
+
+    @pytest.mark.parametrize('path', [
+        os.path.join(PDEP_NETWORK_DIR, 'network4_2.py'),
+        os.path.join(TEST_DATA_BASE_PATH, 'pdep_barrierless_real', 'network0_full_cho2.py'),
+    ])
+    def test_real_networks_with_duplicate_labels_still_parse(self, path):
+        network = parse_pdep_network_file(path=path)
+        labels = [r.label for r in network.path_reactions]
+        assert len(set(labels)) < len(labels)
+
+    def test_unlabelled_reactions_are_not_a_collision(self):
+        text = ("reaction(reactants = ['A'], products = ['B'])\n"
+                "reaction(reactants = ['B'], products = ['C'])\n")
+        network = parse_pdep_network_text(text=text, network_id='synthetic_unlabelled')
+        assert len(network.path_reactions) == 2
