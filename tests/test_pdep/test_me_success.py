@@ -356,3 +356,56 @@ def test_a_truncated_output_is_rejected_by_the_expected_reaction_count(tmp_path)
     assert any('expected' in reason.lower() for reason in result.reasons), result.reasons
     # Without the count, the very same truncated file reads as a clean solve -- that is the hole.
     assert check_arkane_me_success(output_path=truncated_path, exit_code=0, stderr='').succeeded is True
+
+
+# --- Check 6: a Chebyshev fit must reproduce the ME table it was fitted to ---
+
+def _tampered_success_output(tmp_path, old: str, new: str) -> str:
+    """Copy the ``success`` fixture with one substring replaced, and return the copy's path."""
+    with open(SUCCESS_OUTPUT, 'r') as f:
+        text = f.read()
+    assert old in text
+    path = str(tmp_path / 'output.py')
+    with open(path, 'w') as f:
+        f.write(text.replace(old, new))
+    return path
+
+
+def test_fit_check_accepts_real_arkane_chebyshev_fits():
+    for name in ('success', 'success_multi'):
+        result = check_arkane_me_success(output_path=os.path.join(PDEP_ME_DIR, name, 'output.py'),
+                                         max_fit_error_log10=0.30)
+        assert result.succeeded is True, (name, result.reasons)
+
+
+def test_fit_check_refuses_a_fit_that_misses_its_own_table(tmp_path):
+    """Shifting the constant coefficient by one moves every fitted log10 k by one decade."""
+    path = _tampered_success_output(tmp_path, '[-31.1515, 0.88105', '[-30.1515, 0.88105')
+    result = check_arkane_me_success(output_path=path, max_fit_error_log10=0.30)
+    assert result.succeeded is False
+    assert any('misses its own ME table by 1.0' in reason and 'limit 0.3' in reason
+               for reason in result.reasons), result.reasons
+
+
+def test_fit_check_refuses_a_table_node_outside_the_fit_range(tmp_path):
+    path = _tampered_success_output(tmp_path, "Tmax = (2100, 'K')", "Tmax = (1500, 'K')")
+    result = check_arkane_me_success(output_path=path, max_fit_error_log10=0.30)
+    assert result.succeeded is False
+    assert any('outside the fitted range' in reason for reason in result.reasons), result.reasons
+
+
+def test_fit_check_is_off_by_default(tmp_path):
+    """Callers that do not ask for the check (the in-iteration ME solvers) see no change."""
+    path = _tampered_success_output(tmp_path, '[-31.1515, 0.88105', '[-30.1515, 0.88105')
+    assert check_arkane_me_success(output_path=path).succeeded is True
+
+
+def test_fit_check_skips_non_chebyshev_entries(tmp_path):
+    """A PDepArrhenius entry has no Chebyshev fit to measure; it is neither refused nor checked."""
+    path = str(tmp_path / 'output.py')
+    with open(path, 'w') as f:
+        f.write("#   =========== =========== \n#         T / P   1.000e+00\n#   =========== =========== \n"
+                "#         1000   1.000e+05\n#   =========== =========== \n"
+                "pdepreaction(reactants=['A'], products=['B'], kinetics=PDepArrhenius(pressures=([1], 'bar'), "
+                "arrhenius=[Arrhenius(A=(1e13, 's^-1'), n=0, Ea=(100, 'kJ/mol'), T0=(1, 'K'))]))\n")
+    assert check_arkane_me_success(output_path=path, max_fit_error_log10=0.30).succeeded is True
