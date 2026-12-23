@@ -166,6 +166,12 @@ def test_t3_sensitivity_schema():
     assert t3_sensitivity.top_SA_reactions == 10
     assert t3_sensitivity.max_sa_workers == 24  # default
 
+    assert t3_sensitivity.max_idt == 1.0  # default IDT integration horizon, seconds
+    assert T3Sensitivity(max_idt=2.5).max_idt == 2.5
+    for bad_max_idt in (0, -1.0, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(max_idt=bad_max_idt)
+
     # adapter may now be None (idt-style sweeps don't need a SA adapter)
     t3_sensitivity_no_adapter = T3Sensitivity(adapter=None, max_sa_workers=8)
     assert t3_sensitivity_no_adapter.adapter is None

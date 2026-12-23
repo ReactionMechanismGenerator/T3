@@ -1474,26 +1474,34 @@ def _use_synthetic_corrections_database(root, monkeypatch, with_no_year_key: boo
 
 class TestOneRawLevelUnderTwoSpellings(object):
     """wb97xd and wb97xd2023 are one raw computation with two fitted corrections: one level for
-    reuse admission, and the run's own resolved level for what a hybrid network emits."""
+    reuse admission, and the run's own resolved level for what a hybrid network emits.
+
+    Every test here requests the no-year spelling against a capture frozen under the year
+    spelling, with a corrections database that resolves the two to different keys, so each fails
+    when admission compares spellings literally.
+    """
 
     def test_a_capture_frozen_under_the_year_spelling_is_admitted_for_the_no_year_request(
             self, tmp_path, monkeypatch):
-        """A capture frozen as wb97xd2023 is adopted for a wb97xd/def2tzvp request."""
+        """A capture frozen as wb97xd2023 is adopted for a wb97xd/def2tzvp request that resolves to the no-year key."""
         _use_synthetic_corrections_database(tmp_path / 'db', monkeypatch, with_no_year_key=True)
         assert _normalized_model_chemistry('wb97xd/def2tzvp') == _NO_YEAR_KEY
+        assert _YEAR_KEY not in _normalized_model_chemistries('wb97xd/def2tzvp', 'wb97xd/def2tzvp')
         _write_capture_manifest(tmp_path / 'proj', ts_label='TS1', level=_CAPTURED_LEVEL)
-        adopted = adopt_prior_qm([str(tmp_path / 'proj')], 'network1_1', _CAPTURED_LEVEL,
+        adopted = adopt_prior_qm([str(tmp_path / 'proj')], 'network1_1', 'wb97xd/def2tzvp',
                                  _FIXTURE_CHANNEL_KEYS, freq_level='wb97xd/def2tzvp')
         assert set(adopted) == {'TS1'}
 
     def test_an_old_spelling_capture_plus_a_new_well_emits_one_resolved_level_and_a_scale_factor(
             self, tmp_path, monkeypatch):
-        """The hybrid carries one modelChemistry, the run's resolved level, and a frequencyScaleFactor."""
+        """A year-spelling capture adopted for a no-year run yields a hybrid carrying the run's own resolved level and a frequencyScaleFactor."""
+        _use_synthetic_corrections_database(tmp_path / 'db', monkeypatch, with_no_year_key=True)
+        config = _config()
         _write_capture_manifest(tmp_path / 'prior_project', ts_label='TS1',
                                 level=_CAPTURED_LEVEL)
         adopted = adopt_prior_qm([str(tmp_path / 'prior_project')], _NETWORK_ID,
-                                 _CAPTURED_LEVEL, _FIXTURE_CHANNEL_KEYS,
-                                 freq_level='wb97xd/def2tzvp')
+                                 config.qm.sp_level, _FIXTURE_CHANNEL_KEYS,
+                                 freq_level=config.qm.freq_level)
         assert set(adopted) == {'TS1'}
         paths, _candidates, recorder, _network_path = _arc_qm_runner_fixture(
             tmp_path, monkeypatch, capture_result=None)
@@ -1505,7 +1513,6 @@ class TestOneRawLevelUnderTwoSpellings(object):
         with open(os.path.join(species_dir, well_label.replace('(', '[').replace(')', ']') + '.py'),
                   'w') as f:
             f.write("energy = Log('output.out')\n")
-        config = _config()
 
         arc_qm_runner((), paths, config, _NETWORK_ID, adopted=adopted)
 
@@ -1514,34 +1521,37 @@ class TestOneRawLevelUnderTwoSpellings(object):
             header = [line for line in f.read().splitlines()
                       if line.startswith(('modelChemistry', 'frequencyScaleFactor'))]
         expected_level = _normalized_model_chemistry(config.qm.sp_level, config.qm.freq_level)
+        assert expected_level == _NO_YEAR_KEY
         expected_factor = assign_frequency_scale_factor(Level(repr=config.qm.freq_level))
         assert header == [f'modelChemistry = {expected_level}',
                           f'frequencyScaleFactor = {expected_factor}']
 
     def test_guard_c4_still_refuses_a_capture_and_an_adopted_artifact_on_different_numbers(
             self, tmp_path, monkeypatch):
-        """Admitting both spellings leaves the energy-reference comparison of C4 raising on a real mix."""
+        """A year-spelling capture admitted for a no-year run still meets C4: a new no-year capture with different atom energies is refused."""
+        _use_synthetic_corrections_database(tmp_path / 'db', monkeypatch, with_no_year_key=True)
+        _write_capture_manifest(tmp_path / 'prior_project', ts_label='TS1',
+                                level=_CAPTURED_LEVEL)
+        adopted = adopt_prior_qm([str(tmp_path / 'prior_project')], _NETWORK_ID,
+                                 'wb97xd/def2tzvp', _FIXTURE_CHANNEL_KEYS,
+                                 freq_level='wb97xd/def2tzvp')
+        assert set(adopted) == {'TS1'}
+        adopted_settings = _adopted_energy_settings(adopted)
+        assert adopted_settings['model_chemistry'] == _YEAR_KEY
         capture_dir = os.path.join(str(tmp_path), 'capture')
         os.makedirs(os.path.join(capture_dir, 'networks'))
         shutil.copyfile(_FIXTURE_NETWORK_PATH,
                         os.path.join(capture_dir, 'networks', f'{_NETWORK_ID}.py'))
         captured = _usable_capture_result(None, capture_dir, network_path='')
-        captured_settings = dict(_FROZEN_ENERGY_SETTINGS, model_chemistry=_NO_YEAR_KEY,
-                                 frequency_scale_factor=0.988,
-                                 atom_energies={'C': -37.84706, 'H': -0.50066, 'O': -75.07252})
+        captured_settings = dict(adopted_settings, model_chemistry=_NO_YEAR_KEY,
+                                 atom_energies=dict(adopted_settings['atom_energies'], C=-37.84))
         captured = CaptureResult(capture_dir=captured.capture_dir,
                                  manifest_path=captured.manifest_path, records=captured.records,
                                  energy_settings=captured_settings, networks=captured.networks)
         paths, candidates, recorder, _network_path = _arc_qm_runner_fixture(
             tmp_path, monkeypatch, captured)
-        prior_artifact_path = _write_prior_adopted_artifact(tmp_path, 'TS2')
-        adopted_settings = dict(captured_settings, model_chemistry=_YEAR_KEY,
-                                atom_energies={'C': -37.84000, 'H': -0.50066, 'O': -75.07252})
-        monkeypatch.setattr('t3.pdep.pes_qm.verify_capture',
-                            lambda root: _prior_verify_result(root, adopted_settings))
         with pytest.raises(ValueError, match='energy reference') as raised:
-            arc_qm_runner(candidates, paths, _config(), _NETWORK_ID,
-                          adopted={'TS2': prior_artifact_path})
+            arc_qm_runner(candidates, paths, _config(), _NETWORK_ID, adopted=adopted)
         print(f'C4 raised: {raised.value}')
         assert recorder.write_hybrid_calls == []
 
