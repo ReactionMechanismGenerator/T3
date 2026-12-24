@@ -732,6 +732,7 @@ class T3:
         """
         Restart T3 by looking for existing iteration folders.
         Restarts ARC if it ran and did not terminate.
+        Sets ``self.iteration`` to the latest existing iteration, also when the returned number is the next one.
 
         Returns:
             Tuple[int, bool, bool]:
@@ -743,6 +744,8 @@ class T3:
         if i_max == 0:
             self.logger.info("No existing iteration folders were found. Starting T3 from scratch.")
             return i_max, True, False
+        # The ARC restart handlers below report self.iteration, before the loop in execute() sets it.
+        self.iteration = i_max
 
         self.load_species_and_reactions()
 
