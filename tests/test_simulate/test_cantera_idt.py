@@ -6,9 +6,11 @@ t3 tests test_cantera_idt module
 
 import concurrent.futures as cf
 import functools
+import importlib
 import logging
 import math
 import os
+import pickle
 import shutil
 import sys
 import tempfile
@@ -1641,6 +1643,94 @@ def test_sensitivity_max_idt_defaults_to_one_second():
     assert adapter.max_idt == 1.0
     _, detections = adapter.detect_idt_for_all_reactors(save_fig=False)
     assert detections[(0, 1.0, 10.0, 800.0)].horizon_ended is True
+
+
+def _idt_adapter_classes(base: type = CanteraIDT) -> list[type]:
+    """Return ``base`` and every subclass of it, at any depth, that importing ``t3.simulate`` defines."""
+    importlib.import_module('t3.simulate')
+    return [base] + [cls for subclass in base.__subclasses__() for cls in _idt_adapter_classes(subclass)]
+
+
+def _brute_force_submits(adapter: CanteraIDT, fail_once: tuple | None = None) -> list[tuple]:
+    """
+    Run the brute-force SA with a pool that runs nothing, and return every ``(fn, args, kwargs)`` it submits.
+
+    Args:
+        adapter (CanteraIDT): The adapter, after its base run.
+        fail_once (tuple, optional): A task whose first submit fails, so that it is submitted again as a retry.
+    """
+    submits = list()
+
+    class _TaskRecordingExecutor(_RecordingExecutor):
+        def submit(self, fn, *args, **kwargs):
+            first = args[0] not in [args_[0] for _, args_, _ in submits]
+            submits.append((fn, args, kwargs))
+            future = cf.Future()
+            if first and args[0] == fail_once:
+                future.set_exception(RuntimeError('Simulated worker failure'))
+            else:
+                future.set_result(WorkerResult(idt=dict(), refusals=dict(), perturbed=False))
+            return future
+
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _TaskRecordingExecutor):
+        adapter.get_sa_coefficients()
+    return submits
+
+
+@pytest.mark.parametrize('adapter_class', _idt_adapter_classes())
+def test_zero_perturbation_worker_idt_equals_base_idt(adapter_class):
+    """
+    With a perturbation of zero, ``worker`` returns the base IDT at every working point, for every adapter class
+    that inherits the brute-force SA. It is called with the arguments the SA submits, without the process pool.
+    """
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [1000, 1200, 1600], adapter_class=adapter_class)
+    adapter.delta_h = adapter.delta_k = 0
+    adapter.simulate()
+    base = adapter.reactor_idt_dict[0][1.0][10.0]
+    assert len(base) == 3 and [idt for idt in base.values() if idt is None or not math.isfinite(idt)] == []
+    submits = {args[0]: (fn, args, kwargs) for fn, args, kwargs in _brute_force_submits(adapter)}
+    differences = dict()
+    for task in [('kinetics', 0), ('thermo', 0)]:
+        fn, args, kwargs = submits[task]
+        assert fn is worker and kwargs['delta_h'] == kwargs['delta_k'] == 0
+        result = fn(*args, **kwargs)
+        assert result.perturbed is True and result.refusals == dict()
+        for t, idt in result.idt[0][1.0][10.0].items():
+            differences[(*task, t)] = idt / base[t] - 1
+    assert len(differences) == 6
+    assert {key: diff for key, diff in differences.items() if not math.isfinite(diff) or abs(diff) >= 1e-6} == dict()
+
+
+@pytest.mark.parametrize('adapter_class', _idt_adapter_classes())
+def test_brute_force_submits_carry_the_adapter_class_through_pickle(adapter_class):
+    """Every submit, the retry with a halved delta included, still names the caller's class after a pickle round trip."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [1600, 1600], adapter_class=adapter_class)
+    adapter.simulate()
+    task = ('kinetics', 0)
+    submits = [pickle.loads(pickle.dumps(submit)) for submit in _brute_force_submits(adapter, fail_once=task)]
+    assert len(submits) == adapter.num_ct_species + adapter.num_ct_reactions + 1
+    assert [kwargs['delta_k'] for _, args, kwargs in submits if args[0] == task] == [DELTA_K, DELTA_K / 2]
+    assert [args[0] for _, args, kwargs in submits if kwargs.get('adapter_class') is not adapter_class] == []
+
+
+def test_worker_defaults_to_cantera_idt():
+    """Called without ``adapter_class``, ``worker`` integrates in ``CanteraIDT``'s constant-volume reactor."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [1600, 1600])
+    adapter.simulate()
+    os.makedirs(adapter.paths['SA'], exist_ok=True)
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+                    adapter.paths, adapter.rmg, adapter.logger, delta_k=0, atol=adapter.atol, rtol=adapter.rtol)
+    assert result.idt[0][1.0][10.0][1600.0] == pytest.approx(adapter.reactor_idt_dict[0][1.0][10.0][1600.0], rel=1e-6)
+
+
+@pytest.mark.parametrize('adapter_class', _idt_adapter_classes())
+def test_simulate_logs_the_class_that_runs(adapter_class, capsys):
+    """The line ``simulate()`` logs at its start names the class of the adapter, not the class that defines it."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [1600, 1600], adapter_class=adapter_class)
+    capsys.readouterr()
+    adapter.simulate()
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith('Running a simulation')]
+    assert lines == [f'Running a simulation using {adapter_class.__name__}...']
 
 
 def _sa_warnings(caplog) -> list[str]:
