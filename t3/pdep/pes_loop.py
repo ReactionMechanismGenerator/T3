@@ -716,6 +716,10 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             reason = 'no qm_runner configured: explored and drew the diagram only, nothing was computed.'
             if tracker is not None and not offered:  # the record has no label to show: name the entries
                 reason += f' {_selection_outcome()[1]}'
+            elif tracker is not None:
+                held = '; '.join(f'{entry.label} ({entry.identity}): {entry.reason}' for entry in
+                                 tracker.not_computed(computed_channels, unoffered) if entry.reason != unoffered)
+                reason += f' Selected and not offered: {held}.' if held else ''
             _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                               diagram_path=diagram_path,
                                               queued_ts_labels=tuple(candidate.ts_label

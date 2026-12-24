@@ -1675,6 +1675,20 @@ class TestSelectionList(object):
         assert (record.status, record.reason) == (PES_LOOP_DIAGRAM_ONLY, result.reason)
         assert record.queued_ts_labels == ()
 
+    def test_a_dry_run_names_what_it_does_not_offer_beside_what_it_does(self, tmp_path, monkeypatch):
+        result, _, _ = _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS0', 'TS1'], 'wells': ['A0']},
+                                     families=['R_Recombination', _BARRIERED], isomers=('A0', 'B1'), runner=False)
+        assert result.status == PES_LOOP_DIAGRAM_ONLY
+        (record,) = result.rounds
+        assert record.queued_ts_labels == ('TS1',)
+        assert 'nothing was computed' in result.reason
+        assert 'TS0 (A0 <=> B0): it is barrierless' in result.reason
+        assert re.search(r'\bA0 \([^)]+\): QM of a well by itself is not built yet', result.reason)
+        assert 'TS1' not in result.reason, 'it is offered'
+        assert 'B1' not in result.reason, 'it was not asked for'
+        assert (record.status, record.reason) == (result.status, result.reason)
+        assert _saved(tmp_path, record) == (result.status, result.reason)
+
     def test_wells_only_with_a_runner_is_incomplete_and_names_them(self, tmp_path, monkeypatch):
         result, offered, _ = _selected_run(monkeypatch, tmp_path, {'wells': ['A0', 'B1']},
                                            isomers=('A0', 'B1', 'A2'))
