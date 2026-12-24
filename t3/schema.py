@@ -1383,6 +1383,7 @@ class PESTerminationSection(PESStrictSection):
     # strict=True because bool is a subclass of int: without it, `max_rounds: true` in a YAML
     # input validates happily as 1 and silently caps the loop at a single round.
     max_rounds: Annotated[int, Field(gt=0, strict=True)] = 5
+    # With False, a transition state that failed is asked for again each round, up to max_rounds.
     stop_when_no_new_ts: bool = True
 
 

@@ -104,12 +104,21 @@ qm:
   max_transition_states_per_round: 10
   min_delta_ln_k: 1.0e-03
 
+# To say yourself what is computed, remove `qm.scope` above and add `selection`:
+# either `all`, or a list of labels as the network file spells them
+# (`transition_states`, `wells`). There is then no sensitivity floor. The QM of
+# a well is not built yet: the run names such a well as not computed.
+# selection: {transition_states: [TS1, TS3]}
+# A requested transition state means the path between its two ends in the
+# explored network: two paths between the same ends cannot be told apart by a list.
+
 termination:
   # Each round costs a full ARC project, so this is a real spending cap.
   max_rounds: 5
   # Stop as soon as a round turns up no new transition state worth computing,
   # rather than re-exploring an already-converged surface until the budget runs
-  # out.
+  # out. With `false`, a transition state that failed is asked for again each
+  # round, up to `max_rounds`.
   stop_when_no_new_ts: true
 
 reuse:

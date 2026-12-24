@@ -23,6 +23,7 @@ from t3.pdep.pes_loop import (PES_LOOP_CONVERGED, PES_LOOP_DIAGRAM_ONLY, PES_LOO
                               _build_explorer_config,
                               hybrid_network_path, run_pes_loop)
 from t3.pdep.pes_rounds import round_paths
+from t3.pdep.pes_sa import run_round_me_sensitivity
 from t3.schema import PESLoopConfig
 
 
@@ -1365,6 +1366,7 @@ class TestUnmeasurableTermination(object):
 _BARRIERED = '1,2_Insertion_CO'
 _LIMIT = ('The QM of a computed transition state reaches the next network as a fitted high-pressure '
           'rate, and the QM of a well is not computed yet.')
+_ASKS_FOR = ' asks for '
 
 
 def _selected_run(monkeypatch, tmp_path, selection='all', families=(_BARRIERED,) * 5, cap=2, max_rounds=5,
@@ -1374,8 +1376,8 @@ def _selected_run(monkeypatch, tmp_path, selection='all', families=(_BARRIERED,)
 
     Args:
         never (tuple): The TS labels whose QM never converges.
-        evidence: What the sensitivity run returns, or the exception it raises. By default every
-            TS has the same finite row.
+        evidence: What the sensitivity run returns, the exception it raises, or a function to call
+            in its place. By default every TS has the same finite row.
         explorer: Passed to ``_stub_explorer``.
 
     Returns:
@@ -1387,6 +1389,8 @@ def _selected_run(monkeypatch, tmp_path, selection='all', families=(_BARRIERED,)
     def _fake_sa(**kwargs):
         if isinstance(evidence, Exception):
             raise evidence
+        if callable(evidence):
+            return evidence(**kwargs)
         return {f'TS{i}': (0.05, 418.4) for i in range(10)} if evidence is None else evidence
 
     monkeypatch.setattr('t3.pdep.pes_loop.run_round_me_sensitivity', _fake_sa)
@@ -1474,6 +1478,26 @@ class TestSelectionAll(object):
         assert 'no sensitivity coefficient' in caplog.text and 'TS1' in caplog.text
         assert result.status == PES_LOOP_CONVERGED
 
+    def test_a_malformed_sensitivity_file_does_not_end_the_run(self, tmp_path, monkeypatch, caplog):
+        """The real sensitivity step reads the real file; only the Arkane job, which writes a
+        malformed one here, and the writer of its input are stand-ins."""
+        def _arkane_writes_malformed_yaml(*, input_file, output_directory, logger=None, timeout=None):
+            os.makedirs(os.path.join(output_directory, 'sensitivity'))
+            with open(os.path.join(output_directory, 'sensitivity', 'sa_coefficients.yml'), 'w') as f:
+                f.write('A0 <=> B0: {TS0: [0.05\n')
+            return True
+
+        monkeypatch.setattr('t3.pdep.pes_sa.write_arkane_network_input_file', lambda **kwargs: None)
+        monkeypatch.setattr('t3.pdep.pes_sa.run_arkane_job', _arkane_writes_malformed_yaml)
+        with caplog.at_level(logging.WARNING, logger='t3.pdep.pes_loop'):
+            result, offered, _ = _selected_run(monkeypatch, tmp_path, families=[_BARRIERED] * 2,
+                                               evidence=run_round_me_sensitivity)
+        assert _labels(offered) == [('TS0', 'TS1')]
+        assert [(c.coefficient, c.delta_ln_k) for c in offered[0]] == [(None, None)] * 2
+        assert 'computing TS0, TS1 as requested, with no sensitivity coefficient' in caplog.text
+        assert 'the sensitivity analysis failed: while parsing' in caplog.text
+        assert result.status == PES_LOOP_CONVERGED
+
     def test_max_rounds_names_every_entry_not_computed(self, tmp_path, monkeypatch, caplog):
         with caplog.at_level(logging.WARNING, logger='t3.pdep.pes_loop'):
             result, _, _ = _selected_run(monkeypatch, tmp_path, max_rounds=2)
@@ -1531,6 +1555,26 @@ class TestSelectionAll(object):
         assert result.status == PES_LOOP_FAILED
         assert [entry.label for entry in result.not_computed] == ['TS2', 'TS3', 'TS4']
         assert {entry.reason for entry in result.not_computed} == {'not offered: the run failed first'}
+
+    @pytest.mark.parametrize('how', [{'selection': 'all'}, {'selection': None, 'qm': {'scope': 'all'}}])
+    def test_all_warns_once_per_run_how_much_it_asks_for(self, tmp_path, monkeypatch, caplog, how):
+        """The counts are those of the explored network: the barrierless channel is not in them."""
+        with caplog.at_level(logging.WARNING, logger='t3.pdep.pes_loop'):
+            result, _, _ = _selected_run(monkeypatch, tmp_path, isomers=('A0', 'B1'),
+                                         families=[_BARRIERED] * 3 + ['R_Recombination'], **how)
+        assert len(result.rounds) >= 2
+        lines = [record for record in caplog.records if _ASKS_FOR in record.getMessage()]
+        assert len(lines) == 1
+        assert lines[0].levelno == logging.WARNING
+        assert 'asks for 3 transition state(s) and 2 well(s) of the explored network' in lines[0].getMessage()
+        assert 'sensitivity floor (qm.min_delta_ln_k) does not apply' in lines[0].getMessage()
+
+    @pytest.mark.parametrize('selection', [None, {'transition_states': ['TS0', 'TS1', 'TS2'], 'wells': ['A0']}])
+    def test_only_all_warns_how_much_it_asks_for(self, tmp_path, monkeypatch, caplog, selection):
+        with caplog.at_level(logging.WARNING, logger='t3.pdep.pes_loop'):
+            result, _, _ = _selected_run(monkeypatch, tmp_path, selection, isomers=('A0', 'B1'))
+        assert len(result.rounds) >= 2
+        assert _ASKS_FOR not in caplog.text and 'does not apply' not in caplog.text
 
     def test_a_dry_run_lists_every_entry_that_would_be_sent(self, tmp_path, monkeypatch):
         result, _, _ = _selected_run(monkeypatch, tmp_path, runner=False)
@@ -1593,6 +1637,27 @@ class TestSelectionList(object):
         assert result.status == PES_LOOP_INCOMPLETE
         assert [(entry.label, entry.kind, entry.reason) for entry in result.not_computed] == [
             ('A0', 'well', 'QM of a well by itself is not built yet')]
+
+    def test_a_dry_run_of_wells_only_is_a_dry_run_and_lists_them(self, tmp_path, monkeypatch):
+        result, _, calls = _selected_run(monkeypatch, tmp_path, {'wells': ['A0', 'B1']},
+                                         isomers=('A0', 'B1', 'A2'), runner=False)
+        assert result.status == PES_LOOP_DIAGRAM_ONLY
+        assert 'nothing was computed' in result.reason
+        for label in ('A0', 'B1'):
+            assert re.search(rf'\b{label} \([^)]+\): QM of a well by itself is not built yet', result.reason)
+        assert 'A2' not in result.reason, 'it was not asked for'
+        (record,) = result.rounds
+        assert len(calls) == 1
+        assert (record.status, record.reason) == (PES_LOOP_DIAGRAM_ONLY, result.reason)
+        assert record.queued_ts_labels == ()
+
+    def test_wells_only_with_a_runner_is_incomplete_and_names_them(self, tmp_path, monkeypatch):
+        result, offered, _ = _selected_run(monkeypatch, tmp_path, {'wells': ['A0', 'B1']},
+                                           isomers=('A0', 'B1', 'A2'))
+        assert offered == []
+        assert result.status == result.rounds[0].status == PES_LOOP_INCOMPLETE
+        assert [(entry.label, entry.reason) for entry in result.not_computed] == [
+            (label, 'QM of a well by itself is not built yet') for label in ('A0', 'B1')]
 
     def test_an_adopted_entry_is_not_sent_again_and_counts_as_computed(self, tmp_path, monkeypatch):
         artifact = tmp_path / 'TS0.py'
@@ -1665,7 +1730,7 @@ def _pinned_run(monkeypatch, project_directory, scope, cap):
 class TestARunWithoutASelectionIsAsBefore(object):
     """The records in tests/data/pes_loop_pin were written by ``_pinned_run`` on the commit before
     ``selection`` existed. Such a run queues the same transition states, and its records are equal
-    byte for byte but for the one new field."""
+    byte for byte."""
 
     @pytest.mark.parametrize('scope, cap, expected_offers', [
         ('sensitive', 2, [('TS2', 'TS4'), ('TS7', 'TS1')]),
@@ -1678,7 +1743,7 @@ class TestARunWithoutASelectionIsAsBefore(object):
         for index, text in enumerate(records):
             with open(os.path.join(_PIN_DIR, f'{scope}_round_{index}.yml')) as f:
                 expected = f.read()
-            assert re.sub(r'(?m)^deferred_ts_labels:.*\n(?:- .*\n)*', '', text) == expected
+            assert text == expected
 
 
 class TestRoundRecordPersistence(object):
@@ -1736,6 +1801,21 @@ class TestRoundRecordPersistence(object):
             assert payload['queued_ts_labels'] == list(record.queued_ts_labels)
             assert [entry['label'] for entry in payload['skipped']] == \
                    [skip.label for skip in record.skipped]
+
+    @pytest.mark.parametrize('kwargs, deferred', [
+        ({}, [['TS2', 'TS3', 'TS4'], ['TS4'], [], []]),
+        ({'fail_from': 1}, [['TS2', 'TS3', 'TS4'], []]),
+        ({'runner': False}, [[]])])
+    def test_under_a_selection_every_record_file_has_the_deferred_field(self, tmp_path, monkeypatch,
+                                                                        kwargs, deferred):
+        """Also when it is empty, and also in a failed round and in a dry run."""
+        result, _, _ = _selected_run(monkeypatch, tmp_path, **kwargs)
+        payloads = []
+        for record in result.rounds:
+            root = round_paths(str(tmp_path), record.index, network_id='network1_1').root
+            with open(os.path.join(root, 'round_record.yml')) as f:
+                payloads.append(yaml.safe_load(f))
+        assert [payload['deferred_ts_labels'] for payload in payloads] == deferred
 
     def test_a_failed_record_write_never_fails_the_round(self, tmp_path, monkeypatch, config,
                                                          caplog):
