@@ -49,6 +49,7 @@ def _describe_entry(label: str,
                     ) -> str:
     """
     Describe one ARC ``status.yml`` entry as ARC's errors text followed by the incomplete job types.
+    If there is nothing to report, a field that is missing or has the wrong type is named as not readable.
 
     Args:
         label (str): The ARC species label, used when the entry is missing.
@@ -59,13 +60,21 @@ def _describe_entry(label: str,
     """
     if not isinstance(entry, dict):
         return f'cause unavailable: no entry for {label} in ARC status file'
-    parts = list()
+    parts, unreadable = list(), list()
     errors = entry.get('errors')
-    if isinstance(errors, str) and errors.strip().rstrip(';').strip():
+    if not isinstance(errors, str):
+        unreadable.append('errors')
+    elif errors.strip().rstrip(';').strip():
         parts.append(f'ARC errors: {errors.strip().rstrip(";").strip()}')
     job_types = entry.get('job_types')
-    if isinstance(job_types, dict):
+    if not isinstance(job_types, dict):
+        unreadable.append('job_types')
+    else:
         incomplete = sorted(str(job_type) for job_type, done in job_types.items() if done is False)
         if incomplete:
             parts.append(f'incomplete job types: {", ".join(incomplete)}')
-    return '; '.join(parts) if parts else 'ARC recorded no incomplete job type and no error'
+    if parts:
+        return '; '.join(parts)
+    if unreadable:
+        return f'cause unavailable: {" and ".join(unreadable)} not readable in ARC status file'
+    return 'ARC recorded no incomplete job type and no error'

@@ -86,5 +86,39 @@ def test_entry_with_unexpected_types(tmp_path):
     path = os.path.join(tmp_path, 'status.yml')
     save_yaml_file(path=path, content={'s1': {'job_types': ['opt'], 'errors': None}, 's2': 'text'})
     causes = read_arc_failure_causes(path=path, labels=['s1', 's2'])
-    assert causes['s1'] == 'ARC recorded no incomplete job type and no error'
+    assert causes['s1'] == 'cause unavailable: errors and job_types not readable in ARC status file'
     assert causes['s2'] == 'cause unavailable: no entry for s2 in ARC status file'
+
+
+def test_unreadable_errors_field_is_not_reported_as_no_error(tmp_path):
+    """Test that an entry whose fields both have the wrong type is reported as unavailable"""
+    path = os.path.join(tmp_path, 'status.yml')
+    save_yaml_file(path=path, content={'s1': {'job_types': ['opt'], 'errors': ['SCF failed']}})
+    causes = read_arc_failure_causes(path=path, labels=['s1'])
+    assert causes['s1'] == 'cause unavailable: errors and job_types not readable in ARC status file'
+
+
+def test_empty_entry_is_not_reported_as_no_error(tmp_path):
+    """Test that an entry without any field is reported as unavailable"""
+    path = os.path.join(tmp_path, 'status.yml')
+    save_yaml_file(path=path, content={'s1': {}})
+    causes = read_arc_failure_causes(path=path, labels=['s1'])
+    assert causes['s1'] == 'cause unavailable: errors and job_types not readable in ARC status file'
+
+
+def test_only_the_unreadable_field_is_named(tmp_path):
+    """Test that a readable field with nothing to report is not named as unreadable"""
+    path = os.path.join(tmp_path, 'status.yml')
+    save_yaml_file(path=path, content={'s1': {'job_types': {'opt': True}, 'errors': None},
+                                       's2': {'job_types': ['opt'], 'errors': ''}})
+    causes = read_arc_failure_causes(path=path, labels=['s1', 's2'])
+    assert causes['s1'] == 'cause unavailable: errors not readable in ARC status file'
+    assert causes['s2'] == 'cause unavailable: job_types not readable in ARC status file'
+
+
+def test_readable_errors_beside_unreadable_job_types(tmp_path):
+    """Test that a readable error text is reported when the job types have the wrong type"""
+    path = os.path.join(tmp_path, 'status.yml')
+    save_yaml_file(path=path, content={'s1': {'job_types': ['opt'], 'errors': 'SCF failed'}})
+    causes = read_arc_failure_causes(path=path, labels=['s1'])
+    assert causes['s1'] == 'ARC errors: SCF failed'
