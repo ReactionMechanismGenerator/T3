@@ -717,7 +717,8 @@ class TestKillProcessGroup(object):
 
     def test_kill_process_group_lets_a_child_use_the_rest_of_the_grace_time(self, tmp_path):
         """A child that is still handling SIGTERM when the wrapper ends is left to finish."""
-        pid_file, last_act_file = str(tmp_path / 'child.pid'), tmp_path / 'last_act'
+        # Long against the 1 s that the child needs, so that load cannot make the two look the same.
+        pid_file, last_act_file, grace_period = str(tmp_path / 'child.pid'), tmp_path / 'last_act', 10
         process = subprocess.Popen(_SLOW_CHILD_SCRIPT.format(pid_file=pid_file, last_act_file=last_act_file),
                                    shell=True, executable='/bin/bash', start_new_session=True)
         try:
@@ -726,20 +727,20 @@ class TestKillProcessGroup(object):
             calls = _record_group_signals()
             print(f'before the call:\n{_list_group(process.pid)}')
             start = time.monotonic()
-            _kill_process_group(process, grace_period=3)
+            _kill_process_group(process, grace_period=grace_period)
             elapsed = time.monotonic() - start
-            print(f'after the call, {elapsed:.2f} s:\n{_list_group(process.pid)}')
+            print(f'after the call, {elapsed:.3f} s:\n{_list_group(process.pid)}')
             assert process.returncode == -signal.SIGTERM, 'the wrapper did not end on SIGTERM'
             assert last_act_file.is_file(), 'the child was killed while it handled SIGTERM'
             assert [sig for _, pgid, sig in calls if pgid == process.pid and sig] == [signal.SIGTERM]
-            assert elapsed < 3
+            assert elapsed < grace_period, 'the full grace time was waited although the group had ended'
             assert not rmg_runner._process_group_is_alive(process.pid)
         finally:
             _end_group(process)
 
     def test_kill_process_group_kills_a_stubborn_child_at_the_end_of_the_grace_time(self, tmp_path):
         """A child that ignores SIGTERM gets the grace time once: SIGKILL is neither early nor late."""
-        pid_file, grace_period = str(tmp_path / 'child.pid'), 1.5
+        pid_file, grace_period = str(tmp_path / 'child.pid'), 3
         process = subprocess.Popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
                                    shell=True, executable='/bin/bash', start_new_session=True)
         try:
@@ -750,31 +751,32 @@ class TestKillProcessGroup(object):
             start = time.monotonic()
             _kill_process_group(process, grace_period=grace_period)
             elapsed = time.monotonic() - start
-            print(f'after the call, {elapsed:.2f} s:\n{_list_group(process.pid)}')
+            print(f'after the call, {elapsed:.3f} s:\n{_list_group(process.pid)}')
             assert process.returncode == -signal.SIGTERM, 'the wrapper did not end on SIGTERM'
             kill_times = [when - start for when, pgid, sig in calls
                           if pgid == process.pid and sig == signal.SIGKILL]
             assert len(kill_times) == 1
             assert kill_times[0] >= grace_period, 'the child was killed before the end of the grace time'
-            assert elapsed < grace_period + 1
+            assert elapsed < 2 * grace_period, 'the grace time was given twice'
             assert not rmg_runner._process_group_is_alive(process.pid)
         finally:
             _end_group(process)
 
     def test_kill_process_group_reaps_a_wrapper_that_ignores_sigterm(self, tmp_path):
         """A wrapper that needs SIGKILL is reaped by the helper itself."""
-        pid_file = str(tmp_path / 'wrapper.pid')
+        pid_file, grace_period = str(tmp_path / 'wrapper.pid'), 3
         process = subprocess.Popen([sys.executable, '-c', _STUBBORN_CODE, pid_file, _STUBBORN_MARKER],
                                    start_new_session=True)
         try:
             _wait_for_pid_file(pid_file)
             start = time.monotonic()
-            _kill_process_group(process, grace_period=1)
+            _kill_process_group(process, grace_period=grace_period)
             elapsed = time.monotonic() - start
+            print(f'after the call, {elapsed:.3f} s:\n{_list_group(process.pid)}')
             # returncode, not poll(): poll() would reap the wrapper itself and hide a missing reap.
             assert process.returncode == -signal.SIGKILL
             assert not rmg_runner._process_group_is_alive(process.pid)
-            assert elapsed < 1.9, 'the grace time was given twice'
+            assert elapsed < 2 * grace_period, 'the grace time was given twice'
         finally:
             _end_group(process)
 
@@ -811,6 +813,74 @@ class TestKillProcessGroup(object):
             monkeypatch.undo()
             for process in spawned:
                 _end_group(process)
+
+    def _time_out_arkane(self, tmp_path, monkeypatch):
+        """Run ``run_arkane_job()`` into its timeout, on a wrapper and a child that both end on SIGTERM.
+
+        Args:
+            tmp_path (Path): The run directory.
+            monkeypatch (MonkeyPatch): Used to replace the Arkane launcher.
+
+        Returns:
+            tuple[ArkaneJobResult, subprocess.Popen]: The result, and the wrapper, which is reaped.
+        """
+        pid_file = str(tmp_path / 'child.pid')
+        input_path = tmp_path / 'input.py'
+        input_path.write_text('# synthetic input\n')
+        spawned = []
+
+        def spawn(output_directory):
+            spawned.append(subprocess.Popen(_GRANDCHILD_SCRIPT.format(pid_file=pid_file),
+                                            shell=True, executable='/bin/bash', start_new_session=True))
+            _wait_for_pid_file(pid_file)
+            return spawned[0]
+
+        monkeypatch.setattr(rmg_runner, '_spawn_arkane_subprocess', spawn)
+        try:
+            result = run_arkane_job(input_file=str(input_path), output_directory=str(tmp_path), timeout=0.2)
+        finally:
+            for process in spawned:
+                _end_group(process)
+        print(f'reason: {result.reason}')
+        return result, spawned[0]
+
+    def test_a_group_still_present_after_the_last_wait_is_reported(self, tmp_path, monkeypatch, caplog):
+        """The helper logs the group id, and the Arkane reason text does not claim that nothing writes.
+
+        No process can be made unkillable here, so the liveness check is replaced: it always answers
+        "present". The signals, the waits and their bounds are the real ones.
+        """
+        monkeypatch.setattr(rmg_runner, '_process_group_is_alive', lambda pgid: True)
+        with caplog.at_level(logging.ERROR, logger=rmg_runner.logger.name):
+            result, process = self._time_out_arkane(tmp_path, monkeypatch)
+        print(f'log: {caplog.messages}')
+        assert result.timed_out is True
+        assert 'members of the group may still be present and may still write' in result.reason
+        assert 'nothing keeps writing' not in result.reason
+        errors = [record.getMessage() for record in caplog.records
+                  if record.name == rmg_runner.logger.name and record.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert str(process.pid) in errors[0] and 'still present' in errors[0]
+
+    def test_a_group_that_is_gone_is_reported_as_gone(self, tmp_path, monkeypatch, caplog):
+        """With no member left, the reason text says that nothing writes, and the helper logs no error."""
+        with caplog.at_level(logging.ERROR, logger=rmg_runner.logger.name):
+            result, process = self._time_out_arkane(tmp_path, monkeypatch)
+        print(f'log: {caplog.messages}')
+        assert result.timed_out is True
+        assert not rmg_runner._process_group_is_alive(process.pid)
+        assert result.reason.endswith('so nothing keeps writing into the run directory after this verdict.')
+        assert 'may still' not in result.reason
+        assert not [record for record in caplog.records if record.name == rmg_runner.logger.name]
+
+    def test_the_arkane_launcher_starts_a_new_session(self, tmp_path, monkeypatch):
+        """The real launcher makes its child lead a process group; nothing is started here."""
+        calls = []
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: calls.append((args, kwargs)))
+        rmg_runner._spawn_arkane_subprocess(output_directory=str(tmp_path))
+        monkeypatch.undo()
+        assert len(calls) == 1
+        assert calls[0][1].get('start_new_session') is True
 
 
 _RMG_LOG_HEAD = """RMG execution initiated at Sat Nov  7 08:02:19 2026

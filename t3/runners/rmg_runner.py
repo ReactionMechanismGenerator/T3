@@ -328,6 +328,8 @@ def _kill_process_group(process: 'subprocess.Popen', grace_period: float = _KILL
     running. The child is started with ``start_new_session=True``, which makes it the leader of
     its own process group, so signalling that group reaches the whole tree.
 
+    Every wait is bounded. A group that is still present after the last one is logged as an error.
+
     Args:
         process (subprocess.Popen): The process to kill, started with ``start_new_session=True``.
         grace_period (float, optional): Max seconds from SIGTERM to SIGKILL, for the whole group.
@@ -351,6 +353,8 @@ def _kill_process_group(process: 'subprocess.Popen', grace_period: float = _KILL
         deadline = time.monotonic() + _KILL_GRACE_PERIOD_S
         while _process_group_is_alive(pgid) and time.monotonic() < deadline:
             time.sleep(0.05)
+        if _process_group_is_alive(pgid):
+            logger.error(f'Process group {pgid} is still present after SIGKILL and the last wait for its end.')
 
 
 def _process_group_is_alive(pgid: int) -> bool:
@@ -359,8 +363,7 @@ def _process_group_is_alive(pgid: int) -> bool:
     Signal 0 performs the permission and existence checks without delivering anything. This is
     checked against the whole *group* rather than against the direct child, because the child is
     a shell wrapper: it can exit while the RMG process it spawned is still running, which is the
-    orphan this module exists to prevent. Escalating to ``SIGKILL`` unconditionally would instead
-    risk signalling an unrelated group, should the PGID have been recycled in the meantime.
+    orphan this module exists to prevent. A group that holds only zombies reads as present too.
 
     Args:
         pgid (int): The process group id to probe.
@@ -877,6 +880,10 @@ def run_arkane_job(input_file: str,
             reason = (f'Arkane run in {output_directory} timed out after {timeout} s; its process '
                       f'group was killed (SIGTERM, then SIGKILL after {_ARKANE_KILL_GRACE_SECONDS} s) '
                       f'so nothing keeps writing into the run directory after this verdict.')
+            if _process_group_is_alive(process.pid):
+                reason = (f'Arkane run in {output_directory} timed out after {timeout} s; its process '
+                          f'group was sent SIGTERM, then SIGKILL after {_ARKANE_KILL_GRACE_SECONDS} s, but '
+                          f'members of the group may still be present and may still write into the run directory.')
             if logger:
                 logger.error(reason)
             return ArkaneJobResult(succeeded=False, timed_out=True, reason=reason)
