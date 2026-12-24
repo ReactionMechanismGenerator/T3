@@ -1133,6 +1133,38 @@ class TestArcQmRunnerSensitivityEvidence(object):
         assert _FakeARC.execute_calls == 0
         assert recorder.capture_ts_artifacts_calls == []
 
+    def test_a_requested_candidate_needs_no_evidence_and_its_capture_says_so(self, tmp_path, monkeypatch):
+        """Under a ``selection`` the request is the reason, so there may be no coefficient."""
+        paths, candidates, recorder, network_path = _arc_qm_runner_fixture(
+            tmp_path, monkeypatch, capture_result=None)
+        recorder.capture_result = _empty_capture_result(os.path.join(str(tmp_path), 'capture'))
+        naked = (_candidate(ts_label='TS1', reactants=('O-2(13598)', 'CO2(11)'),
+                            products=('O=C1OO1(21648)',), coefficient=None, delta_ln_k=None),)
+        requested = PESLoopConfig(pes={'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}},
+                                  selection={'transition_states': ['TS1']})
+        arc_qm_runner(naked, paths, requested, _NETWORK_ID)
+        assert _FakeARC.execute_calls == 1
+        (call,) = recorder.capture_ts_artifacts_calls
+        assert call['selection_basis'] == 'requested'
+        assert call['sensitivity_by_ts'] == {(_NETWORK_ID, 'TS1'): (None, None)}
+        arc_qm_runner(candidates, paths, _config(), _NETWORK_ID)
+        assert 'selection_basis' not in recorder.capture_ts_artifacts_calls[1]
+
+    @pytest.mark.parametrize('half', [{'coefficient': None}, {'delta_ln_k': None}])
+    def test_a_requested_candidate_with_half_of_its_evidence_is_refused_before_arc(self, tmp_path, monkeypatch,
+                                                                                   half):
+        """The capture would refuse it, but only after the QM is spent."""
+        paths, _candidates, recorder, _network_path = _arc_qm_runner_fixture(
+            tmp_path, monkeypatch, capture_result=None)
+        candidate = _candidate(ts_label='TS1', reactants=('O-2(13598)', 'CO2(11)'),
+                               products=('O=C1OO1(21648)',), **{'coefficient': 1e-4, 'delta_ln_k': 0.8, **half})
+        requested = PESLoopConfig(pes={'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}},
+                                  selection='all')
+        with pytest.raises(ValueError, match='sensitivity evidence'):
+            arc_qm_runner((candidate,), paths, requested, _NETWORK_ID)
+        assert _FakeARC.execute_calls == 0
+        assert recorder.capture_ts_artifacts_calls == []
+
 
 class TestArcQmRunnerWithNothingQueued(object):
     """Defect 2: a round with nothing to queue (every candidate satisfied by adoption) must skip

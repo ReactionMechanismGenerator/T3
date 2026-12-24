@@ -96,10 +96,10 @@ qm:
   irc: false
 
   # 'sensitive' computes only the transition states the master-equation analysis
-  # says the rate coefficients depend on; 'all' computes every candidate. Under
-  # BOTH scopes a transition state whose measured |dln(k)/dE0| falls below
-  # `min_delta_ln_k` is skipped -- a barrier that never moved a rate coefficient
-  # cannot justify the quantum chemistry it would cost.
+  # says the rate coefficients depend on, and skips one whose measured ln(k)
+  # response falls below `min_delta_ln_k` -- a barrier that never moved a rate
+  # coefficient cannot justify the quantum chemistry it would cost. 'all'
+  # computes every candidate, with no such floor.
   scope: sensitive
   max_transition_states_per_round: 10
   min_delta_ln_k: 1.0e-03

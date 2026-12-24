@@ -248,8 +248,8 @@ def attach_sensitivity_evidence(split: CandidateSplit,
     "the sensitivity evidence that justified selecting this transition state" would make that
     sentence false. This mirrors T3's in-run selection, where ``t3.pdep.selector``'s
     ``_bounded_cutoff`` floors at ``min_delta_ln_k / perturbation > 0`` and such a record is
-    definitionally unreachable. This function runs under the 'sensitive' and 'all' scopes --
-    'sensitive' ranks and 'all' does not, but neither may queue below the floor. The 'distrust'
+    definitionally unreachable. This function runs under the 'sensitive' scope only: a
+    ``selection`` (or 'all') has no floor, because the request decides. The 'distrust'
     scope (I-032) does not call this function at all: it selects through ``t3.pdep.distrust`` from
     the pre-QM E0 surface, precisely because a structural-zero sensitivity below the floor is the
     blindness it exists to route around.

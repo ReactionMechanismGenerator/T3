@@ -11,7 +11,9 @@ import PES
 from PES import exit_code_for, parse_command_line_arguments, read_pes_input
 from t3.pdep.parser import parse_pdep_network_file
 from t3.pdep.pes_loop import (PES_LOOP_CONVERGED, PES_LOOP_DIAGRAM_ONLY, PES_LOOP_FAILED,
-                              PES_LOOP_MAX_ROUNDS, PES_LOOP_NO_CANDIDATES, PES_LOOP_STALLED)
+                              PES_LOOP_INCOMPLETE, PES_LOOP_MAX_ROUNDS, PES_LOOP_NO_CANDIDATES,
+                              PES_LOOP_STALLED, PESLoopResult)
+from t3.pdep.pes_selection import NotComputed
 
 
 class TestReadPESInput(object):
@@ -114,7 +116,7 @@ class TestVerbosity(object):
         # tests/test_pdep/test_pes_loop_integration.py.
         monkeypatch.setattr(PES, 'run_pes_loop',
                             lambda *args, **kwargs: SimpleNamespace(
-                                status=PES_LOOP_CONVERGED, reason='', rounds=(),
+                                status=PES_LOOP_CONVERGED, reason='', rounds=(), not_computed=(),
                                 final_network_path=None, final_diagram_path=None))
         monkeypatch.setattr(sys, 'argv', ['PES.py', str(input_path)] + flags)
 
@@ -123,6 +125,43 @@ class TestVerbosity(object):
         (logger,) = _RecordingLogger.instances
         assert logger.kwargs['verbose'] == expected_verbose
         assert logger.kwargs['project_directory'] == os.path.abspath(str(tmp_path))
+
+
+class TestSelection(object):
+    """``selection.network`` is anchored and checked like ``pes.network``, and the log names each
+    selected entry that has no QM."""
+
+    @staticmethod
+    def _main(tmp_path, monkeypatch, result=None):
+        (tmp_path / 'n.py').write_text('# a stand-in network file\n')
+        (tmp_path / 'input.yml').write_text(yaml.dump({
+            'pes': {'network': 'n.py', 'source': ['HOCHO'], 'bath_gas': {'N2': 1.0}},
+            'selection': {'network': 'labels.py', 'transition_states': ['TS2']}}))
+        configs, logged = [], []
+        monkeypatch.setattr(PES, 'Logger', _RecordingLogger)
+        monkeypatch.setattr(_RecordingLogger, 'log', lambda self, message, level='info': logged.append(message))
+        monkeypatch.setattr(PES, 'run_pes_loop', lambda config, *args, **kwargs: configs.append(config) or result)
+        monkeypatch.setattr(sys, 'argv', ['PES.py', str(tmp_path / 'input.yml'), '-p', str(tmp_path / 'run')])
+        PES.main()
+        return configs, logged
+
+    def test_the_labels_file_is_resolved_and_each_missing_entry_is_logged(self, tmp_path, monkeypatch):
+        (tmp_path / 'labels.py').write_text('# a stand-in labels file\n')
+        missing = NotComputed('TS2', 'transition_state', 'A <=> B', 'its QM did not converge')
+        configs, logged = self._main(tmp_path, monkeypatch, PESLoopResult(
+            rounds=(), status=PES_LOOP_INCOMPLETE, reason='', final_network_path=None, final_diagram_path=None,
+            computed_channels=frozenset(), qm_artifacts_by_channel={}, not_computed=(missing,)))
+        assert configs[0].selection.network == str(tmp_path / 'labels.py')
+        assert 'Not computed: transition state TS2 (A <=> B): its QM did not converge' in logged
+
+    def test_a_missing_labels_file_names_the_resolved_path(self, tmp_path, monkeypatch):
+        with pytest.raises(FileNotFoundError) as raised:
+            self._main(tmp_path, monkeypatch)
+        assert str(tmp_path / 'labels.py') in str(raised.value)
+        assert not (tmp_path / 'run').exists()
+
+    def test_an_incomplete_run_is_not_a_crash(self):
+        assert exit_code_for(PES_LOOP_INCOMPLETE) == 0
 
 
 class TestShippedExample(object):

@@ -2111,6 +2111,34 @@ class TestSensitivityAggregationMarker:
             _capture([record], str(tmp_path), f'{tmp_path}_capture',
                      sensitivity_aggregation='made_up_convention')
 
+    def test_a_requested_capture_may_have_no_coefficient(self, tmp_path):
+        """Verified with ``selection_basis: requested``, refused without it, and never with half
+        of the pair."""
+        record = _usable_record(tmp_path)
+        record.coefficient = record.delta_ln_k = None
+        with pytest.raises(ValueError, match='sensitivity evidence'):
+            _capture([record], str(tmp_path), f'{tmp_path}_capture')
+        result = _capture([record], str(tmp_path), f'{tmp_path}_capture',
+                          selection_basis=capture_module.SELECTION_BASIS_REQUESTED)
+        manifest = read_yaml_file(result.manifest_path)
+        assert manifest['selection_basis'] == 'requested'
+        assert verify_capture(result.capture_dir).ts_records[0].coefficient is None
+
+        def _verify_edited(**changes):
+            edited = dict(manifest, **changes)
+            with open(result.manifest_path, 'w') as f:
+                yaml.safe_dump({key: value for key, value in edited.items() if value is not None}, f)
+            return verify_capture(result.capture_dir)
+
+        with pytest.raises(ValueError, match='sensitivity evidence'):
+            _verify_edited(selection_basis=None)
+        with pytest.raises(ValueError, match="unrecognized 'selection_basis'"):
+            _verify_edited(selection_basis='tampered')
+        with pytest.raises(ValueError, match='sensitivity evidence'):
+            _verify_edited(transition_states=[dict(manifest['transition_states'][0], delta_ln_k=0.1)])
+        with pytest.raises(ValueError, match="Unrecognized 'selection_basis'"):
+            _capture([record], str(tmp_path), f'{tmp_path}_capture_2', selection_basis='made_up')
+
     def test_a_hand_edited_marker_is_refused_by_verify(self, tmp_path):
         record = _usable_record(tmp_path)
         result = _capture([record], str(tmp_path), f'{tmp_path}_capture',
