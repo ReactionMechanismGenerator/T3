@@ -1070,6 +1070,8 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
     if tracker is not None:
         status, outcome = _selection_outcome()
         reason = outcome + reason.removeprefix(exhausted)
+        # The last round was recorded as 'continuing' before the outcome was known: record it again.
+        _record_round(rounds, replace(rounds.pop(), status=status, reason=reason), paths, logger, True)
     return _result(rounds=tuple(rounds), status=status, reason=reason,
                          final_network_path=final_network_path,
                          final_diagram_path=final_diagram_path)

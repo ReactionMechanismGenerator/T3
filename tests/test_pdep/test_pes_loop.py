@@ -1422,6 +1422,14 @@ def _skips(record):
     return {skip.ts_label: skip.classification for skip in record.skipped}
 
 
+def _saved(tmp_path, record):
+    """The status and the reason in the file of this round's record."""
+    root = round_paths(str(tmp_path), record.index, network_id='network1_1').root
+    with open(os.path.join(root, 'round_record.yml')) as f:
+        payload = yaml.safe_load(f)
+    return payload['status'], payload['reason']
+
+
 class TestSelectionAll(object):
     """``selection: all`` computes the network whole, or names what it did not compute."""
 
@@ -1514,6 +1522,22 @@ class TestSelectionAll(object):
         assert result.status == PES_LOOP_CONVERGED
         assert result.not_computed == ()
         assert 'without converging' not in result.reason
+
+    @pytest.mark.parametrize('max_rounds, never, status', [
+        (3, (), PES_LOOP_CONVERGED),
+        (3, ('TS0',), PES_LOOP_INCOMPLETE),
+        (2, (), PES_LOOP_MAX_ROUNDS)])
+    def test_the_record_of_the_last_allowed_round_tells_how_the_run_ended(self, tmp_path, monkeypatch,
+                                                                          max_rounds, never, status):
+        """In memory and in its file. The rounds before it did continue, and still say so."""
+        result, _, _ = _selected_run(monkeypatch, tmp_path, max_rounds=max_rounds, never=never)
+        assert result.status == status
+        assert [record.index for record in result.rounds] == list(range(max_rounds))
+        *earlier, last = result.rounds
+        assert (last.status, last.reason) == (result.status, result.reason)
+        assert _saved(tmp_path, last) == (result.status, result.reason)
+        assert [record.status for record in earlier] == ['continuing'] * (max_rounds - 1)
+        assert [_saved(tmp_path, record)[0] for record in earlier] == ['continuing'] * (max_rounds - 1)
 
     def test_an_entry_that_first_appears_in_the_final_exploration_is_named(self, tmp_path, monkeypatch):
         result, _, _ = _selected_run(monkeypatch, tmp_path, families=[_BARRIERED] * 2, max_rounds=1,
