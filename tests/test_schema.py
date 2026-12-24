@@ -1291,6 +1291,52 @@ class TestPESLoopConfig(object):
         assert config.reuse.from_t3_projects == []
 
 
+class TestPESSelection(object):
+    """What the caller asks the PES loop to compute: ``selection``, a list of labels or ``all``."""
+
+    _PES = {'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}}
+
+    @pytest.mark.parametrize('selection', [
+        'all', {'transition_states': ['TS2', 'TS1'], 'wells': ['[O]C=O(1)'], 'network': '/abs/labels.py'}])
+    def test_selection_accepts_a_list_and_all(self, selection):
+        config = PESLoopConfig(pes=self._PES, selection=selection)
+        dumped = config.model_dump()
+        assert dumped['selection'] == selection
+        assert PESLoopConfig(**dumped).model_dump() == dumped
+
+    def test_the_other_list_defaults_to_empty_and_a_repeated_label_counts_once(self):
+        config = PESLoopConfig(pes=self._PES, selection={'transition_states': ['TS2', 'TS1', 'TS2']})
+        assert config.selection.transition_states == ['TS2', 'TS1']
+        assert config.selection.wells == []
+        assert config.selection.network is None
+
+    @pytest.mark.parametrize('kwargs, message', [
+        ({'selection': {}}, 'names no entry'),
+        ({'selection': {'transition_states': [], 'wells': []}}, 'names no entry'),
+        ({'selection': {'transition_states': ['']}}, 'at least 1 character'),
+        ({'selection': {'transition_state': ['TS1']}}, 'transition_state'),
+        ({'selection': {'transition_states': ['TS1']}, 'qm': {'scope': 'sensitive'}}, 'replaces the scope'),
+        ({'selection': 'all', 'qm': {'scope': 'sensitive'}}, 'replaces the scope'),
+        ({'selection': 'all', 'qm': {'scope': 'distrust'}}, 'replaces the scope'),
+        ({'selection': {'transition_states': ['TS1']}, 'qm': {'scope': 'all'}}, 'replaces the scope'),
+        ({'qm': {'scope': None}}, 'needs a scope')])
+    def test_selection_refuses_empty_unknown_and_conflicting(self, kwargs, message):
+        with pytest.raises(ValidationError, match=message):
+            PESLoopConfig(pes=self._PES, **kwargs)
+
+    def test_scope_all_is_selection_all(self):
+        """``all`` has one meaning, however it is spelled."""
+        config = PESLoopConfig(pes=self._PES, qm={'scope': 'all'})
+        assert config.selection == 'all'
+        assert PESLoopConfig(pes=self._PES, selection='all', qm={'scope': 'all'}).selection == 'all'
+
+    def test_no_selection_leaves_the_scope_alone(self):
+        for scope in ('sensitive', 'distrust'):
+            config = PESLoopConfig(pes=self._PES, qm={'scope': scope})
+            assert config.selection is None
+            assert config.qm.scope == scope
+
+
 class TestPESQMSectionMinDeltaLnK(object):
     """qm.min_delta_ln_k mirrors t3.sensitivity.pdep_min_delta_ln_k: same default, same bounds."""
 

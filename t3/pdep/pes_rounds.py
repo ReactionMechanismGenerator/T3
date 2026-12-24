@@ -60,6 +60,9 @@ SKIP_UNMEASURABLE = 'unmeasurable'
 # ``SKIP_BELOW_FLOOR`` (a MEASURED sensitivity below the floor) for that reason.
 SKIP_OUTSIDE_WINDOW = 'outside_energy_window'
 SKIP_TRUSTED_PROVENANCE = 'trusted_provenance'
+# Under a ``selection`` (``t3.pdep.pes_selection``): the caller did not name it, or it is not sent in
+# this round for the reason the skip states (offered before, or no unique structural key).
+SKIP_NOT_SELECTED = 'not_selected'
 
 
 def e0_sensitivity_is_measurable(path_reaction: PDepPathReaction,
