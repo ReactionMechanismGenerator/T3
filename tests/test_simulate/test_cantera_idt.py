@@ -24,8 +24,10 @@ import yaml
 
 from arc.common import almost_equal_lists, read_yaml_file
 
-from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
+from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH,
+                       determine_concentrations_by_equivalence_ratios)
 from t3.pdep.chebyshev import ChebyshevRangeError
+from t3.schema import RMGSpecies
 from tests.common import almost_equal, run_minimal
 from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal, WorkerResult,
                                      calculate_arrhenius_rate_coefficient, calculate_troe_rate_coefficient,
@@ -262,6 +264,7 @@ def test_simulate_rmg_heptane():
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     ct_adapter = _make_idt_adapter(t3)
     assert ct_adapter.reactor_idt_dict is None
+    assert set(ct_adapter.get_concentration_combinations()[1][0]) == {'n-heptane(1)', 'O2(2)', 'N2'}
     ct_adapter.simulate()
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][1500.0] is not None
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][1500.0] > 0
@@ -312,8 +315,12 @@ def _idt_grid_adapter(iteration: int,
                          {'label': oxidizer, 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     t3.t3['sensitivity']['idt_criterion'] = criterion
-    return adapter_class(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger,
-                         atol=t3.rmg['model']['atol'], rtol=t3.rmg['model']['rtol'])
+    adapter = adapter_class(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger,
+                            atol=t3.rmg['model']['atol'], rtol=t3.rmg['model']['rtol'])
+    if iteration == 3:
+        # Checked here for every test on the C7H16 model: the oxidizer is O2(2), not O2(877).
+        assert 'O2(2)' in adapter.get_concentration_combinations()[1][0]
+    return adapter
 
 
 @functools.lru_cache(maxsize=None)
@@ -756,14 +763,15 @@ def test_get_concentration_combinations():
             assert almost_equal(got[k], v)
 
 
-def _shared_name_adapter(tmp_path, species: list[dict]) -> CanteraIDT:
+def _shared_name_adapter(tmp_path, species: list[dict], extra: dict[str, dict] | None = None) -> CanteraIDT:
     """
     Build an adapter on a small model that holds three pairs of species whose names differ only by the index:
     ``C2H4O(3)`` and ``C2H4O(4)``, ``CC=O(5)`` and ``CC=O(6)``, ``CH(7)`` and ``CH(8)``.
+    ``extra`` adds species, as names with their compositions.
     """
     names = {'O2(1)': {'O': 2}, 'N2': {'N': 2}, 'OH(2)': {'O': 1, 'H': 1},
              **{name: {'C': 2, 'H': 4, 'O': 1} for name in ('C2H4O(3)', 'C2H4O(4)', 'CC=O(5)', 'CC=O(6)')},
-             'CH(7)': {'C': 1, 'H': 1}, 'CH(8)': {'C': 1, 'H': 1}}
+             'CH(7)': {'C': 1, 'H': 1}, 'CH(8)': {'C': 1, 'H': 1}, **(extra or {})}
     model = {'phases': [{'name': 'gas', 'thermo': 'ideal-gas', 'elements': ['C', 'H', 'O', 'N'],
                          'species': list(names)}],
              'species': [{'name': name, 'composition': composition, 'thermo': {'model': 'constant-cp'}}
@@ -817,14 +825,19 @@ def test_mixture_refuses_an_inert_the_model_does_not_hold():
 
 
 def test_mixture_ignores_absent_species_without_an_amount():
-    """A species with amount 0, with or without a role, need not be in the model."""
+    """
+    A species with amount 0, with or without a role, need not be in the model. The schema takes no ratio or fraction
+    of 0, but water needs no oxygen to burn, so as a fuel it gives its oxidizer and diluent the amount 0.
+    """
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
-    _, expected = adapter.get_concentration_combinations()
-    adapter.rmg['species'].extend([
-        {'label': 'Xe', 'smiles': '[Xe]', 'concentration': 0},
-        {'label': 'Ar', 'smiles': '[Ar]', 'concentration': 0, 'role': 'diluent', 'diluent_to_oxidizer_ratio': 0}])
-    assert adapter.get_concentration_combinations()[1] == expected
-    assert set(expected[0]) == {'methane(1)', 'O2(2)', 'N2'}
+    species = [{'label': 'H2O', 'smiles': 'O', 'role': 'fuel', 'equivalence_ratios': [1.0]},
+               {'label': 'absent oxidizer', 'smiles': '[O][O]', 'role': 'oxidizer'},
+               {'label': 'absent diluent', 'smiles': '[Ar]', 'role': 'diluent', 'diluent_to_oxidizer_ratio': 2.0},
+               {'label': 'absent inert', 'smiles': '[Xe]', 'concentration': 0}]
+    adapter.rmg['species'] = [RMGSpecies(**entry).model_dump() for entry in species]
+    columns = determine_concentrations_by_equivalence_ratios(adapter.rmg['species'])['concentrations']
+    assert columns == {'H2O': [1.0], 'absent oxidizer': [0.0], 'absent diluent': [0.0]}
+    assert adapter.get_concentration_combinations()[1] == [{adapter.get_cantera_species_label('H2O'): 1.0}]
 
 
 def test_full_name_selects_its_own_isomer(tmp_path):
@@ -852,10 +865,22 @@ def test_absent_ignition_target_is_a_typed_refusal(tmp_path):
     assert "'OH*'" in result['points'][0]['refusal']['detail']
 
 
-def test_ambiguous_ignition_target_raises(tmp_path):
-    """An ignition target that matches two species is an error that names both."""
-    with pytest.raises(ValueError, match=r"Ambiguous species label 'CH' .*'CH\(7\)', 'CH\(8\)'"):
-        _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'CH')
+def test_ambiguous_ignition_target_is_a_typed_refusal(tmp_path):
+    """An ignition target that matches two species refuses its point and names both."""
+    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'CH')
+    assert result['refusals_by_reason'] == {'ambiguous species': 1}
+    assert "'CH(7)', 'CH(8)'" in result['points'][0]['refusal']['detail']
+
+
+def test_label_that_ends_in_two_indices_is_a_known_limit(tmp_path):
+    """
+    Known limit, pinned as it is today: in a model with ``A(1)`` and ``A(1)(2)``, the label ``A(1)`` finds the
+    first by its full name. A species that the input labels ``A(1)`` and RMG names ``A(1)(2)`` is not found by it.
+    """
+    adapter = _shared_name_adapter(tmp_path, species=[], extra={'A(1)': {'H': 2}, 'A(1)(2)': {'H': 2}})
+    assert adapter.get_cantera_species_label('A(1)') == 'A(1)'
+    assert adapter.get_cantera_species_label('A(1)(2)') == 'A(1)(2)'
+    assert adapter.get_cantera_species_label('A') == 'A(1)'
 
 
 def test_perturb_enthalpy():

@@ -12,7 +12,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from t3.schema import ExperimentalIDTFile
+from t3.schema import ExperimentalIDTFile, RMGSpecies
 from t3.simulate.cantera_idt import (CanteraIDT, compute_source_defined_idt,
                                      source_defined_idt_is_resolved)
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, convert_time_to_seconds
@@ -752,6 +752,130 @@ def test_versioned_comparison_refuses_unmappable_species(tmp_path):
     assert result['refusals_by_reason'] == {'unmappable species': 2}
     assert result['points'][0]['refusal']['reason'] == 'unmappable species'
     assert '[Xe]' in result['points'][0]['refusal']['detail']
+
+
+def _adapter_with_twins(tmp_path, *names: str) -> CanteraIDT:
+    """
+    Construct the reduced methane adapter on a model that also holds, for each full name such as ``OH(6)``,
+    a copy without reactions named ``OH(906)``, so that two model species share the base name.
+    """
+    adapter = _adapter()
+    model = yaml.safe_load(Path(adapter.paths['cantera annotated']).read_text())
+    for name in names:
+        twin = copy.deepcopy(next(species for species in model['species'] if species['name'] == name))
+        twin['name'] = name.replace('(', '(90')
+        model['species'].append(twin)
+        model['phases'][0]['species'].append(twin['name'])
+    path = tmp_path / 'twins.yaml'
+    path.write_text(yaml.safe_dump(model, sort_keys=False))
+    return CanteraIDT(t3={}, rmg=adapter.rmg, paths={'cantera annotated': str(path), 'figs': None}, logger=None)
+
+
+def _heptane_adapter(oxygen_label: str) -> CanteraIDT:
+    """Construct an adapter on the C7H16 model, which holds both ``O2(2)`` and ``O2(877)``."""
+    model = os.path.join(TEST_DIR_IDT, 'iteration_3', 'RMG', 'cantera_from_ck', 'chem_annotated.yaml')
+    species = [{'label': 'n-heptane', 'smiles': 'CCCCCCC'}, {'label': oxygen_label, 'smiles': '[O][O]'},
+               {'label': 'H2O2', 'smiles': 'OO'}, {'label': 'N2', 'smiles': 'N#N'}]
+    rmg = {'species': [RMGSpecies(**entry).model_dump() for entry in species]}
+    return CanteraIDT(t3={}, rmg=rmg, paths={'cantera annotated': model, 'figs': None}, logger=None)
+
+
+def _heptane_point(oxidizer: str) -> dict:
+    """Return a point with n-heptane and the given oxidizer SMILES."""
+    point = _point()
+    point['composition'] = [{'smiles': 'CCCCCCC', 'mole_fraction': 0.05}, {'smiles': oxidizer, 'mole_fraction': 0.2},
+                            {'smiles': 'N#N', 'mole_fraction': 0.75}]
+    return point
+
+
+def _compare(adapter: CanteraIDT, tmp_path, points: list[dict]) -> dict:
+    """Compare the adapter with a version-1 file of the given points."""
+    path = tmp_path / 'points.yaml'
+    path.write_text(yaml.safe_dump({'version': 1, 'points': points}))
+    return adapter.compare_with_experiment(str(path))
+
+
+def _errors(caplog) -> list[str]:
+    """Return the messages that the IDT adapter's module logged at error level."""
+    return [record.getMessage() for record in caplog.records
+            if record.name == 't3.simulate.cantera_idt' and record.levelname == 'ERROR']
+
+
+def test_ambiguous_composition_species_refuses_its_point_only(tmp_path, caplog):
+    """A SMILES whose label matches two model species refuses its point; the H2O2 point is still compared."""
+    result = _compare(_heptane_adapter('O2'), tmp_path, [_heptane_point('[O][O]'), _heptane_point('OO')])
+
+    refused, sound = result['points']
+    assert refused['refusal']['reason'] == 'ambiguous species'
+    for text in ("'O2'", "'O2(2)'", "'O2(877)'"):
+        assert text in refused['refusal']['detail']
+    assert refused['idt_sim'] is None
+    assert sound['refusal'] is None
+    assert math.isfinite(sound['idt_sim']) and math.isfinite(sound['log10_error'])
+    assert (result['n_matched'], result['n_refused']) == (1, 1)
+    assert result['refusals_by_reason'] == {'ambiguous species': 1}
+    assert result['status'] == 'compared'
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert 'point 1' in errors[0] and refused['refusal']['detail'] in errors[0]
+
+
+def test_full_name_as_the_input_label_resolves_an_ambiguous_composition(tmp_path):
+    """The remedy of the refusal works: a full name is a label the T3 input takes, and the point is compared."""
+    refused = _compare(_heptane_adapter('O2'), tmp_path, [_heptane_point('[O][O]')])['points'][0]
+    assert 'In the T3 input, change the label' in refused['refusal']['detail']
+
+    adapter = _heptane_adapter('O2(2)')
+    point = _compare(adapter, tmp_path, [_heptane_point('[O][O]')])['points'][0]
+    assert point['refusal'] is None
+    assert math.isfinite(point['log10_error'])
+    assert adapter.experimental_smiles_lookup['[O][O]'] == 'O2(2)'
+
+
+def test_ambiguous_ignition_target_refuses_its_point_only(tmp_path, caplog):
+    """A target that two model species share refuses its point; the temperature point is still compared."""
+    ambiguous = _point()
+    ambiguous['ignition_definition']['target'] = 'OH'
+    adapter = _adapter_with_twins(tmp_path, 'OH(6)')
+    result = _compare(adapter, tmp_path, [ambiguous, _point()])
+
+    refused, sound = result['points']
+    detail = refused['refusal']['detail']
+    assert refused['refusal']['reason'] == 'ambiguous species'
+    for text in ("'OH'", "'OH(6)'", "'OH(906)'"):
+        assert text in detail
+    # A target with an index is refused by the schema, so the text must not ask for one.
+    assert 'cannot name one of them' in detail
+    assert 'full name' not in detail.lower() and 'full cantera name' not in detail.lower()
+    ambiguous['ignition_definition']['target'] = 'OH(6)'
+    with pytest.raises(ValidationError):
+        ExperimentalIDTFile.model_validate({'version': 1, 'points': [ambiguous]})
+    assert sound['refusal'] is None
+    assert math.isfinite(sound['idt_sim']) and math.isfinite(sound['log10_error'])
+    assert result['refusals_by_reason'] == {'ambiguous species': 1}
+    assert result['status'] == 'compared'
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert 'point 1' in errors[0] and detail in errors[0]
+
+
+def test_experiment_with_only_ambiguous_points_says_no_point_compared(tmp_path, caplog):
+    """When ambiguity refuses every point, the result says so and one more error line names the names."""
+    by_target = _point()
+    by_target['ignition_definition']['target'] = 'OH'
+    by_target['composition'] = [{'smiles': 'C', 'mole_fraction': 0.1}, {'smiles': 'N#N', 'mole_fraction': 0.9}]
+    adapter = _adapter_with_twins(tmp_path, 'OH(6)', 'O2(2)')
+    result = _compare(adapter, tmp_path, [_point(), by_target])
+
+    assert result['status'] == 'no point compared'
+    assert (result['n_matched'], result['n_refused'], result['rmse_log']) == (0, 2, None)
+    assert result['refusals_by_reason'] == {'ambiguous species': 2}
+    errors = _errors(caplog)
+    assert len(errors) == 3
+    summary = [message for message in errors if 'no point compared' in message]
+    assert len(summary) == 1
+    for text in ("'O2'", "'O2(2)'", "'O2(902)'", "'OH'", "'OH(6)'", "'OH(906)'"):
+        assert text in summary[0]
 
 
 def test_versioned_rcm_point_uses_post_compression_constant_pressure_reactor(tmp_path):

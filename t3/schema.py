@@ -186,6 +186,7 @@ class ExperimentalIDTRefusalReason(str, Enum):
     """Typed reasons why an otherwise valid experimental point was not scored."""
     unmappable_species = 'unmappable species'
     target_species_absent = 'target species absent'
+    ambiguous_species = 'ambiguous species'
     ignition_not_resolved = 'ignition not resolved'
     simulation_failed = 'simulation failed'
 

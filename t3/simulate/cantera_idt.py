@@ -124,6 +124,15 @@ class WorkerResult:
     perturbed: bool
 
 
+class AmbiguousSpeciesError(ValueError):
+    """A species ``label`` that several model species share; ``matches`` holds their full names."""
+
+    def __init__(self, message: str, label: str = '', matches: list[str] | None = None):
+        super().__init__(message)
+        self.label = label
+        self.matches = matches or list()
+
+
 class CanteraIDT(SimulateAdapter):
     """
     CanteraIDT is a SimulateAdapter that runs ignition-delay-time (IDT) simulations
@@ -630,15 +639,16 @@ class CanteraIDT(SimulateAdapter):
     def get_cantera_species_label(self, rmg_label: str) -> str | None:
         """
         Look up the Cantera species name (which usually carries an ``(N)`` suffix) for an RMG label.
-        A full Cantera name wins. ``None`` when no species matches, a ``ValueError`` when several do.
+        A full Cantera name wins. ``None`` when no species matches, an :class:`AmbiguousSpeciesError` when several do.
         """
         if rmg_label in self.model.species_names:
             return rmg_label
         matches = [name for name, base_name in zip(self.model.species_names, self.species_names_without_indices)
                    if base_name == rmg_label]
         if len(matches) > 1:
-            raise ValueError(f"Ambiguous species label '{rmg_label}' matches multiple model species: {matches}. "
-                             f"Use the full Cantera name including the index suffix.")
+            raise AmbiguousSpeciesError(f"Ambiguous species label '{rmg_label}' matches multiple model species: "
+                                        f"{matches}. Use the full Cantera name including the index suffix.",
+                                        label=rmg_label, matches=matches)
         return matches[0] if matches else None
 
     def _get_mixture_species_label(self, rmg_label: str) -> str:
@@ -1226,6 +1236,17 @@ class CanteraIDT(SimulateAdapter):
         comparisons: list[dict] = list()
         log_errors: list[float] = list()
         refusals: dict[str, int] = dict()
+        ambiguous_names: dict[str, list[str]] = dict()
+
+        def refuse_ambiguous(error: AmbiguousSpeciesError, advice: str) -> None:
+            """Refuse the current point for a name that several model species share, and log it."""
+            reason = ExperimentalIDTRefusalReason.ambiguous_species.value
+            detail = f'Several model species have the base name {error.label!r}: {error.matches}. {advice}'
+            comparison['refusal'] = {'reason': reason, 'detail': detail}
+            refusals[reason] = refusals.get(reason, 0) + 1
+            comparisons.append(comparison)
+            ambiguous_names[error.label] = error.matches
+            py_logger.error(f'Experimental IDT point {len(comparisons)} is refused ({reason}). {detail}')
 
         for point, raw_point in zip(parsed.points, exp['points']):
             criterion = raw_point['ignition_definition']
@@ -1247,7 +1268,12 @@ class CanteraIDT(SimulateAdapter):
                 comparison.update({key: raw_point[key] for key in
                                    ('volume_history', 'initial_temperature', 'initial_pressure')})
 
-            mapped_composition, unmapped_smiles = self._map_experimental_composition(point.composition)
+            try:
+                mapped_composition, unmapped_smiles = self._map_experimental_composition(point.composition)
+            except AmbiguousSpeciesError as error:
+                refuse_ambiguous(error, f'In the T3 input, change the label {error.label!r} of this composition '
+                                        f'species to the one of these names that it stands for.')
+                continue
             if unmapped_smiles is not None:
                 reason = ExperimentalIDTRefusalReason.unmappable_species.value
                 comparison['refusal'] = {
@@ -1259,7 +1285,13 @@ class CanteraIDT(SimulateAdapter):
                 continue
 
             target = point.ignition_definition.target.value
-            if target not in ('pressure', 'temperature') and self.get_cantera_species_label(target) is None:
+            try:
+                target_absent = (target not in ('pressure', 'temperature')
+                                 and self.get_cantera_species_label(target) is None)
+            except AmbiguousSpeciesError as error:
+                refuse_ambiguous(error, 'An ignition target takes no index, so it cannot name one of them.')
+                continue
+            if target_absent:
                 reason = ExperimentalIDTRefusalReason.target_species_absent.value
                 comparison['refusal'] = {
                     'reason': reason,
@@ -1354,9 +1386,13 @@ class CanteraIDT(SimulateAdapter):
             log_errors.append(log_error)
             comparisons.append(comparison)
 
+        if refusals.get(ExperimentalIDTRefusalReason.ambiguous_species.value) == len(parsed.points):
+            py_logger.error(f'Experimental IDT comparison: no point compared, each of the {len(parsed.points)} points '
+                            f'is refused for an ambiguous species name: {ambiguous_names}')
         rmse_log = float(np.sqrt(np.mean(np.asarray(log_errors) ** 2))) if log_errors else None
         return {
             'version': parsed.version,
+            'status': 'compared' if log_errors else 'no point compared',
             'n_points': len(parsed.points),
             'n_matched': len(log_errors),
             'n_refused': sum(refusals.values()),
@@ -1410,7 +1446,8 @@ class CanteraIDT(SimulateAdapter):
         Returns:
             A comparison dictionary. Legacy files retain all existing keys.
             Versioned files also report typed refusal counts and per-point
-            criterion/source metadata.
+            criterion/source metadata, and a ``status``: ``compared``, or
+            ``no point compared`` when no point was scored.
         """
         exp = read_yaml_file(exp_data_path)
         if 'version' in exp:
