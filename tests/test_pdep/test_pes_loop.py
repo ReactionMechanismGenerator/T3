@@ -1689,6 +1689,22 @@ class TestSelectionList(object):
         assert (record.status, record.reason) == (result.status, result.reason)
         assert _saved(tmp_path, record) == (result.status, result.reason)
 
+    @pytest.mark.parametrize('isomers', [('A0', 'B1'), ()])
+    def test_a_dry_run_of_all_names_the_channels_with_no_saddle_point(self, tmp_path, monkeypatch, isomers):
+        """Beside what it offers, and whether or not a selected entry is held back."""
+        result, _, _ = _selected_run(monkeypatch, tmp_path, selection='all',
+                                     families=['R_Recombination', _BARRIERED], isomers=isomers, runner=False)
+        assert result.status == PES_LOOP_DIAGRAM_ONLY
+        (record,) = result.rounds
+        assert record.queued_ts_labels == ('TS1',)
+        assert 'TS1' not in result.reason, 'it is offered'
+        assert ('Selected and not offered: ' in result.reason) == bool(isomers)
+        for label in isomers:
+            assert re.search(rf'\b{label} \([^)]+\): QM of a well by itself is not built yet', result.reason)
+        assert (record.status, record.reason) == (result.status, result.reason)
+        assert _saved(tmp_path, record) == (result.status, result.reason)
+        assert 'Channels with no saddle point to compute: TS0 (A0 <=> B0).' in result.reason
+
     def test_wells_only_with_a_runner_is_incomplete_and_names_them(self, tmp_path, monkeypatch):
         result, offered, _ = _selected_run(monkeypatch, tmp_path, {'wells': ['A0', 'B1']},
                                            isomers=('A0', 'B1', 'A2'))
