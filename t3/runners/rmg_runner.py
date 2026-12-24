@@ -320,8 +320,8 @@ _KILL_GRACE_PERIOD_S = 10  # seconds to wait after SIGTERM before sending SIGKIL
 logger = logging.getLogger(__name__)
 
 
-def _kill_process_group(process: 'subprocess.Popen') -> None:
-    """Kill a process and every descendant it spawned.
+def _kill_process_group(process: 'subprocess.Popen', grace_period: float = _KILL_GRACE_PERIOD_S) -> None:
+    """Kill a process and every member of its process group, and reap the process.
 
     The RMG incore command is a shell pipeline (``bash`` -> ``micromamba run`` -> ``python`` ->
     ``tee``), so killing only the direct child leaves the actual RMG process orphaned and still
@@ -330,25 +330,27 @@ def _kill_process_group(process: 'subprocess.Popen') -> None:
 
     Args:
         process (subprocess.Popen): The process to kill, started with ``start_new_session=True``.
+        grace_period (float, optional): Max seconds from SIGTERM to SIGKILL, for the whole group.
     """
-    try:
-        pgid = os.getpgid(process.pid)
-    except ProcessLookupError:
-        # The child is already gone. Reap it anyway: without a wait() it stays a zombie until
-        # the Popen object is collected, and there is nothing left to signal.
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=_KILL_GRACE_PERIOD_S)
-        return
-    except PermissionError:
-        return
+    pgid = process.pid  # a session leader's; it names the group even after the leader is reaped
+    deadline = time.monotonic() + grace_period
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGTERM)
     with contextlib.suppress(subprocess.TimeoutExpired):
         # The grace period expiring is the normal path to SIGKILL below, not an error.
-        process.wait(timeout=_KILL_GRACE_PERIOD_S)
+        process.wait(timeout=grace_period)
+    # A descendant may still be handling SIGTERM after the wrapper ended: it gets the time left.
+    while _process_group_is_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
     if _process_group_is_alive(pgid):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=_KILL_GRACE_PERIOD_S)
+        # SIGKILL is not instant. The bound is for a member stuck in the kernel.
+        deadline = time.monotonic() + _KILL_GRACE_PERIOD_S
+        while _process_group_is_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.05)
 
 
 def _process_group_is_alive(pgid: int) -> bool:
@@ -431,7 +433,7 @@ fi' '''
         _, stderr_text = process.communicate(timeout=timeout_s)
         stderr_text = stderr_text or ''
     except subprocess.TimeoutExpired:
-        _kill_process_group(process)
+        _kill_process_group(process, grace_period=_KILL_GRACE_PERIOD_S)
         with contextlib.suppress(Exception):
             process.communicate(timeout=_KILL_GRACE_PERIOD_S)
         logger.error(f'RMG incore timed out after {timeout_s}s')
@@ -761,42 +763,6 @@ def _spawn_arkane_subprocess(output_directory: str) -> subprocess.Popen:
     )
 
 
-def _kill_process_group(process: subprocess.Popen) -> None:
-    """
-    Terminate a spawned process's entire process group and reap the direct child.
-
-    SIGTERM first (Arkane/Python get a chance to flush logs), SIGKILL after
-    ``_ARKANE_KILL_GRACE_SECONDS``. Every ``ProcessLookupError`` window (the group exiting between
-    our decision and our signal) is tolerated: the goal state "nothing from this run is still
-    running" is then already true. The final ``wait()`` reaps the zombie so the caller can observe
-    ``process.poll() is not None``.
-
-    Args:
-        process (subprocess.Popen): The process to kill (spawned with ``start_new_session=True``).
-    """
-    try:
-        pgid = os.getpgid(process.pid)
-    except ProcessLookupError:
-        process.wait()
-        return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        process.wait()
-        return
-    try:
-        process.wait(timeout=_ARKANE_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            # The group exited on its own between the SIGTERM grace wait above and this SIGKILL --
-            # the goal state ("nothing from this run is still running") is already true, so there is
-            # nothing to signal and nothing to handle.
-            pass
-        process.wait()
-
-
 def run_arkane_job(input_file: str,
                    output_directory: str,
                    logger: Logger | None = None,
@@ -907,7 +873,7 @@ def run_arkane_job(input_file: str,
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _kill_process_group(process=process)
+            _kill_process_group(process, grace_period=_ARKANE_KILL_GRACE_SECONDS)
             reason = (f'Arkane run in {output_directory} timed out after {timeout} s; its process '
                       f'group was killed (SIGTERM, then SIGKILL after {_ARKANE_KILL_GRACE_SECONDS} s) '
                       f'so nothing keeps writing into the run directory after this verdict.')

@@ -5,11 +5,13 @@
 t3 tests test_rmg_runner module
 """
 
+import contextlib
 import logging
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -540,6 +542,88 @@ def _wait_for_pid_file(pid_file: str, timeout: float = 20.0) -> int:
 _GRANDCHILD_SCRIPT = 'sleep 600 & echo $! > "{pid_file}"; wait'
 
 
+# In the command line of every process of the tests below, so that a leftover can be found.
+_STUBBORN_MARKER = 't3-kill-group-test'
+
+# Ignores SIGTERM, and records its PID only after it does.
+_STUBBORN_CODE = ('import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                  'f = open(sys.argv[1], "w"); f.write(str(os.getpid())); f.close(); time.sleep(600)')
+
+# A wrapper that ends on SIGTERM, with a child in its process group that ignores SIGTERM.
+_STUBBORN_CHILD_SCRIPT = f"'{sys.executable}' -c '{_STUBBORN_CODE}' '{{pid_file}}' {_STUBBORN_MARKER} & wait"
+
+# Needs 1 s to end after SIGTERM, and writes its second file as its last act.
+_SLOW_CODE = ('import os, signal, sys, time; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM]); '
+              'f = open(sys.argv[1], "w"); f.write(str(os.getpid())); f.close(); '
+              'signal.sigwait([signal.SIGTERM]); time.sleep(1); '
+              'f = open(sys.argv[2], "w"); f.write("done"); f.close()')
+
+# A wrapper that ends on SIGTERM, with a child in its process group that ends in good order after it.
+_SLOW_CHILD_SCRIPT = (f"'{sys.executable}' -c '{_SLOW_CODE}' '{{pid_file}}' '{{last_act_file}}' "
+                      f"{_STUBBORN_MARKER} & wait")
+
+
+def _wait_for_group_end(pgid: int, timeout: float = 5.0) -> bool:
+    """Wait for a process group to have no member left.
+
+    Args:
+        pgid (int): The process group id to wait for.
+        timeout (float, optional): Max seconds to wait.
+
+    Returns:
+        bool: Whether the group is empty.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not rmg_runner._process_group_is_alive(pgid):
+            return True
+        time.sleep(0.05)
+    return not rmg_runner._process_group_is_alive(pgid)
+
+
+def _list_group(pgid: int) -> str:
+    """The process list of a process group, for the test output.
+
+    Args:
+        pgid (int): The process group id to list.
+
+    Returns:
+        str: One line per member, below a header line.
+    """
+    lines = subprocess.run(['ps', '-ww', '-eo', 'pgid,pid,ppid,stat,args'],
+                           capture_output=True, text=True).stdout.splitlines()
+    return '\n'.join(lines[:1] + [line for line in lines[1:] if line.split()[0] == str(pgid)])
+
+
+def _record_group_signals() -> list[tuple[float, int, int]]:
+    """Record every later ``os.killpg()`` call of this Python process, without replacing the function.
+
+    An audit hook cannot be removed, so it stays, and does nothing else, until the test run ends.
+
+    Returns:
+        list[tuple[float, int, int]]: Filled as calls are made: the monotonic time, the group id, the signal.
+    """
+    calls = []
+
+    def hook(event: str, args: tuple) -> None:
+        if event == 'os.killpg':
+            calls.append((time.monotonic(), *args))
+
+    sys.addaudithook(hook)
+    return calls
+
+
+def _end_group(process: subprocess.Popen) -> None:
+    """Kill what is left of a test's own process group, and reap its leader.
+
+    Args:
+        process (subprocess.Popen): The group leader.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
 @pytest.mark.skipif(os.name != 'posix' or shutil.which('bash') is None,
                     reason='needs POSIX process groups, signals and bash')
 class TestKillProcessGroup(object):
@@ -613,6 +697,120 @@ class TestKillProcessGroup(object):
         grandchild_pid = _wait_for_pid_file(pid_file)
         assert _wait_for_death(spawned[0].pid), 'the direct child survived the timeout'
         assert _wait_for_death(grandchild_pid), 'the grandchild was orphaned instead of killed'
+
+    def test_kill_process_group_kills_a_child_that_outlives_the_wrapper(self, tmp_path):
+        """A child that ignores SIGTERM is killed although the wrapper ends on SIGTERM."""
+        pid_file = str(tmp_path / 'child.pid')
+        process = subprocess.Popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
+                                   shell=True, executable='/bin/bash', start_new_session=True)
+        try:
+            child_pid = _wait_for_pid_file(pid_file)
+            assert os.getpgid(child_pid) == process.pid
+            print(f'before the call:\n{_list_group(process.pid)}')
+            _kill_process_group(process, grace_period=0.5)
+            print(f'after the call:\n{_list_group(process.pid)}')
+            assert process.returncode is not None, 'the wrapper was not reaped'
+            assert process.poll() is not None
+            assert _wait_for_group_end(process.pid), 'the child is alive after the kill of its process group'
+        finally:
+            _end_group(process)
+
+    def test_kill_process_group_lets_a_child_use_the_rest_of_the_grace_time(self, tmp_path):
+        """A child that is still handling SIGTERM when the wrapper ends is left to finish."""
+        pid_file, last_act_file = str(tmp_path / 'child.pid'), tmp_path / 'last_act'
+        process = subprocess.Popen(_SLOW_CHILD_SCRIPT.format(pid_file=pid_file, last_act_file=last_act_file),
+                                   shell=True, executable='/bin/bash', start_new_session=True)
+        try:
+            child_pid = _wait_for_pid_file(pid_file)
+            assert os.getpgid(child_pid) == process.pid
+            calls = _record_group_signals()
+            print(f'before the call:\n{_list_group(process.pid)}')
+            start = time.monotonic()
+            _kill_process_group(process, grace_period=3)
+            elapsed = time.monotonic() - start
+            print(f'after the call, {elapsed:.2f} s:\n{_list_group(process.pid)}')
+            assert process.returncode == -signal.SIGTERM, 'the wrapper did not end on SIGTERM'
+            assert last_act_file.is_file(), 'the child was killed while it handled SIGTERM'
+            assert [sig for _, pgid, sig in calls if pgid == process.pid and sig] == [signal.SIGTERM]
+            assert elapsed < 3
+            assert not rmg_runner._process_group_is_alive(process.pid)
+        finally:
+            _end_group(process)
+
+    def test_kill_process_group_kills_a_stubborn_child_at_the_end_of_the_grace_time(self, tmp_path):
+        """A child that ignores SIGTERM gets the grace time once: SIGKILL is neither early nor late."""
+        pid_file, grace_period = str(tmp_path / 'child.pid'), 1.5
+        process = subprocess.Popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
+                                   shell=True, executable='/bin/bash', start_new_session=True)
+        try:
+            child_pid = _wait_for_pid_file(pid_file)
+            assert os.getpgid(child_pid) == process.pid
+            calls = _record_group_signals()
+            print(f'before the call:\n{_list_group(process.pid)}')
+            start = time.monotonic()
+            _kill_process_group(process, grace_period=grace_period)
+            elapsed = time.monotonic() - start
+            print(f'after the call, {elapsed:.2f} s:\n{_list_group(process.pid)}')
+            assert process.returncode == -signal.SIGTERM, 'the wrapper did not end on SIGTERM'
+            kill_times = [when - start for when, pgid, sig in calls
+                          if pgid == process.pid and sig == signal.SIGKILL]
+            assert len(kill_times) == 1
+            assert kill_times[0] >= grace_period, 'the child was killed before the end of the grace time'
+            assert elapsed < grace_period + 1
+            assert not rmg_runner._process_group_is_alive(process.pid)
+        finally:
+            _end_group(process)
+
+    def test_kill_process_group_reaps_a_wrapper_that_ignores_sigterm(self, tmp_path):
+        """A wrapper that needs SIGKILL is reaped by the helper itself."""
+        pid_file = str(tmp_path / 'wrapper.pid')
+        process = subprocess.Popen([sys.executable, '-c', _STUBBORN_CODE, pid_file, _STUBBORN_MARKER],
+                                   start_new_session=True)
+        try:
+            _wait_for_pid_file(pid_file)
+            start = time.monotonic()
+            _kill_process_group(process, grace_period=1)
+            elapsed = time.monotonic() - start
+            # returncode, not poll(): poll() would reap the wrapper itself and hide a missing reap.
+            assert process.returncode == -signal.SIGKILL
+            assert not rmg_runner._process_group_is_alive(process.pid)
+            assert elapsed < 1.9, 'the grace time was given twice'
+        finally:
+            _end_group(process)
+
+    @pytest.mark.parametrize('caller', ['rmg', 'arkane'])
+    def test_a_timeout_leaves_no_process_of_the_group(self, tmp_path, monkeypatch, caller):
+        """Nothing of the group is alive once either caller has reported its timeout."""
+        pid_file = str(tmp_path / 'child.pid')
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            kwargs = kwargs if caller == 'rmg' else {'shell': True, 'start_new_session': True}
+            process = real_popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
+                                 **{**kwargs, 'executable': '/bin/bash'})
+            spawned.append(process)
+            _wait_for_pid_file(pid_file)
+            return process
+
+        input_path = tmp_path / 'input.py'
+        input_path.write_text('# synthetic input\n')
+        try:
+            if caller == 'rmg':
+                monkeypatch.setattr(subprocess, 'Popen', spawn)
+                timed_out = run_rmg_incore(rmg_input_file_path=str(input_path), walltime='00:00:00:01')
+                monkeypatch.undo()
+            else:
+                monkeypatch.setattr(rmg_runner, '_spawn_arkane_subprocess', spawn)
+                timed_out = run_arkane_job(input_file=str(input_path), output_directory=str(tmp_path),
+                                           timeout=0.2).timed_out
+            assert timed_out is True
+            assert spawned[0].returncode is not None, 'the wrapper was not reaped'
+            assert not rmg_runner._process_group_is_alive(spawned[0].pid), 'a process outlived the timeout'
+        finally:
+            monkeypatch.undo()
+            for process in spawned:
+                _end_group(process)
 
 
 _RMG_LOG_HEAD = """RMG execution initiated at Sat Nov  7 08:02:19 2026
