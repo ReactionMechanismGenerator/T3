@@ -48,6 +48,32 @@ def test_get_species_by_label():
     assert species.key == 1
 
 
+def test_get_species_by_label_parenthesis_without_an_index_is_missing():
+    """A label whose own parenthesis holds no index is missing like any other label, not an error"""
+    t3_species = [T3Species(label='OH(5)', smiles='[OH]'), T3Species(label='CH2(27)', smiles='[CH2]')]
+    assert common.get_species_by_label('CH4', t3_species) is None
+    assert common.get_species_by_label('CH2(S)', t3_species) is None
+
+
+def test_get_species_by_label_with_its_own_parenthesis():
+    """A species such as CH2(S)(13) is found by its full name and by its base name, unless two share the base name"""
+    singlet = T3Species(label='CH2(S)(13)', smiles='[CH2]')
+    t3_species = [T3Species(label='CH2(27)', smiles='[CH2]'), singlet]
+    assert singlet.label == 'CH2[S][13]'  # ARC replaces the parentheses of a label
+    assert common.get_species_by_label('CH2(S)(13)', t3_species) is singlet
+    assert common.get_species_by_label('CH2(S)', t3_species) is singlet
+    t3_species.append(T3Species(label='CH2(S)(14)', smiles='[CH2]'))
+    assert common.get_species_by_label('CH2(S)', t3_species) is None
+
+
+def test_get_species_by_label_by_the_rmg_index():
+    """A numeric parenthesis at the end of a label is the RMG index"""
+    species = T3Species(label='hydroxyl', smiles='[OH]')
+    species.index = 5
+    assert common.get_species_by_label('OH(5)', [species]) is species
+    assert common.get_species_by_label('OH(6)', [species]) is None
+
+
 def test_get_rmg_species_from_a_species_dict():
     """Test getting an RMG species from a species dictionary"""
     species = get_species_obj_from_a_species_dict(
@@ -361,6 +387,9 @@ def test_remove_numeric_parentheses():
     # Only trailing parens are stripped:
     assert common.remove_numeric_parentheses('A(1)B(2)') == 'A(1)B'
     assert common.remove_numeric_parentheses('S(40)') == 'S'
+    # Only the index is removed, not a parenthesis of the label itself.
+    assert common.remove_numeric_parentheses('CH2(S)(28)') == 'CH2(S)'
+    assert common.remove_numeric_parentheses('CH2(S)') == 'CH2(S)'
 
 
 def test_numpy_to_list():

@@ -46,6 +46,7 @@ from t3.common import (DATA_BASE_PATH,
                        convert_termination_time_to_seconds,
                        delete_root_rmg_log,
                        get_species_by_label,
+                       remove_numeric_parentheses,
                        sa_dict_from_yaml,
                        sa_dict_to_yaml,
                        save_yaml_file as save_yaml_file_ordered,
@@ -3452,7 +3453,7 @@ class T3:
         for i in range(model.n_species):
             name = model.species()[i].name
             full_names.add(name)
-            base = name.split('(')[0]
+            base = remove_numeric_parentheses(name)
             if base in base_map and base_map[base] != name:
                 ambiguous.add(base)
             base_map[base] = name

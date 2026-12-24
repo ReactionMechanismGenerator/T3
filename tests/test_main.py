@@ -10,6 +10,7 @@ import shutil
 import re
 from unittest import mock
 
+import cantera as ct
 import numpy as np
 import pytest
 import yaml
@@ -1117,6 +1118,34 @@ def test_generate_flux_diagrams_explicit_single_reactor_subfolder(minimal_projec
     assert captured['folder_path'] == expected, \
         f"expected explicit-single reactor folder {expected}, got {captured.get('folder_path')}"
     assert captured['folder_path'] != t3.paths['flux diagrams']
+
+
+def _name_map_model() -> ct.Solution:
+    """A model with a label that has its own parenthesis, ``CH2(S)``, and two isomers named ``C2H4O``."""
+    names = {'CH2(1)': {'C': 1, 'H': 2}, 'CH2(S)(2)': {'C': 1, 'H': 2},
+             'C2H4O(3)': {'C': 2, 'H': 4, 'O': 1}, 'C2H4O(4)': {'C': 2, 'H': 4, 'O': 1}}
+    model = {'phases': [{'name': 'gas', 'thermo': 'ideal-gas', 'elements': ['C', 'H', 'O'], 'species': list(names)}],
+             'species': [{'name': name, 'composition': composition, 'thermo': {'model': 'constant-cp'}}
+                         for name, composition in names.items()]}
+    return ct.Solution(yaml=yaml.safe_dump(model))
+
+
+def test_cantera_name_map_keeps_a_parenthesis_of_the_label(minimal_project_directory):
+    """``CH2`` and ``CH2(S)`` are two base names, and each resolves to its own species."""
+    t3 = run_minimal(project_directory=minimal_project_directory)
+    base_map, ambiguous, full_names = t3._cantera_name_map(_name_map_model())
+    assert 'CH2' not in ambiguous
+    assert t3._resolve_species_name('CH2', base_map, ambiguous, full_names) == 'CH2(1)'
+    assert t3._resolve_species_name('CH2(S)', base_map, ambiguous, full_names) == 'CH2(S)(2)'
+
+
+def test_cantera_name_map_reports_isomers_as_ambiguous(minimal_project_directory):
+    """A base name that two species share does not resolve; a full name does."""
+    t3 = run_minimal(project_directory=minimal_project_directory)
+    base_map, ambiguous, full_names = t3._cantera_name_map(_name_map_model())
+    assert 'C2H4O' in ambiguous
+    assert t3._resolve_species_name('C2H4O', base_map, ambiguous, full_names) is None
+    assert t3._resolve_species_name('C2H4O(4)', base_map, ambiguous, full_names) == 'C2H4O(4)'
 
 
 def test_determine_reactions_based_on_sa_rmg(copy_test_data):
