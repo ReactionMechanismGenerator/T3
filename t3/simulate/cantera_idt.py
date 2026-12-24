@@ -630,13 +630,24 @@ class CanteraIDT(SimulateAdapter):
     def get_cantera_species_label(self, rmg_label: str) -> str | None:
         """
         Look up the Cantera species name (which usually carries an ``(N)`` suffix) for an RMG label.
+        A full Cantera name wins. ``None`` when no species matches, a ``ValueError`` when several do.
         """
-        for i, label in enumerate(self.species_names_without_indices):
-            if label == rmg_label:
-                return self.model.species()[i].name
-            if label == remove_numeric_parentheses(rmg_label):
-                return self.model.species()[i].name
-        return None
+        if rmg_label in self.model.species_names:
+            return rmg_label
+        matches = [name for name, base_name in zip(self.model.species_names, self.species_names_without_indices)
+                   if base_name == rmg_label]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous species label '{rmg_label}' matches multiple model species: {matches}. "
+                             f"Use the full Cantera name including the index suffix.")
+        return matches[0] if matches else None
+
+    def _get_mixture_species_label(self, rmg_label: str) -> str:
+        """Look up the Cantera name of a species that has an amount in the mixture; it must be in the model."""
+        cantera_label = self.get_cantera_species_label(rmg_label)
+        if cantera_label is None:
+            raise ValueError(f"Species '{rmg_label}' not found in the Cantera model. "
+                             f"Available species: {self.model.species_names}")
+        return cantera_label
 
     def get_concentration_combinations(self) -> tuple[list[float] | None, list[dict] | None]:
         """
@@ -662,9 +673,8 @@ class CanteraIDT(SimulateAdapter):
         for i in range(len(equivalence_ratios)):
             concentration_dict: dict[str, float] = dict()
             for label, column in per_species_columns.items():
-                cantera_label = self.get_cantera_species_label(label)
-                if cantera_label is not None and column[i]:
-                    concentration_dict[cantera_label] = column[i]
+                if column[i]:
+                    concentration_dict[self._get_mixture_species_label(label)] = column[i]
             # Inerts that are NOT in the role-driven mixture (e.g. trace bath gas) still
             # need to be included verbatim.
             role_labels = set(per_species_columns.keys())
@@ -674,9 +684,7 @@ class CanteraIDT(SimulateAdapter):
                 if spc.get('role') is not None:
                     continue
                 if spc.get('concentration'):
-                    cantera_label = self.get_cantera_species_label(spc['label'])
-                    if cantera_label is not None:
-                        concentration_dict[cantera_label] = spc['concentration']
+                    concentration_dict[self._get_mixture_species_label(spc['label'])] = spc['concentration']
             concentration_combinations.append(concentration_dict)
         return equivalence_ratios, concentration_combinations
 
@@ -1079,12 +1087,14 @@ class CanteraIDT(SimulateAdapter):
                 try:
                     candidate = T3Species(label=species_dict['label'],
                                           **{descriptor: species_dict[descriptor]})
-                    if query.mol.is_isomorphic(candidate.mol):
-                        cantera_label = self.get_cantera_species_label(species_dict['label'])
-                        if cantera_label is not None:
-                            break
+                    is_match = query.mol.is_isomorphic(candidate.mol)
                 except Exception:
                     continue
+                if is_match:
+                    # Outside the try: an ambiguous label is an error, not an unmappable species.
+                    cantera_label = self.get_cantera_species_label(species_dict['label'])
+                    if cantera_label is not None:
+                        break
 
             if cantera_label is None:
                 cantera_label = next(

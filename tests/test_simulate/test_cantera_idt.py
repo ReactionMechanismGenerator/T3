@@ -14,6 +14,7 @@ import pickle
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cantera as ct
@@ -257,7 +258,7 @@ def test_simulate_rmg_heptane():
                           ]
     t3.rmg['species'] = [{'label': 'n-heptane', 'smiles': 'CCCCCCC', 'concentration': 0, 'role': 'fuel',
                           'equivalence_ratios': [1.0]},
-                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
+                         {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     ct_adapter = _make_idt_adapter(t3)
     assert ct_adapter.reactor_idt_dict is None
@@ -303,10 +304,12 @@ def _idt_grid_adapter(iteration: int,
     t3.set_paths()
     if iteration == 3:
         fix_cantera(model_path=t3.paths['cantera annotated'])
+    # The C7H16 model holds two species named O2, so its oxidizer needs the full name.
+    oxidizer = 'O2(2)' if iteration == 3 else 'O2'
     t3.rmg['reactors'] = [{'type': 'gas batch constant T P', 'T': t_range, 'P': 10, 'termination_rate_ratio': 0.01}]
     t3.rmg['species'] = [{'label': fuel[0], 'smiles': fuel[1], 'concentration': 0, 'role': 'fuel',
                           'equivalence_ratios': [1.0]},
-                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
+                         {'label': oxidizer, 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     t3.t3['sensitivity']['idt_criterion'] = criterion
     return adapter_class(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger,
@@ -751,6 +754,108 @@ def test_get_concentration_combinations():
         assert set(got.keys()) == set(want.keys())
         for k, v in want.items():
             assert almost_equal(got[k], v)
+
+
+def _shared_name_adapter(tmp_path, species: list[dict]) -> CanteraIDT:
+    """
+    Build an adapter on a small model that holds three pairs of species whose names differ only by the index:
+    ``C2H4O(3)`` and ``C2H4O(4)``, ``CC=O(5)`` and ``CC=O(6)``, ``CH(7)`` and ``CH(8)``.
+    """
+    names = {'O2(1)': {'O': 2}, 'N2': {'N': 2}, 'OH(2)': {'O': 1, 'H': 1},
+             **{name: {'C': 2, 'H': 4, 'O': 1} for name in ('C2H4O(3)', 'C2H4O(4)', 'CC=O(5)', 'CC=O(6)')},
+             'CH(7)': {'C': 1, 'H': 1}, 'CH(8)': {'C': 1, 'H': 1}}
+    model = {'phases': [{'name': 'gas', 'thermo': 'ideal-gas', 'elements': ['C', 'H', 'O', 'N'],
+                         'species': list(names)}],
+             'species': [{'name': name, 'composition': composition, 'thermo': {'model': 'constant-cp'}}
+                         for name, composition in names.items()]}
+    path = tmp_path / 'model.yaml'
+    path.write_text(yaml.safe_dump(model))
+    return CanteraIDT(t3={}, rmg={'species': species}, paths={'cantera annotated': str(path), 'figs': None},
+                      logger=None)
+
+
+def test_mixture_refuses_a_fuel_the_model_does_not_hold():
+    """A fuel whose label matches no model species is an error, not a mixture without fuel."""
+    adapter = _idt_grid_adapter(4, ('ethanol', 'CCO'), [800, 2000])
+    with pytest.raises(ValueError, match="'ethanol' not found"):
+        mixture = adapter.get_concentration_combinations()
+        print(f'mixture without an error: {mixture}')
+
+
+def test_label_shared_by_isomers_is_ambiguous(tmp_path):
+    """A label that two model species share is refused."""
+    adapter = _shared_name_adapter(tmp_path, species=[])
+    with pytest.raises(ValueError, match="Ambiguous species label 'C2H4O'"):
+        label = adapter.get_cantera_species_label('C2H4O')
+        print(f'species without an error: {label}')
+
+
+def test_experimental_smiles_takes_the_first_of_two_equal_names(tmp_path):
+    """The composition map by SMILES takes the first model species whose name without the index is the SMILES."""
+    adapter = _shared_name_adapter(tmp_path, species=[])
+    composition = [SimpleNamespace(smiles='CC=O', mole_fraction=1.0)]
+    assert adapter._map_experimental_composition(composition) == ({'CC=O(5)': 1.0}, None)
+
+
+def test_experimental_smiles_reports_an_ambiguous_label():
+    """A SMILES whose input label matches two model species is reported as ambiguous, with both names."""
+    adapter = _idt_grid_adapter(3, ('n-heptane', 'CCCCCCC'), [1000, 1600])
+    adapter.rmg['species'][1]['label'] = 'O2'
+    composition = [SimpleNamespace(smiles='[O][O]', mole_fraction=1.0)]
+    with pytest.raises(ValueError, match="Ambiguous species label 'O2'") as error:
+        mapped = adapter._map_experimental_composition(composition)
+        print(f'map without an error: {mapped}')
+    assert 'O2(2)' in str(error.value) and 'O2(877)' in str(error.value)
+
+
+def test_mixture_refuses_an_inert_the_model_does_not_hold():
+    """An inert with an amount whose label matches no model species is an error."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['species'].append({'label': 'Xe', 'smiles': '[Xe]', 'concentration': 0.1})
+    with pytest.raises(ValueError, match="'Xe' not found"):
+        adapter.get_concentration_combinations()
+
+
+def test_mixture_ignores_absent_species_without_an_amount():
+    """A species with amount 0, with or without a role, need not be in the model."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    _, expected = adapter.get_concentration_combinations()
+    adapter.rmg['species'].extend([
+        {'label': 'Xe', 'smiles': '[Xe]', 'concentration': 0},
+        {'label': 'Ar', 'smiles': '[Ar]', 'concentration': 0, 'role': 'diluent', 'diluent_to_oxidizer_ratio': 0}])
+    assert adapter.get_concentration_combinations()[1] == expected
+    assert set(expected[0]) == {'methane(1)', 'O2(2)', 'N2'}
+
+
+def test_full_name_selects_its_own_isomer(tmp_path):
+    """The full name of an isomer returns that isomer, and an index the model does not hold returns nothing."""
+    adapter = _shared_name_adapter(tmp_path, species=[])
+    assert adapter.get_cantera_species_label('C2H4O(4)') == 'C2H4O(4)'
+    assert adapter.get_cantera_species_label('C2H4O(99)') is None
+
+
+def _compare_target(adapter: CanteraIDT, tmp_path, target: str) -> dict:
+    """Compare the adapter with one experimental point whose ignition is defined by ``target``."""
+    point = {'temperature': {'value': 1200.0, 'units': 'K'}, 'pressure': {'value': 10.0, 'units': 'bar'},
+             'composition': [{'smiles': 'CC=O', 'mole_fraction': 1.0}], 'apparatus': 'shock tube',
+             'ignition_definition': {'target': target, 'type': 'max'}, 'idt': {'value': 2.5, 'units': 'ms'},
+             'uncertainty': {'value': 0.2, 'units': 'ms'}, 'source': {'doi': '10.0000/example', 'record': 'Table 2'}}
+    path = tmp_path / 'experiment.yaml'
+    path.write_text(yaml.safe_dump({'version': 1, 'points': [point]}))
+    return adapter.compare_with_experiment(str(path))
+
+
+def test_absent_ignition_target_is_a_typed_refusal(tmp_path):
+    """An ignition target that matches no species refuses its point and names the target."""
+    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'OH*')
+    assert result['refusals_by_reason'] == {'target species absent': 1}
+    assert "'OH*'" in result['points'][0]['refusal']['detail']
+
+
+def test_ambiguous_ignition_target_raises(tmp_path):
+    """An ignition target that matches two species is an error that names both."""
+    with pytest.raises(ValueError, match=r"Ambiguous species label 'CH' .*'CH\(7\)', 'CH\(8\)'"):
+        _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'CH')
 
 
 def test_perturb_enthalpy():
