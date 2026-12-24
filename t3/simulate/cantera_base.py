@@ -79,6 +79,16 @@ def expand_pressures(P: float | list[float],
     return [float(p) for p in P_list]
 
 
+def match_species_label(label: str, species_names: list[str]) -> list[str]:
+    """
+    Return the full Cantera names in ``species_names`` that an input ``label`` matches: the label alone when it is
+    itself a full name, else every name that equals the label without its RMG index suffix.
+    """
+    if label in species_names:
+        return [label]
+    return [name for name in species_names if remove_numeric_parentheses(name) == label]
+
+
 class CanteraBase(SimulateAdapter):
     """
     Base class for Cantera batch reactor simulation adapters.
@@ -206,14 +216,10 @@ class CanteraBase(SimulateAdapter):
         for i, rxn in enumerate(self.model.reactions()):
             self.rxn_identifier_lookup[rxn.equation] = i
 
-        # Build base-name lookup (species name without the RMG index suffix)
-        species_base_names = [remove_numeric_parentheses(self.model.species()[i].name)
-                              for i in range(self.num_ct_species)]
-
         # set initial conditions and find any species for SA
         for input_species in self.rmg['species']:
             label = input_species['label']
-            matches = [i for i, name in enumerate(species_base_names) if name == label]
+            matches = match_species_label(label, self.model.species_names)
             if len(matches) == 0:
                 raise ValueError(
                     f"Species '{label}' not found in the Cantera model. "
@@ -221,13 +227,12 @@ class CanteraBase(SimulateAdapter):
             if len(matches) > 1:
                 raise ValueError(
                     f"Ambiguous species label '{label}' matches multiple model species: "
-                    f"{[self.model.species()[i].name for i in matches]}. "
+                    f"{matches}. "
                     f"Use the full Cantera name including the index suffix.")
-            idx = matches[0]
-            self.initialconds[self.model.species(idx).name] = input_species['concentration']
+            self.initialconds[matches[0]] = input_species['concentration']
 
             if label in self.observable_list:
-                self.sensitive_species.append(self.model.species(idx).name)
+                self.sensitive_species.append(matches[0])
 
         reactor_type_list = [self.cantera_reactor_type]
         mol_frac_list = [self.initialconds]

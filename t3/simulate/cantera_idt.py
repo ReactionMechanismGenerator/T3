@@ -30,7 +30,7 @@ from t3.common import (convert_pressure_to_bar, convert_temperature_to_kelvin, c
 from t3.logger import Logger
 from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
-from t3.simulate.cantera_base import expand_pressures, expand_temperatures
+from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
 from t3.simulate.factory import register_simulate_adapter
 
 py_logger = logging.getLogger(__name__)
@@ -641,10 +641,7 @@ class CanteraIDT(SimulateAdapter):
         Look up the Cantera species name (which usually carries an ``(N)`` suffix) for an RMG label.
         A full Cantera name wins. ``None`` when no species matches, an :class:`AmbiguousSpeciesError` when several do.
         """
-        if rmg_label in self.model.species_names:
-            return rmg_label
-        matches = [name for name, base_name in zip(self.model.species_names, self.species_names_without_indices)
-                   if base_name == rmg_label]
+        matches = match_species_label(rmg_label, self.model.species_names)
         if len(matches) > 1:
             raise AmbiguousSpeciesError(f"Ambiguous species label '{rmg_label}' matches multiple model species: "
                                         f"{matches}. Use the full Cantera name including the index suffix.",
