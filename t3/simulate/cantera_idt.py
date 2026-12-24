@@ -223,7 +223,7 @@ class CanteraIDT(SimulateAdapter):
         Simulate the mechanism and compute ignition delay times for every working point.
         """
         if self.logger is not None:
-            self.logger.info('Running a simulation using CanteraIDT...')
+            self.logger.info(f'Running a simulation using {type(self).__name__}...')
         detections: dict[tuple, Detection] = dict()
         self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
                                                                    detections=detections)
@@ -760,6 +760,7 @@ class CanteraIDT(SimulateAdapter):
                                        rtol=self.rtol,
                                        sa_atol=self.sa_atol,
                                        sa_rtol=self.sa_rtol,
+                                       adapter_class=type(self),
                                        )
 
             future_to_task = dict()
@@ -1499,10 +1500,11 @@ def worker(task: tuple,
            rtol: float = 1e-8,
            sa_atol: float = 1e-6,
            sa_rtol: float = 1e-4,
+           adapter_class: type[CanteraIDT] = CanteraIDT,
            ) -> WorkerResult:
     """
     Worker function (must be picklable for ProcessPoolExecutor) that perturbs a single
-    parameter, builds a temporary CanteraIDT adapter against the perturbed model, and
+    parameter, builds a temporary ``adapter_class`` adapter against the perturbed model, and
     returns the IDT dictionary for that perturbation with the refusal of every point
     the detection voided, as a :class:`WorkerResult`. It logs no detection: it reruns
     the whole grid once per parameter, and the parent tallies the refusals once per run.
@@ -1510,6 +1512,10 @@ def worker(task: tuple,
     The integration tolerances are passed through so the perturbed run uses the same
     ``atol``/``rtol`` as the baseline run; otherwise the finite-difference SA
     ``(IDT_pert - IDT) / (IDT * delta)`` would be biased by differing integrator accuracy.
+
+    ``adapter_class`` is the class of the adapter that submits the task, so that the perturbed
+    run uses the same reactor type as the baseline run. It defaults to ``CanteraIDT`` and must
+    be importable by its qualified name, to pickle.
     """
     if not isinstance(task, tuple) or len(task) != 2:
         raise ValueError(f'Task must be a tuple of length 2, got: {task}')
@@ -1534,8 +1540,8 @@ def worker(task: tuple,
             raise ValueError(f'Unknown task type {kind}')
         if success:
             new_paths = {**paths, 'cantera annotated': perturbed_model_path}
-            ct_idt_adapter = CanteraIDT(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
-                                        atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
+            ct_idt_adapter = adapter_class(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
+                                           atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
             idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
                                                                               max_idt=max_idt)
             refusals = {key: (detection.refusal, detection.horizon_ended)
