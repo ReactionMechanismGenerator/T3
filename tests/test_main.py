@@ -4,14 +4,10 @@
 t3 tests test_main module
 """
 
-import concurrent.futures as cf
 import datetime
-import multiprocessing
 import os
 import shutil
 import re
-import signal
-import time
 from unittest import mock
 
 import cantera as ct
@@ -1984,6 +1980,26 @@ def test_rmg_walltime_stop_in_an_earlier_run_of_an_appended_log_does_not_count(m
     assert t3.restart() == (1, False, True)
 
 
+def test_rmg_completed_banner_of_an_earlier_run_does_not_count(minimal_project_directory):
+    """A completed run followed by an appended run that died early is not terminal."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1,
+                          RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK + RMG_LOG_TERMINATED_LINE)
+    assert t3.check_rmg_status() == RMGRunStatus(True, True, None)
+    with open(t3.paths['RMG log'], 'a') as f:
+        f.write('RMG execution initiated at Sat Nov  7 10:00:00 2026\n\nLoading transport library...\n')
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+    assert t3.restart() == (1, False, True)
+
+
+def test_rmg_completed_banner_counts_anywhere_in_the_newest_run(minimal_project_directory):
+    """The banner counts however many lines follow it, and an empty log is not terminal."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1,
+                          RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK + 'Saving...\n' * 600)
+    assert t3.check_rmg_status() == RMGRunStatus(True, True, None)
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, '')
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+
+
 def test_rmg_walltime_stop_time_sources(minimal_project_directory):
     """The stop time comes from RMG's terminated line, else the start plus the last save time, else the log mtime."""
     t3 = _t3_with_rmg_log(minimal_project_directory, 1,
@@ -2048,147 +2064,7 @@ def test_run_rmg_normal_completion_records_no_walltime_stop(minimal_project_dire
     assert t3.rmg_walltime_stops == {}
 
 
-class _NeverReturningAdapter:
-    """A simulate adapter stub whose ``simulate()`` never returns."""
-
-    def simulate(self):
-        """Loop forever."""
-        while True:
-            time.sleep(0.05)
-
-
-def test_max_t3_walltime_bounds_a_step_that_never_returns(minimal_project_directory):
-    """An SA step that never returns is cut by max_T3_walltime while it runs, and no further RMG run follows."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.t3['options']['max_T3_walltime'] = '00:00:00:01'
-    t3.t3['options']['max_T3_iterations'] = 2
-    t3.qm['species'], t3.qm['reactions'] = [], []
-    t3.sa_observables = ['H2']
-    t3.restart = lambda: (0, True, False)
-    rmg_iterations = []
-    t3.run_rmg = lambda *a, **k: rmg_iterations.append(t3.iteration)
-    t3.determine_species_and_reactions_to_calculate = mock.Mock(return_value=True)
-    t3._generate_flux_diagrams = lambda: None
-    t3.t0 = datetime.datetime.now()
-    tic = time.monotonic()
-    with mock.patch('t3.main.simulate_factory', return_value=_NeverReturningAdapter()), \
-            mock.patch.object(t3.logger, 'log_max_time_reached') as log_max_time_reached:
-        t3.execute()
-    assert time.monotonic() - tic < 10
-    log_max_time_reached.assert_called_once()
-    assert rmg_iterations == [1]
-    t3.determine_species_and_reactions_to_calculate.assert_not_called()
-    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
-
-
-def _sleep_task(seconds: float) -> float:
-    """Sleep in a pool worker and return the time slept."""
-    time.sleep(seconds)
-    return seconds
-
-
-def test_max_t3_walltime_bound_stops_a_process_pool(minimal_project_directory):
-    """The bound cuts a step blocked on a process pool and leaves no pool worker alive."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.t3['options']['max_T3_walltime'] = '00:00:00:01'
-    t3.t0 = datetime.datetime.now()
-    tic = time.monotonic()
-    with pytest.raises(T3WalltimeExceeded):
-        with t3._bounded_by_max_t3_walltime():
-            with cf.ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context('fork')) as pool:
-                list(pool.map(_sleep_task, [60, 60, 60, 60]))
-    assert time.monotonic() - tic < 10
-    assert multiprocessing.active_children() == []
-
-
-def test_max_t3_walltime_bound_arms_nothing_without_a_budget_and_always_restores(minimal_project_directory):
-    """Without a budget nothing is armed; with one, the timer and the previous handler are restored on every exit."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    previous_handler = signal.getsignal(signal.SIGALRM)
-
-    t3.t3['options']['max_T3_walltime'] = None
-    with t3._bounded_by_max_t3_walltime():
-        assert signal.getsignal(signal.SIGALRM) is previous_handler
-        assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
-
-    t3.t3['options']['max_T3_walltime'] = '01:00:00:00'
-    t3.t0 = datetime.datetime.now()
-    with t3._bounded_by_max_t3_walltime():
-        assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
-    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
-    assert signal.getsignal(signal.SIGALRM) is previous_handler
-
-    with pytest.raises(RuntimeError):
-        with t3._bounded_by_max_t3_walltime():
-            raise RuntimeError('step failed')
-    assert signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
-    assert signal.getsignal(signal.SIGALRM) is previous_handler
-
-
-def test_max_t3_walltime_already_spent_fires_at_once(minimal_project_directory):
-    """A budget already spent at step entry fires immediately, and check_overtime agrees with the bound."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.t3['options']['max_T3_walltime'] = '00:00:00:01'
-    t3.t0 = datetime.datetime.now() - datetime.timedelta(hours=1)
-    assert t3.check_overtime() is True
-    with pytest.raises(T3WalltimeExceeded):
-        with t3._bounded_by_max_t3_walltime():
-            time.sleep(5)
-
-
-def test_resumed_arc_run_is_bounded_by_max_t3_walltime(minimal_project_directory):
-    """An ARC run resumed from a restart file is bounded, not only the ARC runs inside the loop."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.t3['options']['max_T3_walltime'] = '00:00:00:01'
-    t3.t0 = datetime.datetime.now()
-    t3.set_paths(iteration=1)
-    t3.run_arc = lambda *a, **k: time.sleep(60)
-    t3.process_arc_run = lambda *a, **k: None
-    tic = time.monotonic()
-    with pytest.raises(T3WalltimeExceeded):
-        t3.handle_arc_restart(i_max=1)
-    assert time.monotonic() - tic < 10
-
-
-def test_max_t3_walltime_bound_leaves_the_callers_children_alone(minimal_project_directory):
-    """The bound terminates the children the step started, never ones that were alive on entry."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.t3['options']['max_T3_walltime'] = '00:00:00:01'
-    t3.t0 = datetime.datetime.now()
-    context = multiprocessing.get_context('fork')
-    callers_child = context.Process(target=_sleep_task, args=(60,), daemon=True)
-    callers_child.start()
-    try:
-        with pytest.raises(T3WalltimeExceeded):
-            with t3._bounded_by_max_t3_walltime():
-                with cf.ProcessPoolExecutor(max_workers=2, mp_context=context) as pool:
-                    list(pool.map(_sleep_task, [60, 60]))
-        assert callers_child.is_alive()
-        assert multiprocessing.active_children() == [callers_child]
-    finally:
-        callers_child.terminate()
-        callers_child.join(timeout=10)
-
-
-def test_max_t3_walltime_bound_restores_the_callers_itimer(minimal_project_directory):
-    """A caller's own ITIMER_REAL survives a bounded step, reduced by the time the step took."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.t3['options']['max_T3_walltime'] = '01:00:00:00'
-    t3.t0 = datetime.datetime.now()
-    callers_handler = signal.getsignal(signal.SIGALRM)
-    signal.setitimer(signal.ITIMER_REAL, 30.0)
-    try:
-        with t3._bounded_by_max_t3_walltime():
-            assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 24 * 60 * 60
-            time.sleep(0.2)
-        restored = signal.getitimer(signal.ITIMER_REAL)[0]
-        assert 29.0 < restored < 30.0
-        assert signal.getsignal(signal.SIGALRM) is callers_handler
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-
-
-def test_max_t3_walltime_run_out_in_the_pdep_sa_ends_like_the_other_bounded_steps(minimal_project_directory):
+def test_max_t3_walltime_run_out_in_the_pdep_sa_ends_the_run(minimal_project_directory):
     """T3WalltimeExceeded from the P-dep SA step logs the time limit, skips the final RMG run and logs the summaries."""
     t3 = run_minimal(project_directory=minimal_project_directory)
     t3.t3['options']['max_T3_walltime'] = '00:01:00:00'
@@ -2221,25 +2097,3 @@ def test_remaining_max_t3_walltime(minimal_project_directory):
     assert 2990 < t3._remaining_max_t3_walltime_s() <= 3000
     t3.t0 = datetime.datetime.now() - datetime.timedelta(hours=2)
     assert t3._remaining_max_t3_walltime_s() < 0
-
-
-def test_a_cut_arc_run_logs_its_project_directory(minimal_project_directory):
-    """A cut ARC run names its project directory and says the submitted jobs may still be running."""
-    t3 = run_minimal(project_directory=minimal_project_directory)
-    t3.set_paths(iteration=1)
-    os.makedirs(os.path.dirname(t3.paths['ARC input']), exist_ok=True)
-    with open(t3.paths['ARC input'], 'w') as f:
-        f.write('project: test\n')
-    t3.dump_species_and_reactions = lambda *a, **k: None
-    arc = mock.Mock()
-    arc.execute.side_effect = T3WalltimeExceeded()
-    with mock.patch('t3.main.ARC', return_value=arc), \
-            mock.patch.object(t3.logger, 'error') as log_error:
-        with pytest.raises(T3WalltimeExceeded):
-            t3.run_arc(arc_kwargs={'project': 'test'})
-    log_error.assert_called_once()
-    message = log_error.call_args[0][0]
-    assert t3.paths['ARC'] in message
-    assert 'may still be running' in message
-    assert 'did not cancel' in message
-

@@ -176,6 +176,45 @@ touch final_time
         assert error is None
 
 
+class TestRMGJobConvergedNewestRun(object):
+    """
+    Test that ``rmg_job_converged()`` judges only the newest run recorded in ``RMG.log``.
+    """
+
+    COMPLETED_RUN = ('RMG execution initiated at Sat Nov  7 08:02:19 2026\n'
+                     'Loading transport library...\n'
+                     'MODEL GENERATION COMPLETED\n'
+                     '\n'
+                     'RMG execution terminated at Sat Nov  7 09:10:42 2026\n')
+    DEAD_RUN = ('RMG execution initiated at Sat Nov  7 10:00:00 2026\n'
+                'Loading transport library...\n')
+
+    def test_banner_of_an_earlier_run_does_not_count(self, tmp_path):
+        """A completed run followed by an appended short run that died is not converged, and its error is read."""
+        log_path = tmp_path / 'RMG.log'
+        log_path.write_text(self.COMPLETED_RUN)
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (True, None)
+        with open(log_path, 'a') as f:
+            f.write(self.DEAD_RUN)
+        (tmp_path / 'err.txt').write_text('ValueError: Error in the new run\n')
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (False, 'ValueError: Error in the new run')
+
+    @pytest.mark.parametrize('content', ['', DEAD_RUN], ids=['empty', 'short'])
+    def test_empty_or_short_log_is_not_converged(self, tmp_path, content):
+        """A log with fewer than 10 lines, or none, is not converged and raises nothing."""
+        (tmp_path / 'RMG.log').write_text(content)
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (False, None)
+
+    @pytest.mark.parametrize('content', [DEAD_RUN + COMPLETED_RUN,
+                                         COMPLETED_RUN + 'Saving...\n' * 20,
+                                         'MODEL GENERATION COMPLETED\n'],
+                             ids=['newest-of-two', 'far-from-the-end', 'no-initiated-line'])
+    def test_banner_of_the_newest_run_counts(self, tmp_path, content):
+        """The banner counts anywhere in the newest run; a log with no "initiated" line is one run."""
+        (tmp_path / 'RMG.log').write_text(content)
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (True, None)
+
+
 class TestRunArkaneJob(object):
     """
     Test the run_arkane_job() success gate: it must require that

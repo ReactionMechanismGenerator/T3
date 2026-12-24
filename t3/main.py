@@ -14,16 +14,12 @@ Todo:
       A + OH <=> C + D, we shouldn't store thermo for OH, it's already well-known and our numbers will be inferior.
 """
 
-import contextlib
 import datetime
 import inspect
-import multiprocessing
 import os
 import re
 import shutil
-import signal
 import tempfile
-import time
 import traceback
 from collections import deque
 from dataclasses import dataclass
@@ -113,6 +109,7 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
 from t3.runners.rmg_runner import (ArkaneJobResult,
                                   RMGWalltimeStop,
                                   find_rmg_walltime_stop,
+                                  newest_rmg_run_completed,
                                   rmg_runner,
                                   run_arkane_job,
                                   )
@@ -154,10 +151,6 @@ ARC_FINALIZATION_MARKER_VERSION = 2
 # closing parenthesis keeps the match exact: 'v2)' can never prefix-match a hypothetical 'v20)'.
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
 
-# setitimer() treats 0 as "disarm", so a deadline that has already passed is armed at this floor
-# instead, which fires on the next tick.
-MIN_ITIMER_SECONDS = 0.001
-
 
 class RMGRunStatus(NamedTuple):
     """
@@ -177,10 +170,10 @@ class RMGRunStatus(NamedTuple):
 
 class T3WalltimeExceeded(BaseException):
     """
-    Raised inside a step bounded by ``max_T3_walltime`` when the budget runs out while it is running.
+    Raised by the P-dep SA when ``max_T3_walltime`` runs out before or during a master-equation job.
 
-    Derived from ``BaseException`` so that ``except Exception`` handlers inside the bounded step
-    do not catch it.
+    Derived from ``BaseException`` so that ``except Exception`` handlers between the P-dep SA and
+    ``T3.execute()`` do not catch it.
     """
 
 
@@ -536,9 +529,9 @@ class T3:
         """
         Execute T3.
 
-        If ``max_T3_walltime`` runs out while a bounded step (SA or ARC) is still running, the step
-        is cut, the time limit is logged, and no further RMG run follows. The species and reaction
-        summaries are logged either way.
+        If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
+        run follows. The other steps are not cut: the limit is checked at the end of each iteration.
+        The species and reaction summaries are logged either way.
         """
         try:
             self._execute_iterations()
@@ -555,10 +548,10 @@ class T3:
         Run the T3 iterations: an optional ARC pre-run, the RMG / SA / ARC loop, and a final RMG run
         if the last calculations are not yet in the model.
 
-        The SA and ARC steps run bounded by ``max_T3_walltime`` (see ``_bounded_by_max_t3_walltime``).
+        ``max_T3_walltime`` is checked at the end of each iteration, and in the P-dep SA.
 
         Raises:
-            T3WalltimeExceeded: If ``max_T3_walltime`` runs out during a bounded step.
+            T3WalltimeExceeded: If ``max_T3_walltime`` runs out in the P-dep SA.
         """
         iteration_start, run_rmg_at_start, restart_rmg = self.restart()
 
@@ -567,9 +560,8 @@ class T3:
                 and self.qm['adapter'] == 'ARC' \
                 and (len(self.qm['species']) or len(self.qm['reactions'])):
             self.set_paths(iteration=iteration_start)
-            with self._bounded_by_max_t3_walltime():
-                self.run_arc(arc_kwargs=self.qm)
-                self.process_arc_run()
+            self.run_arc(arc_kwargs=self.qm)
+            self.process_arc_run()
             # don't request these species and reactions again
             iteration_start += 1
         # ARC species and reactions will be loaded again if restarting and if they were already sent to ARC
@@ -594,57 +586,56 @@ class T3:
                 self.run_rmg(restart_rmg=restart_rmg)
 
             # SA
-            with self._bounded_by_max_t3_walltime():
-                if self.t3['sensitivity'] is not None:
-                    # Determine observables to run SA for.
-                    if not self.sa_observables:
-                        for species in self.rmg['species']:
-                            if species['observable'] or species['SA_observable']:
-                                self.sa_observables.append(species['label'])
+            if self.t3['sensitivity'] is not None:
+                # Determine observables to run SA for.
+                if not self.sa_observables:
+                    for species in self.rmg['species']:
+                        if species['observable'] or species['SA_observable']:
+                            self.sa_observables.append(species['label'])
 
-                    if self.t3['sensitivity']['adapter'] is not None and self.sa_observables:
-                        simulate_adapter = simulate_factory(simulate_method=self.t3['sensitivity']['adapter'],
+                if self.t3['sensitivity']['adapter'] is not None and self.sa_observables:
+                    simulate_adapter = simulate_factory(simulate_method=self.t3['sensitivity']['adapter'],
+                                                        t3=self.t3,
+                                                        rmg=self.rmg,
+                                                        paths=self.paths,
+                                                        logger=self.logger,
+                                                        atol=self.rmg['model']['atol'],
+                                                        rtol=self.rmg['model']['rtol'],
+                                                        observable_list=self.sa_observables,
+                                                        sa_atol=self.t3['sensitivity']['atol'],
+                                                        sa_rtol=self.t3['sensitivity']['rtol'],
+                                                        global_observables=None,
+                                                        )
+                    simulate_adapter.simulate()
+                    self.sa_dict = simulate_adapter.get_sa_coefficients()
+                    if self.sa_dict is not None:
+                        self.dump_sa_coefficients()
+                if self.t3['sensitivity']['global_observables'] is not None \
+                        and any(go.lower() == 'idt' for go in self.t3['sensitivity']['global_observables']):
+                    idt_simulate_adapter = simulate_factory(simulate_method='CanteraIDT',
                                                             t3=self.t3,
                                                             rmg=self.rmg,
                                                             paths=self.paths,
                                                             logger=self.logger,
                                                             atol=self.rmg['model']['atol'],
                                                             rtol=self.rmg['model']['rtol'],
-                                                            observable_list=self.sa_observables,
+                                                            observable_list=None,
                                                             sa_atol=self.t3['sensitivity']['atol'],
                                                             sa_rtol=self.t3['sensitivity']['rtol'],
-                                                            global_observables=None,
+                                                            global_observables=['IDT'],
                                                             )
-                        simulate_adapter.simulate()
-                        self.sa_dict = simulate_adapter.get_sa_coefficients()
-                        if self.sa_dict is not None:
-                            self.dump_sa_coefficients()
-                    if self.t3['sensitivity']['global_observables'] is not None \
-                            and any(go.lower() == 'idt' for go in self.t3['sensitivity']['global_observables']):
-                        idt_simulate_adapter = simulate_factory(simulate_method='CanteraIDT',
-                                                                t3=self.t3,
-                                                                rmg=self.rmg,
-                                                                paths=self.paths,
-                                                                logger=self.logger,
-                                                                atol=self.rmg['model']['atol'],
-                                                                rtol=self.rmg['model']['rtol'],
-                                                                observable_list=None,
-                                                                sa_atol=self.t3['sensitivity']['atol'],
-                                                                sa_rtol=self.t3['sensitivity']['rtol'],
-                                                                global_observables=['IDT'],
-                                                                )
-                        idt_simulate_adapter.simulate()
-                        self.sa_dict_idt = idt_simulate_adapter.get_sa_coefficients()
-                        exp_path = self.t3['sensitivity'].get('experimental_idt_path')
-                        if exp_path is not None:
-                            comparison = idt_simulate_adapter.compare_with_experiment(exp_path)
-                            self.logger.info(f"IDT experimental comparison: "
-                                             f"{comparison['n_matched']}/{comparison['n_points']} matched, "
-                                             f"RMSE(log10) = {comparison['rmse_log']}")
-                            save_yaml_file(
-                                path=os.path.join(self.paths['SA'], 'idt_comparison.yaml'),
-                                content=comparison,
-                            )
+                    idt_simulate_adapter.simulate()
+                    self.sa_dict_idt = idt_simulate_adapter.get_sa_coefficients()
+                    exp_path = self.t3['sensitivity'].get('experimental_idt_path')
+                    if exp_path is not None:
+                        comparison = idt_simulate_adapter.compare_with_experiment(exp_path)
+                        self.logger.info(f"IDT experimental comparison: "
+                                         f"{comparison['n_matched']}/{comparison['n_points']} matched, "
+                                         f"RMSE(log10) = {comparison['rmse_log']}")
+                        save_yaml_file(
+                            path=os.path.join(self.paths['SA'], 'idt_comparison.yaml'),
+                            content=comparison,
+                        )
 
             self._generate_flux_diagrams()
 
@@ -656,9 +647,8 @@ class T3:
                     self.logger.error('Could not refine the model without any QM arguments.')
                     additional_calcs_required = None
                 else:
-                    with self._bounded_by_max_t3_walltime():
-                        self.run_arc(arc_kwargs=self.qm)
-                        self.process_arc_run()
+                    self.run_arc(arc_kwargs=self.qm)
+                    self.process_arc_run()
             if not additional_calcs_required and self.iteration >= len(self.rmg['model']['core_tolerance']):
                 # T3 iterated through all of the user requested tolerances, and there are no more calculations required
                 break
@@ -901,9 +891,8 @@ class T3:
             RMGRunStatus: Whether RMG began, whether its run is terminal, and the wall-time stop if any.
         """
         if os.path.isfile(self.paths['RMG log']):
-            for line in _tail_lines(self.paths['RMG log']):
-                if 'MODEL GENERATION COMPLETED' in line:
-                    return RMGRunStatus(True, True)
+            if newest_rmg_run_completed(self.paths['RMG log']):
+                return RMGRunStatus(True, True)
             walltime_stop = find_rmg_walltime_stop(self.paths['RMG log'])
             if walltime_stop is not None:
                 return RMGRunStatus(True, True, walltime_stop)
@@ -1020,22 +1009,14 @@ class T3:
         Resume an interrupted ARC run from its restart file and advance to the next
         iteration.
 
-        The resumed run is bounded by ``max_T3_walltime`` like every other ARC step: it is reached
-        from ``restart()`` before the iteration loop begins, so without its own bound it would be
-        the one ARC entry point able to outlive the budget.
-
         Args:
             i_max (int): The current iteration number.
 
         Returns:
             int: The updated iteration number (``i_max + 1``).
-
-        Raises:
-            T3WalltimeExceeded: If ``max_T3_walltime`` runs out while the resumed run is running.
         """
-        with self._bounded_by_max_t3_walltime():
-            self.run_arc(input_file_path=self.paths['ARC restart'])
-            self.process_arc_run()
+        self.run_arc(input_file_path=self.paths['ARC restart'])
+        self.process_arc_run()
         i_max += 1
         self.set_paths(iteration=i_max)
         return i_max
@@ -1072,9 +1053,6 @@ class T3:
         Raises:
             ValueError: If neither or both ``input_file`` and ``kwargs`` were specified,
                         or an ARC input file was specified but could not be found.
-            T3WalltimeExceeded: If ``max_T3_walltime`` runs out while ARC is running. The ARC
-                                project directory is logged first: jobs already submitted to a
-                                server are not cancelled and may still be running there.
             Various ARC exceptions: If ARC crashes.
         """
         if input_file_path is None and arc_kwargs is None:
@@ -1124,16 +1102,6 @@ class T3:
 
         try:
             arc.execute()
-        except T3WalltimeExceeded:
-            # T3WalltimeExceeded derives from BaseException, so the 'except Exception' below cannot
-            # report it. Name the project directory here, where it is known, because nothing
-            # downstream cancels the server-side jobs this run may have left behind.
-            self.logger.error(
-                f'max_T3_walltime ran out while ARC was running, so this ARC run was cut. T3 did '
-                f'not cancel anything: jobs already submitted to a server may still be running '
-                f'there, and T3 will not collect their results. ARC project directory: '
-                f"{arc_kwargs['project_directory']}")
-            raise
         except Exception as e:
             self.logger.error(f'ARC crashed with {e.__class__}. Got the following error message:\n{e}')
             raise
@@ -3838,63 +3806,6 @@ class T3:
         """
         max_delta = self._max_t3_walltime_delta()
         return max_delta is not None and time_lapse(self.t0) > max_delta
-
-    @contextlib.contextmanager
-    def _bounded_by_max_t3_walltime(self):
-        """
-        Bound the enclosed step by what is left of ``max_T3_walltime``.
-
-        A one-shot ``SIGALRM`` timer is armed for the remaining budget (counted from ``self.t0``).
-        If it fires while the step is still running, the ``multiprocessing`` children the step itself
-        started are terminated (a ``ProcessPoolExecutor`` otherwise waits for its running tasks on
-        the way out), and ``T3WalltimeExceeded`` is raised out of the step. Children that were
-        already alive on entry belong to the caller and are left alone.
-
-        On leaving the block the previous ``SIGALRM`` handler is restored, and so is any
-        ``ITIMER_REAL`` the caller had armed, reduced by the time spent inside the block. A caller
-        timer whose deadline passed while the step ran is rearmed to fire at once rather than
-        dropped.
-
-        Without a budget nothing is armed. Signal handlers can only be installed from the main
-        thread; elsewhere the step runs unbounded and a warning is logged.
-
-        Raises:
-            T3WalltimeExceeded: If the budget runs out while the step is running.
-        """
-        remaining_s = self._remaining_max_t3_walltime_s()
-        if remaining_s is None:
-            yield
-            return
-        children_on_entry = set(multiprocessing.active_children())
-
-        def _on_alarm(signum, frame):
-            for child in multiprocessing.active_children():
-                if child not in children_on_entry:
-                    child.terminate()
-            raise T3WalltimeExceeded()
-
-        try:
-            previous_handler = signal.signal(signal.SIGALRM, _on_alarm)
-        except ValueError:
-            self.logger.warning('max_T3_walltime cannot bound a step outside the main thread; '
-                                'it is checked between steps only.')
-            yield
-            return
-        previous_delay, previous_interval = signal.getitimer(signal.ITIMER_REAL)
-        entered_at = time.monotonic()
-        signal.setitimer(signal.ITIMER_REAL, max(remaining_s, MIN_ITIMER_SECONDS))
-        try:
-            yield
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            try:
-                signal.signal(signal.SIGALRM, previous_handler)
-            finally:
-                if previous_delay:
-                    left = previous_delay - (time.monotonic() - entered_at)
-                    signal.setitimer(signal.ITIMER_REAL,
-                                     max(left, MIN_ITIMER_SECONDS),
-                                     previous_interval)
 
     def cleanup(self):
         """

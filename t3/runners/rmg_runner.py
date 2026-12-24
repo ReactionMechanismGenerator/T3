@@ -173,6 +173,29 @@ def check_running_jobs_ids(cluster_soft: str) -> list[str]:
     return running_job_ids
 
 
+def newest_rmg_run_completed(path: str) -> bool:
+    """
+    Determine whether the newest run recorded in an ``RMG.log`` printed ``MODEL GENERATION COMPLETED``.
+
+    Each ``RMG execution initiated at`` line starts a new run, so the banner of an earlier run in an
+    appended log does not count. A log without such a line is one run.
+
+    Args:
+        path (str): The path to ``RMG.log`` (assumed to exist).
+
+    Returns:
+        bool: Whether the newest run completed.
+    """
+    completed = False
+    with open(path, errors='replace') as f:
+        for line in f:
+            if line.strip().startswith(RMG_LOG_INITIATED_PREFIX):
+                completed = False
+            elif 'MODEL GENERATION COMPLETED' in line:
+                completed = True
+    return completed
+
+
 def rmg_job_converged(project_directory: str) -> tuple[bool, str | None]:
     """
     Determine whether an RMG job has converged.
@@ -189,13 +212,7 @@ def rmg_job_converged(project_directory: str) -> tuple[bool, str | None]:
     rmg_log_path = os.path.join(project_directory, 'RMG.log')
     rmg_err_path = os.path.join(project_directory, 'err.txt')
     if os.path.isfile(rmg_log_path):
-        with open(rmg_log_path) as f:
-            lines = f.readlines()
-            len_lines = len(lines)
-            for i in range(10):
-                if 'MODEL GENERATION COMPLETED' in lines[len_lines - 1 - i]:
-                    rmg_converged = True
-                    break
+        rmg_converged = newest_rmg_run_completed(rmg_log_path)
     if not rmg_converged and os.path.isfile(rmg_err_path):
         with open(rmg_err_path) as f:
             lines = f.readlines()
