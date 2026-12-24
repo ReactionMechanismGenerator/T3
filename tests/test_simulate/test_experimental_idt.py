@@ -1,6 +1,7 @@
 """Tests for versioned, per-point experimental IDT comparisons."""
 
 import copy
+import logging
 import math
 import os
 from pathlib import Path
@@ -797,8 +798,9 @@ def _compare(adapter: CanteraIDT, tmp_path, points: list[dict]) -> dict:
 
 def _errors(caplog) -> list[str]:
     """Return the messages that the IDT adapter's module logged at error level."""
+    # Select by number: another package may rename a level for the whole process.
     return [record.getMessage() for record in caplog.records
-            if record.name == 't3.simulate.cantera_idt' and record.levelname == 'ERROR']
+            if record.name == 't3.simulate.cantera_idt' and record.levelno == logging.ERROR]
 
 
 def test_ambiguous_composition_species_refuses_its_point_only(tmp_path, caplog):
