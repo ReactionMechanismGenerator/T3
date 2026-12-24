@@ -59,9 +59,14 @@ def get_species_by_label(label: str,
             if species.label == bracket_label:
                 return species
     if '(' in label and ')' in label:
+        index = re.search(r'\((\d+)\)$', label)
+        if index is None:
+            # The last parenthesis belongs to the name, as in CH2(S): try it as a base name, if one species has it.
+            matches = [species for species in species_list if re.sub(r'\[\d+\]$', '', species.label) == bracket_label]
+            return matches[0] if len(matches) == 1 else None
         # try by the RMG species index
         for species in species_list:
-            if species.index == int(label.split('(')[-1].split(')')[0]):
+            if species.index == int(index.group(1)):
                 return species
     return None
 
