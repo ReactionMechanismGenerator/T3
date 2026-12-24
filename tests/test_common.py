@@ -361,6 +361,9 @@ def test_remove_numeric_parentheses():
     # Only trailing parens are stripped:
     assert common.remove_numeric_parentheses('A(1)B(2)') == 'A(1)B'
     assert common.remove_numeric_parentheses('S(40)') == 'S'
+    # Only the index is removed, not a parenthesis of the label itself.
+    assert common.remove_numeric_parentheses('CH2(S)(28)') == 'CH2(S)'
+    assert common.remove_numeric_parentheses('CH2(S)') == 'CH2(S)'
 
 
 def test_numpy_to_list():

@@ -10,6 +10,8 @@ import os
 import shutil
 
 import numpy as np
+import pytest
+import yaml
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from tests.common import run_minimal
@@ -414,6 +416,47 @@ def test_simulate_with_list_t_returns_data_per_condition():
             np.testing.assert_allclose(temperature.data[0], t0, rtol=1e-3)
             np.testing.assert_allclose(pressure.data[0], p0, rtol=1e-3)
         assert sorted({round(t) for t, _ in _condition_tps(adapter)}) == [900, 1000, 1100]
+
+
+# ---------------------------------------------------------------------------
+# Matching the input labels to the model species
+# ---------------------------------------------------------------------------
+
+def _make_adapter_for_labels(labels: list[str], model_path: str) -> CanteraConstantTP:
+    """
+    Construct an adapter for the given input labels on a model that holds a label with its own
+    parenthesis, ``CH2(S)``, and two isomers that share one formula name, ``C2H4O``.
+    """
+    names = {'CH2(1)': {'C': 1, 'H': 2}, 'CH2(S)(2)': {'C': 1, 'H': 2},
+             'C2H4O(3)': {'C': 2, 'H': 4, 'O': 1}, 'C2H4O(4)': {'C': 2, 'H': 4, 'O': 1}}
+    model = {'units': {'length': 'cm', 'quantity': 'mol', 'activation-energy': 'kcal/mol'},
+             'phases': [{'name': 'gas', 'thermo': 'ideal-gas', 'elements': ['C', 'H', 'O'],
+                         'species': list(names), 'kinetics': 'gas', 'state': {'T': 300.0, 'P': '1 atm'}}],
+             'species': [{'name': name, 'composition': composition,
+                          'thermo': {'model': 'constant-cp', 'h0': 0.0, 's0': 0.0, 'cp0': 35.0}}
+                         for name, composition in names.items()],
+             'reactions': [{'equation': 'CH2(S)(2) <=> CH2(1)',
+                            'rate-constant': {'A': 1.0e+10, 'b': 0.0, 'Ea': 0.0}}]}
+    with open(model_path, 'w') as f:
+        yaml.safe_dump(model, f, sort_keys=False)
+    t3 = run_minimal(project_directory=TEST_DIR)
+    t3.set_paths()
+    t3.paths['cantera annotated'] = model_path
+    t3.rmg['species'] = [{'label': label, 'concentration': 0.5} for label in labels]
+    return CanteraConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger)
+
+
+@pytest.mark.parametrize('label, name', [('CH2(S)', 'CH2(S)(2)'), ('CH2', 'CH2(1)')])
+def test_input_label_resolves_to_its_own_species(label, name, tmp_path):
+    """A label with a parenthesis of its own, and the label it starts with, each set their own species."""
+    adapter = _make_adapter_for_labels([label], str(tmp_path / 'model.yaml'))
+    assert adapter.initialconds == {name: 0.5}
+
+
+def test_input_label_shared_by_isomers_is_ambiguous(tmp_path):
+    """A label that two model species share is refused."""
+    with pytest.raises(ValueError, match="Ambiguous species label 'C2H4O'"):
+        _make_adapter_for_labels(['C2H4O'], str(tmp_path / 'model.yaml'))
 
 
 NH3_SA_BASE_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'nh3_base_test')

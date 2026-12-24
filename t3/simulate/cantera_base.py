@@ -14,7 +14,7 @@ import cantera as ct
 import numpy as np
 from abc import abstractmethod
 
-from t3.common import get_observable_label_from_header, get_parameter_from_header
+from t3.common import get_observable_label_from_header, get_parameter_from_header, remove_numeric_parentheses
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
 from t3.utils.fix_cantera import fix_cantera
@@ -207,7 +207,7 @@ class CanteraBase(SimulateAdapter):
             self.rxn_identifier_lookup[rxn.equation] = i
 
         # Build base-name lookup (species name without the RMG index suffix)
-        species_base_names = [self.model.species()[i].name.split('(')[0]
+        species_base_names = [remove_numeric_parentheses(self.model.species()[i].name)
                               for i in range(self.num_ct_species)]
 
         # set initial conditions and find any species for SA
