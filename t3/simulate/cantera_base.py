@@ -229,6 +229,9 @@ class CanteraBase(SimulateAdapter):
                     f"Ambiguous species label '{label}' matches multiple model species: "
                     f"{matches}. "
                     f"Use the full Cantera name including the index suffix.")
+            if matches[0] in self.initialconds:
+                raise ValueError(f"The input species label '{label}' gives a second input entry for the model "
+                                 f"species '{matches[0]}'. A species may have only one input entry.")
             self.initialconds[matches[0]] = input_species['concentration']
 
             if label in self.observable_list:

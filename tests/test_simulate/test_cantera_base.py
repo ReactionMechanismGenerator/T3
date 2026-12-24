@@ -484,6 +484,15 @@ def test_full_cantera_name_as_observable_is_a_sensitive_species(tmp_path):
     assert adapter.sensitive_species == ['CH2(S)(2)']
 
 
+@pytest.mark.parametrize('labels, name', [(['CH2', 'CH2(1)'], 'CH2(1)'), (['CH2(S)', 'CH2(S)'], 'CH2(S)(2)')])
+def test_second_input_entry_for_one_species_is_refused(labels, name, tmp_path):
+    """Two input entries that resolve to one model species are refused, so no amount replaces another."""
+    with pytest.raises(ValueError) as error:
+        _make_adapter_for_labels(labels, str(tmp_path / 'model.yaml'))
+    assert f"label '{labels[1]}'" in str(error.value)
+    assert f"species '{name}'" in str(error.value)
+
+
 @pytest.mark.parametrize('label, name', [('CH2(S)(2)', 'CH2(S)(2)'), ('CH2(1)', 'CH2(1)'),
                                          ('CH2(S)', 'CH2(S)(2)'), ('CH2', 'CH2(1)')])
 def test_idt_adapter_resolves_the_labels_to_the_same_species(label, name, tmp_path):
