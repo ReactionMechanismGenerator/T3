@@ -41,10 +41,13 @@ import yaml
 from arc.imports import settings
 from arc.job.env_run import rmg_env_command
 
-from t3.runners.rmg_runner import _rmg_env_shell_script
-
 DEVTOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 T3_ROOT = os.path.dirname(DEVTOOLS_DIR)
+# First, so that t3 comes from this checkout and not from another one on the caller's path.
+sys.path.insert(0, T3_ROOT)
+
+from t3.runners.rmg_runner import _rmg_env_shell_script  # noqa: E402
+
 DEFAULT_SPEC_PATH = os.path.join(DEVTOOLS_DIR, 'rmg_env.yml')
 
 # The scripts T3 executes under rmg_env's Python. Their import statements are the set rmg_env must

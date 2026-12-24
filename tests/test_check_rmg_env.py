@@ -10,7 +10,10 @@ that runs the script; these tests need no rmg_env.
 
 import importlib.util
 import os
+import subprocess
+import sys
 
+import arc
 import pytest
 
 from t3.common import t3_path
@@ -210,3 +213,23 @@ def test_evaluate_flags_a_parent_pythonpath_that_reaches_the_child_through_t3(de
     decoy.update(decoy_update)
     failures = _evaluate(t3_decoy_report=decoy)
     assert any("reached the child through T3's launcher" in f for f in failures), failures
+
+
+def test_the_script_imports_t3_from_its_own_checkout(tmp_path):
+    """A different t3 package earlier on the caller's PYTHONPATH does not replace the script's own checkout."""
+    decoy_dir = tmp_path / 'decoy_site'
+    (decoy_dir / 't3').mkdir(parents=True)
+    (decoy_dir / 't3' / '__init__.py').write_text('')
+    work_dir = tmp_path / 'work'
+    work_dir.mkdir()
+    arc_root = os.path.dirname(os.path.dirname(os.path.abspath(arc.__file__)))
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join([str(decoy_dir), arc_root])
+    code = ('import runpy, sys\n'
+            "names = runpy.run_path(sys.argv[1], run_name='check_rmg_env')\n"
+            "print(names['_rmg_env_shell_script'].__code__.co_filename)\n")
+    proc = subprocess.run([sys.executable, '-c', code, SCRIPT_PATH],
+                          capture_output=True, text=True, cwd=work_dir, env=env, timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    launcher_path = proc.stdout.splitlines()[-1]
+    assert os.path.realpath(launcher_path) == os.path.realpath(os.path.join(t3_path, 't3', 'runners', 'rmg_runner.py'))
