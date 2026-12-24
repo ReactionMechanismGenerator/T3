@@ -880,6 +880,36 @@ def test_experiment_with_only_ambiguous_points_says_no_point_compared(tmp_path, 
         assert text in summary[0]
 
 
+def _unmappable_point() -> dict:
+    """Return a point whose one species, xenon, is in no model of this file."""
+    point = _point()
+    point['composition'] = [{'smiles': '[Xe]', 'mole_fraction': 1.0}]
+    return point
+
+
+def test_experiment_refused_for_mixed_reasons_says_no_point_compared(tmp_path, caplog):
+    """When different reasons refuse every point, one error line gives each reason's count and the ambiguous name."""
+    result = _compare(_adapter_with_twins(tmp_path, 'O2(2)'), tmp_path, [_point(), _unmappable_point()])
+
+    assert result['status'] == 'no point compared'
+    assert result['refusals_by_reason'] == {'ambiguous species': 1, 'unmappable species': 1}
+    summary = [message for message in _errors(caplog) if 'no point compared' in message]
+    assert len(summary) == 1
+    for text in ('2 points', 'ambiguous species: 1', 'unmappable species: 1', "'O2'", "'O2(2)'", "'O2(902)'"):
+        assert text in summary[0]
+
+
+def test_experiment_refused_without_ambiguity_says_no_point_compared(tmp_path, caplog):
+    """The error line does not depend on ambiguity, and without one it names no ambiguous species."""
+    result = _compare(_adapter(), tmp_path, [_unmappable_point(), _unmappable_point()])
+
+    assert result['status'] == 'no point compared'
+    summary = [message for message in _errors(caplog) if 'no point compared' in message]
+    assert len(summary) == 1
+    assert '2 points' in summary[0] and 'unmappable species: 2' in summary[0]
+    assert 'ambiguous' not in summary[0].lower()
+
+
 def test_versioned_rcm_point_uses_post_compression_constant_pressure_reactor(tmp_path):
     """An RCM point is simulated directly at its post-compression state."""
     point = _point()

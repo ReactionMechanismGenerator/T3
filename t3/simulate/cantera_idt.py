@@ -1383,9 +1383,11 @@ class CanteraIDT(SimulateAdapter):
             log_errors.append(log_error)
             comparisons.append(comparison)
 
-        if refusals.get(ExperimentalIDTRefusalReason.ambiguous_species.value) == len(parsed.points):
-            py_logger.error(f'Experimental IDT comparison: no point compared, each of the {len(parsed.points)} points '
-                            f'is refused for an ambiguous species name: {ambiguous_names}')
+        if parsed.points and not log_errors:
+            counts = ', '.join(f'{reason}: {count}' for reason, count in refusals.items())
+            names = f' Ambiguous species names: {ambiguous_names}' if ambiguous_names else ''
+            py_logger.error(f'Experimental IDT comparison: no point compared, all {len(parsed.points)} points are '
+                            f'refused ({counts}).{names}')
         rmse_log = float(np.sqrt(np.mean(np.asarray(log_errors) ** 2))) if log_errors else None
         return {
             'version': parsed.version,
