@@ -119,6 +119,20 @@ t3:
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
                                 # 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)
+    idt_sa_top_rop_reactions: 50  # optional, brute-force IDT SA only: perturb, at each working point,
+                                  # only the N reactions with the largest |net rate of progress| at the
+                                  # ignition of the unperturbed run. T3 picks them for each point in each
+                                  # iteration, and re-runs a reaction only at the points that picked it.
+                                  # 0 perturbs no reaction. default: None (all reactions).
+                                  # Must be an integer >= 0 when given; booleans are refused, and so is
+                                  # setting it together with idt_sa_method: adjoint.
+    idt_sa_top_rop_species: 20  # optional, the same for species enthalpies: the N species with the
+                                # largest sum of |net rate of progress| over the reactions that hold
+                                # them as a reactant or a product (a third-body collider does not count).
+                                # 0 perturbs no species. default: None (all species).
+                                # Same restrictions as above.
+                                # With either key set, points that do not ignite in the unperturbed run
+                                # are not re-run, and SA/sa_idt_report.yaml lists what was selected.
     max_idt: 1.0  # optional, integration horizon of every IDT trace (production and both SA
                   # methods), Units: s, default: 1.0. A point whose trace ends while the
                   # mixture is still heating is refused with a warning; raise this to resolve it.
