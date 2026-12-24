@@ -288,22 +288,38 @@ class Logger(object):
                                               species_dict: dict[int, T3Species],
                                               reaction_keys: list[int],
                                               reaction_dict: dict[int, T3Reaction],
+                                              iteration: int | None = None,
+                                              species_causes: dict[int, str] | None = None,
                                               ):
         """
         Log the unconverged species and reactions.
+
+        Each species line carries the entry's own ``t3_status`` (so failed, pending and skipped
+        entries read differently) and, when known, the iteration the species was created at,
+        labelled as such to keep it apart from the iteration being reported. ``T3Species.reasons``
+        is printed as the selection reason, not as a failure cause.
 
         Args:
             species_keys (List[int]): The T3 species indices that did not converge.
             species_dict (Dict[int, T3Species]): The T3 species dictionary.
             reaction_keys (List[int]): The T3 reaction indices that did not converge.
             reaction_dict (Dict[int, T3Reaction]): The T3 reactions dictionary.
+            iteration (int, optional): The T3 iteration being reported, named in the species heading.
+            species_causes (Dict[int, str], optional): A failure cause per species key, as read from
+                                                       ARC's ``status.yml``; printed on that species' line.
         """
         if species_keys:
-            self.log('\nThe following species did not converge:')
+            in_iteration = f' in iteration {iteration}' if iteration is not None else ''
+            self.log(f'\nThe following species did not converge{in_iteration}:')
             for key in species_keys:
-                smiles = f' "{species_dict[key].mol.to_smiles()}"' if species_dict[key].mol else ''
-                self.log(f'{key}: {species_dict[key].qm_label}{smiles} '
-                         f'(reasons: {species_dict[key].reasons})')
+                species = species_dict[key]
+                smiles = f' "{species.mol.to_smiles()}"' if species.mol else ''
+                created = f', created at iteration {species.created_at_iteration}' \
+                    if species.created_at_iteration is not None else ''
+                cause = f', failure cause: {species_causes[key]}' \
+                    if species_causes is not None and key in species_causes else ''
+                self.log(f'{key}: {species.qm_label}{smiles} '
+                         f'(status: {clean_t3_status(species)}{created}{cause}, selected for QM because: {species.reasons})')
         if reaction_keys:
             self.log('\nThe following reactions did not converge:')
             for key in reaction_keys:

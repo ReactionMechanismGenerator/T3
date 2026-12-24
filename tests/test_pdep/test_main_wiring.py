@@ -25,7 +25,7 @@ import shutil
 import pytest
 
 import t3.main as t3_main
-from t3.chem import T3Species
+from t3.chem import T3Species, T3Status
 from t3.pdep.budget import (BUDGET_OUTCOME_ADMITTED,
                             BUDGET_OUTCOME_REFUSED,
                             BUDGET_SKIP_DOES_NOT_FIT_REMAINING,
@@ -57,7 +57,9 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               )
 from arc.common import read_yaml_file, save_yaml_file
 
+from tests.common import run_minimal
 from tests.test_pdep._wiring_helpers import (CONDITION,
+                                             FIXTURE_ITERATION_1,
                                              NETWORK_NAME,
                                              NETWORK_REACTION_STR,
                                              build_pdep_rxns_to_explore as _build_pdep_rxns_to_explore,
@@ -1360,6 +1362,25 @@ def _queue_usable_ts(t3, network_id='network4_2', network_ts_label='TS9') -> TSJ
     return record
 
 
+def _build_t3_for_restart(tmp_path, iteration: int):
+    """Build a T3 as a new process does (``iteration`` attribute 0), with ``t3.paths`` at an iteration
+    folder where RMG terminated and the ARC info file holds one unconverged species."""
+    shutil.copytree(FIXTURE_ITERATION_1, os.path.join(tmp_path, f'iteration_{iteration}'))
+    t3 = run_minimal(project_directory=str(tmp_path))
+    t3.set_paths(iteration=iteration)
+    t3.species = {0: T3Species(label='s0', qm_label='s0', smiles='C', reasons=['reason'],
+                               t3_status=T3Status.PENDING, t3_index=0, created_at_iteration=1)}
+    _write_arc_info(t3, species=[{'label': 's0', 'success': False}])
+    _mark_rmg_terminated(t3)
+    return t3
+
+
+def _unconverged_headings(t3) -> list:
+    """The headings of the unconverged species report in ``t3.log``."""
+    with open(t3.logger.log_file, 'r') as f:
+        return [line.strip() for line in f if 'species did not converge' in line]
+
+
 class TestProcessArcRunFinalizationWiring(object):
     """Acceptance tests for the ARC finalization wiring added to ``process_arc_run()`` and
     ``restart()``: durable one-shot transition-state capture, and the marker-backed
@@ -1449,6 +1470,46 @@ class TestProcessArcRunFinalizationWiring(object):
         verified = verify_capture(capture_dir)
         assert verified.record_count == 1
         assert verified.captured_artifact_count == 1
+
+    def test_restart_reports_the_iteration_whose_arc_run_it_finalizes(self, tmp_path):
+        """A new T3 process that finalizes a terminated ARC run names that run's iteration in the log"""
+        t3 = _build_t3_for_restart(tmp_path, iteration=3)
+        _queue_usable_ts(t3)
+        _mark_arc_terminated(t3)
+        marker_path = t3.paths['ARC finalization marker']
+        assert not os.path.isfile(marker_path)
+        assert t3.iteration == 0
+
+        assert t3.restart() == (4, True, False)
+
+        assert _unconverged_headings(t3) == ['The following species did not converge in iteration 3:']
+        assert t3.iteration == 3
+        assert os.path.isfile(marker_path)
+
+    def test_restart_reports_the_iteration_whose_arc_run_it_resumes(self, tmp_path, monkeypatch):
+        """A new T3 process that resumes an interrupted ARC run names that run's iteration in the log"""
+        t3 = _build_t3_for_restart(tmp_path, iteration=3)
+        restart_path = t3.paths['ARC restart']
+        save_yaml_file(path=restart_path, content={'project': 'test'})
+        calls = []
+        monkeypatch.setattr(t3, 'run_arc',
+                            lambda input_file_path: calls.append((t3.iteration, input_file_path)))
+        assert t3.iteration == 0
+
+        assert t3.restart() == (4, True, False)
+
+        assert _unconverged_headings(t3) == ['The following species did not converge in iteration 3:']
+        assert calls == [(3, restart_path)]
+        assert t3.iteration == 3
+
+    def test_restart_without_iteration_folders_leaves_the_iteration_at_zero(self, tmp_path):
+        """A project with no iteration folder starts from scratch"""
+        t3 = run_minimal(project_directory=str(tmp_path))
+        assert t3.iteration == 0
+
+        assert t3.restart() == (0, True, False)
+
+        assert t3.iteration == 0
 
     def test_restart_does_not_double_capture_when_marker_already_present(self, tmp_path, monkeypatch):
         """Once finalization has already completed for an iteration (marker present),
