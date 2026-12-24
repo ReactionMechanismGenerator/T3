@@ -2094,3 +2094,273 @@ def test_adjoint_sa_reports_a_non_igniting_median(caplog):
     assert len(lines) == 1 and 'T=830.0 K' in lines[0]
     warnings = [m for m in _sa_warnings(caplog) if m.startswith('Adjoint SA, reactor 0:')]
     assert len(warnings) == 1 and 'at 1 of 1 igniting points' in warnings[0]
+
+
+class _InlineExecutor(_RecordingExecutor):
+    """Runs every submitted task in this process, and hands an exception to the future as the real pool does."""
+
+    def submit(self, fn, *args, **kwargs):
+        future = cf.Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except RuntimeError as e:
+            future.set_exception(e)
+        return future
+
+
+def _run_brute_force(adapter: CanteraIDT, worker_function=worker) -> tuple[dict, dict, list]:
+    """
+    Run the brute-force SA of an already simulated adapter in this process.
+
+    Args:
+        adapter (CanteraIDT): The adapter; ``simulate()`` was called on it.
+        worker_function: What the executor runs in place of ``worker``.
+
+    Returns:
+        tuple[dict, dict, list]: The untruncated coefficients and the report, both as written to disk, and one
+        ``(kind, index, T)`` for every perturbed integration.
+    """
+    integrate, integrations = CanteraIDT._integrate_point, list()
+
+    def spy(self, *args, **kwargs):
+        kind, index = os.path.basename(kwargs['infile']).removesuffix('.yaml').split('_')
+        integrations.append((kind, int(index), kwargs['t']))
+        return integrate(self, *args, **kwargs)
+
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
+            patch('t3.simulate.cantera_idt.worker', worker_function), \
+            patch.object(CanteraIDT, '_integrate_point', spy):
+        adapter._get_sa_coefficients_brute_force()
+    return read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report']), integrations
+
+
+def _top_rop_adapter(temperatures: list[float], reactions: int | None = None, species: int | None = None) -> CanteraIDT:
+    """Build and simulate a brute-force adapter on the reduced CH4 model (31 species, 299 reactions)."""
+    adapter = _ch4_phi1_adapter('max_dOHdt', temperatures, idt_sa_method='brute_force', save_sa_yaml=True,
+                                idt_sa_top_rop_reactions=reactions, idt_sa_top_rop_species=species)
+    adapter.simulate()
+    return adapter
+
+
+def _unperturbed_worker(task, *args, **kwargs) -> WorkerResult:
+    """A worker that integrates nothing, for the tests that read only the selection or the task list."""
+    return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
+
+
+def _coefficients_by_point(sa_dict: dict, token: str) -> dict:
+    """Return ``{T: {index: coefficient}}`` over all reactors of a one-pressure, one-φ coefficient dictionary."""
+    return {T: coefficients for r_data in sa_dict[token]['IDT'].values() for phi_data in r_data.values()
+            for p_data in phi_data.values() for T, coefficients in p_data.items()}
+
+
+def _chosen_by_point(report: dict, kind: str) -> dict:
+    """Return ``{T: [index, ...]}`` of the report's selection block, for ``kind`` ``'reactions'`` or ``'species'``."""
+    assert 'selection' in report, 'the report holds no selection block'
+    return {point['T']: [entry['index'] for entry in point[kind]] for point in report['selection']['points']}
+
+
+@functools.lru_cache(maxsize=None)
+def _full_brute_force() -> tuple[dict, dict, list]:
+    """The full brute-force run at 1200 and 1600 K with neither key set, shared by the tests that compare with it."""
+    return _run_brute_force(_top_rop_adapter([1200.0, 1600.0]))
+
+
+def _independent_fluxes(adapter: CanteraIDT, T: float, sample: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Return the signed net rates of progress at one point's ignition sample (or at ``sample``), and each species' sum
+    of their absolute values over the reactions Cantera's stoichiometric matrices list it in.
+    """
+    _, (x,) = adapter.get_concentration_combinations()
+    trace = adapter._integrate_point(t=T, p=10.0, x=x, infile=adapter.paths['cantera annotated'])
+    index = find_idt_index(trace, radical_label='OH(6)').index if sample is None else sample
+    model = ct.Solution(infile=adapter.paths['cantera annotated'])
+    model.TPX = trace.T[index], trace.P[index], trace.X[index]
+    takes_part = (model.reactant_stoich_coeffs + model.product_stoich_coeffs) > 0
+    rates = model.net_rates_of_progress
+    return rates, takes_part @ np.abs(rates)
+
+
+def test_top_rop_ranking():
+    """
+    Reactions rank by |net rate of progress|, and species by its sum over their reactions, at the ignition sample of
+    each point. The five species of the model with no flux (four inerts and CH3CH2OO) come last, by index.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=20, species=31)
+    _, report, _ = _run_brute_force(adapter, _unperturbed_worker)
+    reactions, species = _chosen_by_point(report, 'reactions'), _chosen_by_point(report, 'species')
+    assert set(reactions) == set(species) == {1200.0, 1600.0}
+    for T in (1200.0, 1600.0):
+        rates, fluxes = _independent_fluxes(adapter, T)
+        assert reactions[T] == sorted(range(299), key=lambda i: (-abs(rates[i]), i))[:20]
+        assert species[T] == sorted(range(31), key=lambda i: (-fluxes[i], i))
+        assert np.flatnonzero(fluxes == 0).tolist() == [0, 1, 2, 7, 25]
+        assert species[T][-5:] == [0, 1, 2, 7, 25]
+        # The case can tell a signed ranking and a ranking at the end of the trace from the right one.
+        assert reactions[T] != sorted(range(299), key=lambda i: (-rates[i], i))[:20]
+        last, _ = _independent_fluxes(adapter, T, sample=-1)
+        assert reactions[T] != sorted(range(299), key=lambda i: (-abs(last[i]), i))[:20]
+
+    point = report['selection']['points'][0]
+    assert (point['reactor'], point['phi'], point['P'], point['T']) == (0, 1.0, 10.0, 1200.0)
+    assert point['reactions'][0] == {'index': 14, 'equation': adapter.model.reaction(14).equation}
+    assert point['species'][0] == {'index': 5, 'name': 'H(3)'}
+    assert report['selection']['idt_sa_top_rop_reactions'] == 20
+    assert report['selection']['idt_sa_top_rop_species'] == 31
+
+
+def test_top_rop_species_without_flux_is_never_chosen_first():
+    """With 26 of 31 species, exactly the five species with no flux are left out."""
+    _, report, _ = _run_brute_force(_top_rop_adapter([1600.0], reactions=0, species=26), _unperturbed_worker)
+    assert set(range(31)) - set(_chosen_by_point(report, 'species')[1600.0]) == {0, 1, 2, 7, 25}
+
+
+def test_top_rop_species_are_not_weighted_by_stoichiometry():
+    """In an O + H2O2 mixture H2O2 takes part in more flux than OH, but H2O2 <=> 2 OH counted twice puts OH first."""
+    adapter = _ch4_phi1_adapter('max_dOHdt', [1600.0], idt_sa_method='brute_force', idt_sa_top_rop_species=1)
+    model = ct.Solution(infile=adapter.paths['cantera annotated'])
+    model.TPX = 1500, 1e6, 'O(7):0.01, H2O2(10):0.01, N2:0.98'
+    weighted = (model.reactant_stoich_coeffs + model.product_stoich_coeffs) @ np.abs(model.net_rates_of_progress)
+    assert model.species_names[int(np.argmax(weighted))] == 'OH(6)'
+    trace = ct.SolutionArray(model, extra='t')
+    trace.append(model.state, t=0.0)
+    assert adapter._rank_parameters_by_rop(trace, 0)['thermo'] == [model.species_index('H2O2(10)')]
+
+
+def test_top_rop_at_or_above_all_equals_the_full_run():
+    """N equal to the number of reactions and above the number of species keeps every coefficient, bit for bit."""
+    full, _, full_integrations = _full_brute_force()
+    sa, report, integrations = _run_brute_force(_top_rop_adapter([1200.0, 1600.0], reactions=299, species=100))
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'reactions').items()} == {1200.0: 299, 1600.0: 299}
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'species').items()} == {1200.0: 31, 1600.0: 31}
+    assert report['coefficients']['not_selected'] == 0
+    assert report['coefficients']['reported'] == (31 + 299) * 2
+    assert sa == full
+    assert sorted(integrations) == sorted(full_integrations)
+    print(f'N at or above all: {len(integrations)} integrations against {len(full_integrations)} with no key; '
+          f'{report["coefficients"]["reported"]} coefficients, all equal: {sa == full}')
+
+
+def test_top_rop_reactions_equal_the_full_run_and_run_only_where_chosen():
+    """
+    Five reactions at 1200 and at 1600 K, no species. Reaction 15 is chosen at 1200 K only and reaction 135 at 1600 K
+    only, so each runs at one point, and is 'not selected' (never 'unperturbed') at the other.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=5, species=0)
+    sa, report, integrations = _run_brute_force(adapter)
+    full, _, full_integrations = _full_brute_force()
+    coefficients, full_coefficients = (_coefficients_by_point(d, 'kinetics') for d in (sa, full))
+    assert {T: len(c) for T, c in coefficients.items()} == {1200.0: 5, 1600.0: 5}
+    for T, by_index in coefficients.items():
+        for index, coefficient in by_index.items():
+            print(f'T={T} K, reaction {index}: {coefficient!r} chosen run, {full_coefficients[T][index]!r} full run')
+            assert coefficient == full_coefficients[T][index]
+    assert all(not c for c in _coefficients_by_point(sa, 'thermo').values())
+
+    chosen = _chosen_by_point(report, 'reactions')
+    assert {T: set(c) for T, c in coefficients.items()} == {T: set(c) for T, c in chosen.items()}
+    assert 15 in chosen[1200.0] and 15 not in chosen[1600.0]
+    assert 135 in chosen[1600.0] and 135 not in chosen[1200.0]
+    # One integration per selected pair, at the point that holds it.
+    assert sorted(integrations) == sorted(('kinetics', index, T) for T, indices in chosen.items() for index in indices)
+    print(f'{len(integrations)} integrations against {len(full_integrations)} with no key')
+
+    assert report['tasks'] == {'total': 6, 'returned': 6, 'failed': 0, 'retried': 0, 'unperturbed': 0}
+    assert report['coefficients'] == {'reported': 10, 'dropped': 0, 'unperturbed': 0, 'not_selected': 650}
+    assert sum(report['coefficients'].values()) == (31 + 299) * 2
+    assert report['dropped_by_point'] == []
+
+
+def test_top_rop_failed_retried_and_dropped_pairs(caplog):
+    """
+    Among the reactions chosen at 1200 and 1600 K, 14 fails for good, 15 (chosen at 1200 K only) fails once, and 28 is
+    refused at 1200 K. The retry covers 1200 K only, and the two pairs lost with task 14 complete the report's sum.
+    Both warnings count selected pairs and submitted tasks only.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=5, species=0)
+    attempts = list()
+
+    def failing_worker(task, *args, **kwargs):
+        attempts.append(task)
+        if task == ('kinetics', 14) or (task == ('kinetics', 15) and attempts.count(task) == 1):
+            raise RuntimeError('Simulated worker failure')
+        result = worker(task, *args, **kwargs)
+        if task == ('kinetics', 28):
+            result.idt[0][1.0][10.0][1200.0] = None
+            result.refusals[(0, 1.0, 10.0, 1200.0)] = (Refusal.LATE_INDEX, False)
+        return result
+
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        sa, report, integrations = _run_brute_force(adapter, failing_worker)
+    assert [T for kind, index, T in integrations if (kind, index) == ('kinetics', 15)] == [1200.0]
+    assert 15 in _coefficients_by_point(sa, 'kinetics')[1200.0]
+    assert report['tasks'] == {'total': 6, 'returned': 5, 'failed': 1, 'retried': 2, 'unperturbed': 0}
+    assert report['coefficients'] == {'reported': 7, 'dropped': 1, 'unperturbed': 0, 'not_selected': 650}
+    lost = sum(14 in chosen for chosen in _chosen_by_point(report, 'reactions').values())
+    assert lost == 2
+    assert sum(report['coefficients'].values()) + lost == (31 + 299) * 2
+    (point,) = report['dropped_by_point']
+    assert (point['T'], point['dropped'], point['unperturbed'], point['of']) == (1200.0, 1, 0, 4)
+    warnings = _sa_warnings(caplog)
+    assert any('1 of 4 coefficients dropped' in message for message in warnings)
+    assert any('SA results may be unreliable' in message and '1/6' in message for message in warnings)
+    assert any('SA results may be unreliable' in message and '1/8' in message for message in warnings)
+
+
+@pytest.mark.parametrize('reactions, species, expected', [(None, 2, ('all', 2)), (3, None, (3, 'all')),
+                                                          (0, None, (0, 'all')), (0, 0, (0, 0))])
+def test_top_rop_one_kind_unrestricted_or_off(reactions, species, expected, caplog):
+    """A kind left at None is not restricted and reads 'all' in the report; a kind at 0 has no task and no choice."""
+    adapter = _top_rop_adapter([1600.0], reactions=reactions, species=species)
+    tasks = list()
+
+    def recording_worker(task, *args, **kwargs):
+        tasks.append(task)
+        return _unperturbed_worker(task)
+
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        _, report, _ = _run_brute_force(adapter, recording_worker)
+    counts = tuple(sum(kind == token for kind, _ in tasks) for token in ('kinetics', 'thermo'))
+    assert counts == tuple(n if n is not None else n_all for n, n_all in ((reactions, 299), (species, 31)))
+    (point,) = report['selection']['points']
+    assert tuple(point[kind] if point[kind] == 'all' else len(point[kind]) for kind in ('reactions', 'species')) \
+        == expected
+    assert report['coefficients'] == {'reported': 0, 'dropped': 0, 'unperturbed': sum(counts),
+                                      'not_selected': 330 - sum(counts)}
+
+
+def test_top_rop_none_leaves_the_task_list_and_the_report_as_they_were(caplog):
+    """With neither key set, every parameter is one unrestricted task, in order, and the report gains no key."""
+    adapter = _top_rop_adapter([800.0, 1600.0])
+    calls = list()
+
+    def recording_worker(task, *args, **kwargs):
+        calls.append((task, kwargs.get('points')))
+        return _unperturbed_worker(task)
+
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        _, report, _ = _run_brute_force(adapter, recording_worker)
+    assert calls == [(('thermo', i), None) for i in range(31)] + [(('kinetics', i), None) for i in range(299)]
+    assert set(report) == {'method', 'max_idt', 'tasks', 'points', 'coefficients', 'points_without_nominal_idt',
+                           'dropped_by_point'}
+    assert report['coefficients'] == {'reported': 0, 'dropped': 0, 'unperturbed': 330}
+    assert report['dropped_by_point'][0]['of'] == 330
+    assert not any('not selected' in record.getMessage() for record in caplog.records)
+
+
+def test_top_rop_skips_a_point_that_did_not_ignite():
+    """
+    One reactor at 800, 1200 and 1600 K: 800 K does not ignite by the 1 s horizon, so nothing is re-run there, for
+    the unrestricted species either. A later grid run to 2 s, where 800 K ignites, does not replace the selection.
+    """
+    adapter = _top_rop_adapter([800.0], reactions=1)
+    adapter.rmg['reactors'][0]['T'] = [800.0, 1200.0, 1600.0]
+    adapter.simulate()
+    later = adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False, max_idt=2.0)
+    assert later[0][1.0][10.0][800.0] is not None
+    sa, report, integrations = _run_brute_force(adapter)
+    assert {T for _, _, T in integrations} == {1200.0, 1600.0}
+    assert len(integrations) == (31 + 1) * 2
+    assert [point['T'] for point in report['selection']['points']] == [1200.0, 1600.0]
+    assert _coefficients_by_point(sa, 'thermo')[800.0] == {}
+    assert [point['T'] for point in report['points_without_nominal_idt']] == [800.0]
+    assert report['coefficients'] == {'reported': 64, 'dropped': 0, 'unperturbed': 0, 'not_selected': 298 * 2}
