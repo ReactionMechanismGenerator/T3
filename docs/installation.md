@@ -101,6 +101,16 @@ git clone https://github.com/ReactionMechanismGenerator/T3.git
 git clone https://github.com/ReactionMechanismGenerator/ARC.git
 ```
 
+If you already have an ARC folder next to T3, keep it and skip the second clone.
+
+If `make install` stopped at its `git pull` in the ARC folder and sent you here,
+T3, `rmg_env` and `t3_env` are in place already. If that pull stopped on a merge
+conflict, first undo it in the ARC folder with `git merge --abort` (or `git
+rebase --abort`); any other failed pull left the files there as they were. Skip
+the clones and the steps that create these two environments. Run `conda activate
+t3_env`, then follow "Compile ARC extensions", "Create the ARC conda environment
+and install ARC's tools" and "Set environment variables", in this order.
+
 #### Create the T3 conda environment
 
 ```bash
@@ -138,6 +148,25 @@ mamba env create -f devtools/rmg_env.yml
     ```bash
     mamba install -n rmg_env "conda-forge::numdifftools>=0.9.41"
     ```
+
+#### Create the ARC conda environment and install ARC's tools
+
+ARC runs its external tools in environments of their own. Create `arc_env`,
+then let ARC install the tools:
+
+```bash
+cd ~/Code/ARC
+mamba env create -f environment.yml
+conda activate arc_env
+make install-all
+```
+
+If you already have an `arc_env`, run `mamba env update -n arc_env -f
+environment.yml` in place of the `create` line.
+
+Do this after `rmg_env` exists: `make install-all` checks `rmg_env`, and if
+there is none it creates one that is not pinned by T3. Some of the tools are
+large, and the first one that fails stops the installation.
 
 #### Set environment variables
 

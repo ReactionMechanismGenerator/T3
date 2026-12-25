@@ -161,3 +161,27 @@ def test_the_manual_installation_is_in_the_documentation():
     """The heading that the text of a failed pull names is in the installation page."""
     with open(os.path.join(t3_path, 'docs', 'installation.md')) as f:
         assert '### Option 2: Manual installation' in f.read().splitlines()
+
+
+def test_the_manual_installation_has_the_arc_steps_of_the_script():
+    """The page creates arc_env and then runs ARC's own install, as the script does, after rmg_env exists."""
+    with open(os.path.join(t3_path, 'docs', 'installation.md')) as f:
+        page = f.read().splitlines()
+    heading = "#### Create the ARC conda environment and install ARC's tools"
+    assert heading in page
+    start = page.index(heading)
+    assert page.index('#### Create the RMG conda environment') < start
+
+    # Only the code block counts: the text below it names `make install-all` too.
+    block_start = page.index('```bash', start)
+    block = page[block_start + 1:page.index('```', block_start)]
+    assert not any(line.startswith('#') for line in page[start + 1:block_start])  # the block is of this section
+    create, install = 'mamba env create -f environment.yml', 'make install-all'
+    assert create in block
+    assert install in block
+    assert block.index(create) < block.index(install)
+
+    with open(SCRIPT_PATH) as f:
+        script = f.read()
+    assert 'env create -f environment.yml' in script
+    assert 'make install-all ||' in script
