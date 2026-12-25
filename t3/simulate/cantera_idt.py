@@ -671,7 +671,23 @@ class CanteraIDT(SimulateAdapter):
             with ``equivalence_ratios`` is declared. Each entry of
             ``concentration_combinations`` is a dict keyed by **Cantera** species name
             (with the ``(N)`` suffix) suitable for assigning to ``model.TPX``.
+
+        Raises:
+            ValueError: If two input entries with a role or an amount stand for one model species.
         """
+        # Checked before the mixture is built: its columns are keyed by the label, so a repeated label is lost there.
+        seen: set[str] = set()
+        for spc in self.rmg['species']:
+            if spc.get('role') is None and not spc.get('concentration'):
+                continue
+            label = spc['label']
+            matches = match_species_label(label, self.model.species_names)
+            key = matches[0] if len(matches) == 1 else label
+            if key in seen:
+                target = f" for the model species '{matches[0]}'" if len(matches) == 1 else ''
+                raise ValueError(f"The input species label '{label}' gives a second input entry{target}. "
+                                 f"A species may have only one input entry.")
+            seen.add(key)
         objects = determine_concentrations_by_equivalence_ratios(species=self.rmg['species'])
         if objects is None:
             return None, None
