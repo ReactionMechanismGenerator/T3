@@ -698,7 +698,16 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">max_T3_iterations</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span><span class="w">  </span><span class="c1"># optional, maximum T3 iterations, default: 10</span>
 <span class="w">    </span><span class="nt">max_RMG_exceptions_allowed</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span><span class="w">  </span><span class="c1"># optional, maximum number of times RMG is allowed to crash,</span>
 <span class="w">                                    </span><span class="c1"># default: 10</span>
-<span class="w">    </span><span class="nt">max_RMG_walltime</span><span class="p">:</span><span class="w"> </span><span class="s">'00:02:00:00'</span><span class="w">  </span><span class="c1"># optional, format is 'DD:HH:MM:SS', default: '00:00:00:00'</span>
+<span class="w">    </span><span class="nt">max_RMG_walltime</span><span class="p">:</span><span class="w"> </span><span class="s">'00:02:00:00'</span><span class="w">  </span><span class="c1"># optional, the time budget of one RMG run, format is</span>
+<span class="w">                                     </span><span class="c1"># 'DD:HH:MM:SS', default: '00:06:00:00' (6 hours). It gives two</span>
+<span class="w">                                     </span><span class="c1"># limits. RMG stops itself before the budget ends, by 5% of it</span>
+<span class="w">                                     </span><span class="c1"># but at least 10 min and at most 20% of it, to have time to</span>
+<span class="w">                                     </span><span class="c1"># write its model. T3 kills an 'incore' RMG run 15 min after</span>
+<span class="w">                                     </span><span class="c1"># the budget ends (a budget under 15 min: at twice the budget).</span>
+<span class="w">                                     </span><span class="c1"># If a stopped run left no model, T3 ends with the error</span>
+<span class="w">                                     </span><span class="c1"># RMGStoppedWithoutModelError. '00:00:00:00' means no limit.</span>
+<span class="w">                                     </span><span class="c1"># Exception: a 'local' (queue) RMG run has no limit if this</span>
+<span class="w">                                     </span><span class="c1"># argument is not set; T3 has no timer of its own there.</span>
 <span class="w">    </span><span class="nt">max_T3_walltime</span><span class="p">:</span><span class="w"> </span><span class="s">'01:00:00:00'</span><span class="w">  </span><span class="c1"># optional, format is 'DD:HH:MM:SS', default: None</span>
 <span class="w">    </span><span class="nt">max_rmg_processes</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">null</span><span class="w">  </span><span class="c1"># optional, maximum number of processes for RMG multiprocessing,</span>
 <span class="w">                             </span><span class="c1"># default: None</span>
