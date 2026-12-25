@@ -8,6 +8,7 @@ t3 tests test_libraries module
 import logging
 import os
 import shutil
+import stat
 import pytest
 
 from arc.molecule.molecule import Molecule
@@ -695,3 +696,167 @@ def test_appending_twice_is_idempotent_when_the_first_append_created_the_library
     second_labels = [e.label for e in rmg_shim.parse_rmg_library(after_second).entries]
     assert second_labels == first_labels
     assert len(second_labels) == len(set(second_labels))
+
+
+class _Interrupt(BaseException):
+    """Stands for an interruption that ``except Exception`` does not catch."""
+
+
+def _publish(token: str, src: str, dest: str):
+    """Call append_to_rmg_libraries() for a single shared ``token`` library."""
+    append_to_rmg_libraries(library_name="TestLib", shared_library_name="T3_test_dest",
+                            paths={f'ARC {token} lib': src, f'shared T3 {token} lib': dest}, logger=logger)
+
+
+def _write_part_of(src: str, dst: str):
+    """Write the first half of ``src`` to ``dst``."""
+    with open(src, 'rb') as f:
+        data = f.read()
+    with open(dst, 'wb') as f:
+        f.write(data[:len(data) // 2])
+
+
+def _read_files(folder: str) -> dict[str, bytes]:
+    """Return the content of every file in ``folder`` by name."""
+    content = dict()
+    for name in os.listdir(folder):
+        with open(os.path.join(folder, name), 'rb') as f:
+            content[name] = f.read()
+    return content
+
+
+def _mode(path: str) -> int:
+    """Return the permission bits of ``path``."""
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def test_interrupted_new_kinetics_library_is_not_published(tmp_path, monkeypatch):
+    """An interrupted folder copy leaves neither a library nor a staging folder, and the next call publishes it all."""
+    parent = tmp_path / 'shared'
+    dest = parent / 'lib'
+
+    def partial_copytree(src, dst, *args, **kwargs):
+        os.makedirs(dst, exist_ok=True)
+        shutil.copy(os.path.join(src, 'reactions.py'), os.path.join(dst, 'reactions.py'))
+        raise _Interrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copytree', partial_copytree)
+        with pytest.raises(_Interrupt):
+            _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert not dest.exists()
+    assert os.listdir(parent) == []
+
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert os.listdir(parent) == ['lib']
+    assert _read_files(str(dest)) == _read_files(REAL_SRC_KINETICS_DIR)
+
+
+def test_interrupted_new_thermo_library_is_not_published(tmp_path, monkeypatch):
+    """An interrupted file copy leaves neither a library nor a staging file, and the next call publishes it all."""
+    parent = tmp_path / 'shared'
+    dest = parent / 'lib.py'
+
+    def partial_copy(src, dst, **kwargs):
+        _write_part_of(src, dst)
+        raise _Interrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copy', partial_copy)
+        with pytest.raises(_Interrupt):
+            _publish('thermo', REAL_SRC_THERMO_PATH, str(dest))
+    assert not dest.exists()
+    assert os.listdir(parent) == []
+
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(dest))
+    assert os.listdir(parent) == ['lib.py']
+    with open(REAL_SRC_THERMO_PATH, 'rb') as f:
+        assert dest.read_bytes() == f.read()
+
+
+@pytest.mark.parametrize('interrupted_file', ['dictionary.txt', 'reactions.py'])
+def test_interrupted_kinetics_repair_is_not_published(tmp_path, monkeypatch, interrupted_file):
+    """A repair interrupted inside either file leaves no part of it, and the next call completes the library."""
+    dest = tmp_path / 'lib'
+    dest.mkdir()
+    real_copy = shutil.copy
+
+    def partial_copy(src, dst, **kwargs):
+        if os.path.basename(src) != interrupted_file:
+            return real_copy(src, dst, **kwargs)
+        _write_part_of(src, dst)
+        raise _Interrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copy', partial_copy)
+        with pytest.raises(_Interrupt):
+            _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert not (dest / 'reactions.py').exists()
+    assert not (dest / interrupted_file).exists()
+    assert set(os.listdir(dest)) <= {'dictionary.txt'}
+    assert os.listdir(tmp_path) == ['lib']
+
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert _read_files(str(dest)) == _read_files(REAL_SRC_KINETICS_DIR)
+
+
+def test_kinetics_repair_writes_the_dictionary_before_the_reactions(tmp_path, monkeypatch):
+    """A repair interrupted between its two files has the whole dictionary and no reactions.py."""
+    dest = tmp_path / 'lib'
+    dest.mkdir()
+    real_copy = shutil.copy
+    copied = []
+
+    def copy_once(src, dst, **kwargs):
+        if copied:
+            raise _Interrupt()
+        copied.append(os.path.basename(src))
+        return real_copy(src, dst, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copy', copy_once)
+        with pytest.raises(_Interrupt):
+            _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    source = _read_files(REAL_SRC_KINETICS_DIR)
+    assert _read_files(str(dest)) == {'dictionary.txt': source['dictionary.txt']}
+
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert _read_files(str(dest)) == source
+
+
+def test_kinetics_repair_keeps_an_existing_dictionary(tmp_path, caplog):
+    """A repair adds reactions.py, leaves an existing dictionary as it is, and warns."""
+    dest = tmp_path / 'lib'
+    dest.mkdir()
+    shutil.copy(os.path.join(REAL_DEST_KINETICS_DIR, 'dictionary.txt'), dest / 'dictionary.txt')
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert _read_files(str(dest)) == {
+        'dictionary.txt': _read_files(REAL_DEST_KINETICS_DIR)['dictionary.txt'],
+        'reactions.py': _read_files(REAL_SRC_KINETICS_DIR)['reactions.py'],
+    }
+    assert 'Existing dictionary found' in caplog.text
+
+
+@pytest.mark.parametrize('file_mode, dir_mode', [(0o644, 0o755), (0o640, 0o750)])
+def test_new_library_has_the_permission_bits_of_its_source(tmp_path, file_mode, dir_mode):
+    """New thermo and kinetics libraries, and a repaired one, have the source's permission bits."""
+    src_thermo = tmp_path / 'src.py'
+    shutil.copy(REAL_SRC_THERMO_PATH, src_thermo)
+    os.chmod(src_thermo, file_mode)
+    src_kinetics = tmp_path / 'src'
+    shutil.copytree(REAL_SRC_KINETICS_DIR, src_kinetics)
+    for name in ('dictionary.txt', 'reactions.py'):
+        os.chmod(src_kinetics / name, file_mode)
+    os.chmod(src_kinetics, dir_mode)
+    repaired = tmp_path / 'repaired'
+    repaired.mkdir()
+
+    _publish('thermo', str(src_thermo), str(tmp_path / 'shared' / 'lib.py'))
+    _publish('kinetics', str(src_kinetics), str(tmp_path / 'shared' / 'lib'))
+    _publish('kinetics', str(src_kinetics), str(repaired))
+
+    assert _mode(tmp_path / 'shared' / 'lib.py') == file_mode
+    assert _mode(tmp_path / 'shared' / 'lib') == dir_mode
+    for folder in (tmp_path / 'shared' / 'lib', repaired):
+        for name in ('dictionary.txt', 'reactions.py'):
+            assert _mode(folder / name) == file_mode

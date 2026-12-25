@@ -5,10 +5,13 @@
 t3 tests test_rmg_runner module
 """
 
+import contextlib
+import logging
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 import pytest
@@ -173,6 +176,45 @@ touch final_time
         converged, error = rmg_job_converged(project_directory=rmg_folder_2)
         assert converged
         assert error is None
+
+
+class TestRMGJobConvergedNewestRun(object):
+    """
+    Test that ``rmg_job_converged()`` judges only the newest run recorded in ``RMG.log``.
+    """
+
+    COMPLETED_RUN = ('RMG execution initiated at Sat Nov  7 08:02:19 2026\n'
+                     'Loading transport library...\n'
+                     'MODEL GENERATION COMPLETED\n'
+                     '\n'
+                     'RMG execution terminated at Sat Nov  7 09:10:42 2026\n')
+    DEAD_RUN = ('RMG execution initiated at Sat Nov  7 10:00:00 2026\n'
+                'Loading transport library...\n')
+
+    def test_banner_of_an_earlier_run_does_not_count(self, tmp_path):
+        """A completed run followed by an appended short run that died is not converged, and its error is read."""
+        log_path = tmp_path / 'RMG.log'
+        log_path.write_text(self.COMPLETED_RUN)
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (True, None)
+        with open(log_path, 'a') as f:
+            f.write(self.DEAD_RUN)
+        (tmp_path / 'err.txt').write_text('ValueError: Error in the new run\n')
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (False, 'ValueError: Error in the new run')
+
+    @pytest.mark.parametrize('content', ['', DEAD_RUN], ids=['empty', 'short'])
+    def test_empty_or_short_log_is_not_converged(self, tmp_path, content):
+        """A log with fewer than 10 lines, or none, is not converged and raises nothing."""
+        (tmp_path / 'RMG.log').write_text(content)
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (False, None)
+
+    @pytest.mark.parametrize('content', [DEAD_RUN + COMPLETED_RUN,
+                                         COMPLETED_RUN + 'Saving...\n' * 20,
+                                         'MODEL GENERATION COMPLETED\n'],
+                             ids=['newest-of-two', 'far-from-the-end', 'no-initiated-line'])
+    def test_banner_of_the_newest_run_counts(self, tmp_path, content):
+        """The banner counts anywhere in the newest run; a log with no "initiated" line is one run."""
+        (tmp_path / 'RMG.log').write_text(content)
+        assert rmg_job_converged(project_directory=str(tmp_path)) == (True, None)
 
 
 class TestRunArkaneJob(object):
@@ -500,6 +542,88 @@ def _wait_for_pid_file(pid_file: str, timeout: float = 20.0) -> int:
 _GRANDCHILD_SCRIPT = 'sleep 600 & echo $! > "{pid_file}"; wait'
 
 
+# In the command line of every process of the tests below, so that a leftover can be found.
+_STUBBORN_MARKER = 't3-kill-group-test'
+
+# Ignores SIGTERM, and records its PID only after it does.
+_STUBBORN_CODE = ('import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                  'f = open(sys.argv[1], "w"); f.write(str(os.getpid())); f.close(); time.sleep(600)')
+
+# A wrapper that ends on SIGTERM, with a child in its process group that ignores SIGTERM.
+_STUBBORN_CHILD_SCRIPT = f"'{sys.executable}' -c '{_STUBBORN_CODE}' '{{pid_file}}' {_STUBBORN_MARKER} & wait"
+
+# Needs 1 s to end after SIGTERM, and writes its second file as its last act.
+_SLOW_CODE = ('import os, signal, sys, time; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM]); '
+              'f = open(sys.argv[1], "w"); f.write(str(os.getpid())); f.close(); '
+              'signal.sigwait([signal.SIGTERM]); time.sleep(1); '
+              'f = open(sys.argv[2], "w"); f.write("done"); f.close()')
+
+# A wrapper that ends on SIGTERM, with a child in its process group that ends in good order after it.
+_SLOW_CHILD_SCRIPT = (f"'{sys.executable}' -c '{_SLOW_CODE}' '{{pid_file}}' '{{last_act_file}}' "
+                      f"{_STUBBORN_MARKER} & wait")
+
+
+def _wait_for_group_end(pgid: int, timeout: float = 5.0) -> bool:
+    """Wait for a process group to have no member left.
+
+    Args:
+        pgid (int): The process group id to wait for.
+        timeout (float, optional): Max seconds to wait.
+
+    Returns:
+        bool: Whether the group is empty.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not rmg_runner._process_group_is_alive(pgid):
+            return True
+        time.sleep(0.05)
+    return not rmg_runner._process_group_is_alive(pgid)
+
+
+def _list_group(pgid: int) -> str:
+    """The process list of a process group, for the test output.
+
+    Args:
+        pgid (int): The process group id to list.
+
+    Returns:
+        str: One line per member, below a header line.
+    """
+    lines = subprocess.run(['ps', '-ww', '-eo', 'pgid,pid,ppid,stat,args'],
+                           capture_output=True, text=True).stdout.splitlines()
+    return '\n'.join(lines[:1] + [line for line in lines[1:] if line.split()[0] == str(pgid)])
+
+
+def _record_group_signals() -> list[tuple[float, int, int]]:
+    """Record every later ``os.killpg()`` call of this Python process, without replacing the function.
+
+    An audit hook cannot be removed, so it stays, and does nothing else, until the test run ends.
+
+    Returns:
+        list[tuple[float, int, int]]: Filled as calls are made: the monotonic time, the group id, the signal.
+    """
+    calls = []
+
+    def hook(event: str, args: tuple) -> None:
+        if event == 'os.killpg':
+            calls.append((time.monotonic(), *args))
+
+    sys.addaudithook(hook)
+    return calls
+
+
+def _end_group(process: subprocess.Popen) -> None:
+    """Kill what is left of a test's own process group, and reap its leader.
+
+    Args:
+        process (subprocess.Popen): The group leader.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
 @pytest.mark.skipif(os.name != 'posix' or shutil.which('bash') is None,
                     reason='needs POSIX process groups, signals and bash')
 class TestKillProcessGroup(object):
@@ -573,3 +697,284 @@ class TestKillProcessGroup(object):
         grandchild_pid = _wait_for_pid_file(pid_file)
         assert _wait_for_death(spawned[0].pid), 'the direct child survived the timeout'
         assert _wait_for_death(grandchild_pid), 'the grandchild was orphaned instead of killed'
+
+    def test_kill_process_group_kills_a_child_that_outlives_the_wrapper(self, tmp_path):
+        """A child that ignores SIGTERM is killed although the wrapper ends on SIGTERM."""
+        pid_file = str(tmp_path / 'child.pid')
+        process = subprocess.Popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
+                                   shell=True, executable='/bin/bash', start_new_session=True)
+        try:
+            child_pid = _wait_for_pid_file(pid_file)
+            assert os.getpgid(child_pid) == process.pid
+            print(f'before the call:\n{_list_group(process.pid)}')
+            _kill_process_group(process, grace_period=0.5)
+            print(f'after the call:\n{_list_group(process.pid)}')
+            assert process.returncode is not None, 'the wrapper was not reaped'
+            assert process.poll() is not None
+            assert _wait_for_group_end(process.pid), 'the child is alive after the kill of its process group'
+        finally:
+            _end_group(process)
+
+    def test_kill_process_group_lets_a_child_use_the_rest_of_the_grace_time(self, tmp_path):
+        """A child that is still handling SIGTERM when the wrapper ends is left to finish."""
+        # Long against the 1 s that the child needs, so that load cannot make the two look the same.
+        pid_file, last_act_file, grace_period = str(tmp_path / 'child.pid'), tmp_path / 'last_act', 10
+        process = subprocess.Popen(_SLOW_CHILD_SCRIPT.format(pid_file=pid_file, last_act_file=last_act_file),
+                                   shell=True, executable='/bin/bash', start_new_session=True)
+        try:
+            child_pid = _wait_for_pid_file(pid_file)
+            assert os.getpgid(child_pid) == process.pid
+            calls = _record_group_signals()
+            print(f'before the call:\n{_list_group(process.pid)}')
+            start = time.monotonic()
+            _kill_process_group(process, grace_period=grace_period)
+            elapsed = time.monotonic() - start
+            print(f'after the call, {elapsed:.3f} s:\n{_list_group(process.pid)}')
+            assert process.returncode == -signal.SIGTERM, 'the wrapper did not end on SIGTERM'
+            assert last_act_file.is_file(), 'the child was killed while it handled SIGTERM'
+            assert [sig for _, pgid, sig in calls if pgid == process.pid and sig] == [signal.SIGTERM]
+            assert elapsed < grace_period, 'the full grace time was waited although the group had ended'
+            assert not rmg_runner._process_group_is_alive(process.pid)
+        finally:
+            _end_group(process)
+
+    def test_kill_process_group_kills_a_stubborn_child_at_the_end_of_the_grace_time(self, tmp_path):
+        """A child that ignores SIGTERM gets the grace time once: SIGKILL is neither early nor late."""
+        pid_file, grace_period = str(tmp_path / 'child.pid'), 3
+        process = subprocess.Popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
+                                   shell=True, executable='/bin/bash', start_new_session=True)
+        try:
+            child_pid = _wait_for_pid_file(pid_file)
+            assert os.getpgid(child_pid) == process.pid
+            calls = _record_group_signals()
+            print(f'before the call:\n{_list_group(process.pid)}')
+            start = time.monotonic()
+            _kill_process_group(process, grace_period=grace_period)
+            elapsed = time.monotonic() - start
+            print(f'after the call, {elapsed:.3f} s:\n{_list_group(process.pid)}')
+            assert process.returncode == -signal.SIGTERM, 'the wrapper did not end on SIGTERM'
+            kill_times = [when - start for when, pgid, sig in calls
+                          if pgid == process.pid and sig == signal.SIGKILL]
+            assert len(kill_times) == 1
+            assert kill_times[0] >= grace_period, 'the child was killed before the end of the grace time'
+            assert elapsed < 2 * grace_period, 'the grace time was given twice'
+            assert not rmg_runner._process_group_is_alive(process.pid)
+        finally:
+            _end_group(process)
+
+    def test_kill_process_group_reaps_a_wrapper_that_ignores_sigterm(self, tmp_path):
+        """A wrapper that needs SIGKILL is reaped by the helper itself."""
+        pid_file, grace_period = str(tmp_path / 'wrapper.pid'), 3
+        process = subprocess.Popen([sys.executable, '-c', _STUBBORN_CODE, pid_file, _STUBBORN_MARKER],
+                                   start_new_session=True)
+        try:
+            _wait_for_pid_file(pid_file)
+            start = time.monotonic()
+            _kill_process_group(process, grace_period=grace_period)
+            elapsed = time.monotonic() - start
+            print(f'after the call, {elapsed:.3f} s:\n{_list_group(process.pid)}')
+            # returncode, not poll(): poll() would reap the wrapper itself and hide a missing reap.
+            assert process.returncode == -signal.SIGKILL
+            assert not rmg_runner._process_group_is_alive(process.pid)
+            assert elapsed < 2 * grace_period, 'the grace time was given twice'
+        finally:
+            _end_group(process)
+
+    @pytest.mark.parametrize('caller', ['rmg', 'arkane'])
+    def test_a_timeout_leaves_no_process_of_the_group(self, tmp_path, monkeypatch, caller):
+        """Nothing of the group is alive once either caller has reported its timeout."""
+        pid_file = str(tmp_path / 'child.pid')
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            kwargs = kwargs if caller == 'rmg' else {'shell': True, 'start_new_session': True}
+            process = real_popen(_STUBBORN_CHILD_SCRIPT.format(pid_file=pid_file),
+                                 **{**kwargs, 'executable': '/bin/bash'})
+            spawned.append(process)
+            _wait_for_pid_file(pid_file)
+            return process
+
+        input_path = tmp_path / 'input.py'
+        input_path.write_text('# synthetic input\n')
+        try:
+            if caller == 'rmg':
+                monkeypatch.setattr(subprocess, 'Popen', spawn)
+                timed_out = run_rmg_incore(rmg_input_file_path=str(input_path), walltime='00:00:00:01')
+                monkeypatch.undo()
+            else:
+                monkeypatch.setattr(rmg_runner, '_spawn_arkane_subprocess', spawn)
+                timed_out = run_arkane_job(input_file=str(input_path), output_directory=str(tmp_path),
+                                           timeout=0.2).timed_out
+            assert timed_out is True
+            assert spawned[0].returncode is not None, 'the wrapper was not reaped'
+            assert not rmg_runner._process_group_is_alive(spawned[0].pid), 'a process outlived the timeout'
+        finally:
+            monkeypatch.undo()
+            for process in spawned:
+                _end_group(process)
+
+    def _time_out_arkane(self, tmp_path, monkeypatch):
+        """Run ``run_arkane_job()`` into its timeout, on a wrapper and a child that both end on SIGTERM.
+
+        Args:
+            tmp_path (Path): The run directory.
+            monkeypatch (MonkeyPatch): Used to replace the Arkane launcher.
+
+        Returns:
+            tuple[ArkaneJobResult, subprocess.Popen]: The result, and the wrapper, which is reaped.
+        """
+        pid_file = str(tmp_path / 'child.pid')
+        input_path = tmp_path / 'input.py'
+        input_path.write_text('# synthetic input\n')
+        spawned = []
+
+        def spawn(output_directory):
+            spawned.append(subprocess.Popen(_GRANDCHILD_SCRIPT.format(pid_file=pid_file),
+                                            shell=True, executable='/bin/bash', start_new_session=True))
+            _wait_for_pid_file(pid_file)
+            return spawned[0]
+
+        monkeypatch.setattr(rmg_runner, '_spawn_arkane_subprocess', spawn)
+        try:
+            result = run_arkane_job(input_file=str(input_path), output_directory=str(tmp_path), timeout=0.2)
+        finally:
+            for process in spawned:
+                _end_group(process)
+        print(f'reason: {result.reason}')
+        return result, spawned[0]
+
+    def test_a_group_still_present_after_the_last_wait_is_reported(self, tmp_path, monkeypatch, caplog):
+        """The helper logs the group id, and the Arkane reason text does not claim that nothing writes.
+
+        No process can be made unkillable here, so the liveness check is replaced: it always answers
+        "present". The signals, the waits and their bounds are the real ones.
+        """
+        monkeypatch.setattr(rmg_runner, '_process_group_is_alive', lambda pgid: True)
+        with caplog.at_level(logging.ERROR, logger=rmg_runner.logger.name):
+            result, process = self._time_out_arkane(tmp_path, monkeypatch)
+        print(f'log: {caplog.messages}')
+        assert result.timed_out is True
+        assert 'members of the group may still be present and may still write' in result.reason
+        assert 'nothing keeps writing' not in result.reason
+        errors = [record.getMessage() for record in caplog.records
+                  if record.name == rmg_runner.logger.name and record.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert str(process.pid) in errors[0] and 'still present' in errors[0]
+
+    def test_a_group_that_is_gone_is_reported_as_gone(self, tmp_path, monkeypatch, caplog):
+        """With no member left, the reason text says that nothing writes, and the helper logs no error."""
+        with caplog.at_level(logging.ERROR, logger=rmg_runner.logger.name):
+            result, process = self._time_out_arkane(tmp_path, monkeypatch)
+        print(f'log: {caplog.messages}')
+        assert result.timed_out is True
+        assert not rmg_runner._process_group_is_alive(process.pid)
+        assert result.reason.endswith('so nothing keeps writing into the run directory after this verdict.')
+        assert 'may still' not in result.reason
+        assert not [record for record in caplog.records if record.name == rmg_runner.logger.name]
+
+    def test_the_arkane_launcher_starts_a_new_session(self, tmp_path, monkeypatch):
+        """The real launcher makes its child lead a process group; nothing is started here."""
+        calls = []
+        monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: calls.append((args, kwargs)))
+        rmg_runner._spawn_arkane_subprocess(output_directory=str(tmp_path))
+        monkeypatch.undo()
+        assert len(calls) == 1
+        assert calls[0][1].get('start_new_session') is True
+
+
+_RMG_LOG_HEAD = """RMG execution initiated at Sat Nov  7 08:02:19 2026
+
+Loading thermodynamics library from primaryThermoLibrary.py...
+Loading kinetics library from primaryH2O2.py...
+Adding reaction library primaryH2O2 to model edge...
+Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:00:00:23
+Enlarging reaction model...
+Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:01:05:10
+Saving current model core to Chemkin file...
+"""
+
+_RMG_LOG_WALLTIME_BLOCK = """MODEL GENERATION TERMINATED
+
+There is not enough time to complete the next iteration before the wall time is reached.
+The output model may be incomplete.
+
+The current model core has 616 species and 27494 reactions
+The current model edge has 58151 species and 152674 reactions
+"""
+
+
+class TestRMGRunnerLocalResubmission(object):
+    """
+    Test the local-queue re-submit loop of ``rmg_runner()`` against synthetic ``RMG.log``/``err.txt`` fixtures.
+    """
+
+    @staticmethod
+    def _run(tmp_path, monkeypatch, outcomes):
+        """
+        Run ``rmg_runner()`` in local mode with each submission writing the next outcome.
+
+        Args:
+            tmp_path: The pytest temporary directory holding the RMG project.
+            monkeypatch: The pytest monkeypatch fixture.
+            outcomes (list): One ``(rmg_log_text, err_text_or_None)`` per submission; the last repeats.
+
+        Returns:
+            tuple: The number of submissions and the value ``rmg_runner()`` returned.
+        """
+        project_directory = tmp_path / 'RMG'
+        project_directory.mkdir()
+        input_path = project_directory / 'input.py'
+        input_path.write_text('# synthetic RMG input\n')
+        submissions = []
+
+        def fake_submit(project_directory, **kwargs):
+            log_text, err_text = outcomes[min(len(submissions), len(outcomes) - 1)]
+            submissions.append(kwargs)
+            with open(os.path.join(project_directory, 'RMG.log'), 'w') as f:
+                f.write(log_text)
+            if err_text is not None:
+                with open(os.path.join(project_directory, 'err.txt'), 'w') as f:
+                    f.write(err_text)
+            return f'job{len(submissions)}'
+
+        monkeypatch.setattr(rmg_runner, 'run_rmg_in_local_queue', fake_submit)
+        monkeypatch.setattr(rmg_runner, 'check_running_jobs_ids', lambda cluster_soft: [])
+        exception_raised = rmg_runner.rmg_runner(rmg_input_file_path=str(input_path),
+                                                 job_log_path=str(tmp_path / 'job.log'),
+                                                 logger=logging.getLogger('test_rmg_runner'),
+                                                 rmg_execution_type='local',
+                                                 fix_cantera_model=False,
+                                                 )
+        return len(submissions), exception_raised
+
+    def test_walltime_stop_is_submitted_once(self, tmp_path, monkeypatch):
+        """A run RMG stopped at its own wall time is not re-submitted."""
+        count, exception_raised = self._run(tmp_path, monkeypatch,
+                                            [(_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK, None)])
+        assert count == 1
+        assert exception_raised is True
+
+    def test_crash_with_changing_errors_is_resubmitted_up_to_the_cap(self, tmp_path, monkeypatch):
+        """A crash with a new error each time is re-submitted up to MAX_RMG_RUNS_PER_ITERATION."""
+        outcomes = [(_RMG_LOG_HEAD, f'ValueError: Error number {i}\n') for i in range(10)]
+        count, exception_raised = self._run(tmp_path, monkeypatch, outcomes)
+        assert count == rmg_runner.MAX_RMG_RUNS_PER_ITERATION == 5
+        assert exception_raised is True
+
+    def test_crash_with_a_repeated_error_stops_after_the_repeat(self, tmp_path, monkeypatch):
+        """A crash that repeats the previous run's error stops the loop after the second submission."""
+        count, exception_raised = self._run(tmp_path, monkeypatch,
+                                            [(_RMG_LOG_HEAD, 'KeyError: Error in the same place\n')])
+        assert count == 2
+        assert exception_raised is True
+
+    def test_crash_then_walltime_stop_is_resubmitted_once(self, tmp_path, monkeypatch):
+        """A crash still re-submits; a wall-time stop in the re-submitted run then ends the loop."""
+        outcomes = [(_RMG_LOG_HEAD, 'ValueError: Error number 1\n'),
+                    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK, None),
+                    (_RMG_LOG_HEAD, 'ValueError: Error number 3\n')]
+        count, _ = self._run(tmp_path, monkeypatch, outcomes)
+        assert count == 2

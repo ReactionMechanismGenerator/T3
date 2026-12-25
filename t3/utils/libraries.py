@@ -6,12 +6,14 @@ for working with RMG thermo and kinetics libraries
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import contextlib
 import datetime
 import os
 import re
 import shutil
 import tempfile
 import time
+import uuid
 
 from arc.molecule.molecule import Molecule
 
@@ -45,6 +47,32 @@ def write_atomic(path: str, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+@contextlib.contextmanager
+def _staging_path(final_path: str):
+    """
+    Yield an unused path beside ``final_path``, and remove whatever is still there on exit.
+
+    The path is not created, so that a copy to it gets the permission bits of its source.
+    """
+    parent, name = os.path.split(final_path)
+    staging_path = os.path.join(parent, f".{name}.{uuid.uuid4().hex}.tmp")
+    try:
+        yield staging_path
+    finally:
+        if os.path.isdir(staging_path):
+            shutil.rmtree(staging_path, ignore_errors=True)
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(staging_path)
+
+
+def _copy_file_atomic(source_path: str, final_path: str) -> None:
+    """Copy a file so that ``final_path`` never holds a part of it."""
+    with _staging_path(final_path) as staging_path:
+        shutil.copy(source_path, staging_path)
+        os.replace(staging_path, final_path)
 
 
 def _write_lock_file_atomic(race_path: str) -> bool:
@@ -350,7 +378,7 @@ def append_to_rmg_libraries(
                     try:
                         dest_dir = os.path.dirname(dest_path) or "."
                         os.makedirs(dest_dir, exist_ok=True)
-                        shutil.copy(arc_lib_path, dest_path)
+                        _copy_file_atomic(arc_lib_path, dest_path)
                     except IOError as e:
                         logger.error(f"Failed to create new thermo library at {dest_path}: {e}")
 
@@ -359,7 +387,9 @@ def append_to_rmg_libraries(
                         if not os.path.exists(dest_path):
                             dest_parent = os.path.dirname(dest_path) or "."
                             os.makedirs(dest_parent, exist_ok=True)
-                            shutil.copytree(arc_lib_path, dest_path)
+                            with _staging_path(dest_path) as staging_path:
+                                shutil.copytree(arc_lib_path, staging_path)
+                                os.rename(staging_path, dest_path)
                         else:
                             # Edge case: path exists but isn't a directory
                             if not os.path.isdir(dest_path):
@@ -372,20 +402,21 @@ def append_to_rmg_libraries(
                             src_rxn = os.path.join(arc_lib_path, "reactions.py")
                             src_dict = os.path.join(arc_lib_path, "dictionary.txt")
 
-                            if os.path.isfile(src_rxn):
-                                shutil.copy(src_rxn, os.path.join(dest_path, "reactions.py"))
-
                             # Do NOT overwrite existing dictionary
                             dest_dict = os.path.join(dest_path, "dictionary.txt")
                             if os.path.isfile(src_dict):
                                 if not os.path.exists(dest_dict):
-                                    shutil.copy(src_dict, dest_dict)
+                                    _copy_file_atomic(src_dict, dest_dict)
                                 else:
                                     logger.warning(
                                         f"Existing dictionary found at {dest_dict}. "
                                         "Not overwriting during library creation. "
                                         "Library may be inconsistent if new reactions reference missing species."
                                     )
+
+                            # Last, because reactions.py marks the library as existing
+                            if os.path.isfile(src_rxn):
+                                _copy_file_atomic(src_rxn, os.path.join(dest_path, "reactions.py"))
 
                     except IOError as e:
                         logger.error(f"Failed to create new kinetics library at {dest_path}: {e}")

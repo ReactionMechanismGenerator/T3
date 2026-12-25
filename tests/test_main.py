@@ -31,6 +31,9 @@ from tests.test_pdep._wiring_helpers import (NETWORK_NAME,
                                              network_path,
                                              )
 from t3.main import (T3,
+                     RMGRunStatus,
+                     RMGWalltimeStop,
+                     T3WalltimeExceeded,
                      auto_complete_rmg_libraries,
                      legalize_species_label,
                      get_reaction_by_index,
@@ -1879,3 +1882,218 @@ def test_auto_complete_rmg_libraries(copy_test_data):
     assert database_3['kinetics_libraries'] == ['primaryNitrogenLibrary', 'HydrazinePDep', 'Ethylamine']
     assert database_2['seed_mechanisms'] == ['primaryH2O2']
     assert 'chemistry_sets' not in database_3
+
+
+RMG_LOG_HEAD = """RMG execution initiated at Sat Nov  7 08:02:19 2026
+
+Loading thermodynamics library from primaryThermoLibrary.py...
+Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:00:00:23
+For reaction CO2(11) + C4H6CHO1-13(529) <=> CC=CC(C=O)O[C]=O(28856), Ea raised from 154.1 to 158.2 kJ/mol.
+Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:01:05:10
+"""
+
+RMG_LOG_WALLTIME_BLOCK = """MODEL GENERATION TERMINATED
+
+There is not enough time to complete the next iteration before the wall time is reached.
+The output model may be incomplete.
+
+The current model core has 616 species and 27494 reactions
+The current model edge has 58151 species and 152674 reactions
+"""
+
+RMG_LOG_MAX_ITERATIONS_BLOCK = """MODEL GENERATION TERMINATED
+
+The maximum number of iterations of 5 has been reached
+The output model may be incomplete.
+
+The current model core has 616 species and 27494 reactions
+The current model edge has 58151 species and 152674 reactions
+"""
+
+RMG_LOG_COMPLETED_BLOCK = """
+MODEL GENERATION COMPLETED
+
+The final model core has 616 species and 27494 reactions
+The final model edge has 58151 species and 152674 reactions
+"""
+
+RMG_LOG_TERMINATED_LINE = """
+RMG execution terminated at Sat Nov  7 09:10:42 2026
+"""
+
+
+def _t3_with_rmg_log(project_directory: str, iteration: int, content: str | None) -> T3:
+    """
+    Build a minimal T3 project whose ``iteration_<iteration>/RMG/RMG.log`` holds ``content``.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        iteration (int): The iteration whose RMG log is written.
+        content (Optional[str]): The RMG log text; ``None`` writes no log.
+
+    Returns:
+        T3: The T3 object, with paths set for ``iteration``.
+    """
+    t3 = run_minimal(project_directory=project_directory, iteration=iteration, set_paths=True)
+    if content is not None:
+        os.makedirs(os.path.dirname(t3.paths['RMG log']), exist_ok=True)
+        with open(t3.paths['RMG log'], 'w') as f:
+            f.write(content)
+    return t3
+
+
+def test_rmg_walltime_stop_is_terminal_and_not_restarted(minimal_project_directory):
+    """A run RMG stopped at its wall time, with no COMPLETED banner, is terminal: restart does not rerun RMG."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK)
+    status = t3.check_rmg_status()
+    assert status.began is True
+    assert status.terminated is True
+    assert status.walltime_stop == RMGWalltimeStop(datetime.datetime(2026, 11, 7, 9, 7, 29), 'execution-time')
+    i_max, run_rmg, restart_rmg = t3.restart()
+    assert (i_max, run_rmg, restart_rmg) == (1, False, False)
+    assert t3.rmg_walltime_stops == {1: status.walltime_stop}
+
+
+def test_rmg_log_without_walltime_stop_is_still_restarted(minimal_project_directory):
+    """The same log without the wall-time block (a crash or a foreign kill) is restarted, as before."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, RMG_LOG_HEAD)
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+    assert t3.restart() == (1, False, True)
+    assert t3.rmg_walltime_stops == {}
+
+
+def test_rmg_max_iterations_stop_is_still_restarted(minimal_project_directory):
+    """A max-iterations TERMINATED block is not a wall-time stop and keeps today's restart behaviour."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, RMG_LOG_HEAD + RMG_LOG_MAX_ITERATIONS_BLOCK)
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+    assert t3.restart() == (1, False, True)
+
+
+def test_rmg_walltime_stop_in_an_earlier_run_of_an_appended_log_does_not_count(minimal_project_directory):
+    """Only the latest run in an appended RMG.log is judged; an earlier run's wall-time stop is ignored."""
+    content = (RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK + RMG_LOG_TERMINATED_LINE
+               + RMG_LOG_HEAD.replace('08:02:19', '10:00:00'))
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, content)
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+    assert t3.restart() == (1, False, True)
+
+
+def test_rmg_completed_banner_of_an_earlier_run_does_not_count(minimal_project_directory):
+    """A completed run followed by an appended run that died early is not terminal."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1,
+                          RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK + RMG_LOG_TERMINATED_LINE)
+    assert t3.check_rmg_status() == RMGRunStatus(True, True, None)
+    with open(t3.paths['RMG log'], 'a') as f:
+        f.write('RMG execution initiated at Sat Nov  7 10:00:00 2026\n\nLoading transport library...\n')
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+    assert t3.restart() == (1, False, True)
+
+
+def test_rmg_completed_banner_counts_anywhere_in_the_newest_run(minimal_project_directory):
+    """The banner counts however many lines follow it, and an empty log is not terminal."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1,
+                          RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK + 'Saving...\n' * 600)
+    assert t3.check_rmg_status() == RMGRunStatus(True, True, None)
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, '')
+    assert t3.check_rmg_status() == RMGRunStatus(True, False, None)
+
+
+def test_rmg_walltime_stop_time_sources(minimal_project_directory):
+    """The stop time comes from RMG's terminated line, else the start plus the last save time, else the log mtime."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1,
+                          RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK + RMG_LOG_TERMINATED_LINE)
+    assert t3.check_rmg_status().walltime_stop == RMGWalltimeStop(datetime.datetime(2026, 11, 7, 9, 10, 42),
+                                                                  'terminated-line')
+
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK)
+    assert t3.check_rmg_status().walltime_stop == RMGWalltimeStop(datetime.datetime(2026, 11, 7, 9, 7, 29),
+                                                                  'execution-time')
+
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, 'Loading thermodynamics library...\n' + RMG_LOG_WALLTIME_BLOCK)
+    mtime = datetime.datetime(2026, 11, 15, 0, 5, 6)
+    os.utime(t3.paths['RMG log'], (mtime.timestamp(), mtime.timestamp()))
+    assert t3.check_rmg_status().walltime_stop == RMGWalltimeStop(mtime, 'log-mtime')
+
+
+def test_rmg_completed_run_is_distinguishable_from_a_walltime_stop(minimal_project_directory, tmp_path):
+    """A normally completed run carries no stop time; a wall-time stop carries its stop time."""
+    completed = _t3_with_rmg_log(str(tmp_path / 'completed'), 1,
+                                 RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK + RMG_LOG_TERMINATED_LINE)
+    stopped = _t3_with_rmg_log(str(tmp_path / 'stopped'), 1,
+                               RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK + RMG_LOG_TERMINATED_LINE)
+    assert completed.check_rmg_status() == RMGRunStatus(True, True, None)
+    assert stopped.check_rmg_status() == RMGRunStatus(
+        True, True, RMGWalltimeStop(datetime.datetime(2026, 11, 7, 9, 10, 42), 'terminated-line'))
+    completed.restart()
+    stopped.restart()
+    assert completed.rmg_walltime_stops == {}
+    assert stopped.rmg_walltime_stops[1].stopped_at == datetime.datetime(2026, 11, 7, 9, 10, 42)
+
+
+def test_run_rmg_records_a_walltime_stop_and_keeps_exception_counting(minimal_project_directory):
+    """After a live RMG run that stopped at its wall time, the stop time is recorded; exception counting is unchanged."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, None)
+
+    def fake_runner(**kwargs):
+        os.makedirs(os.path.dirname(t3.paths['RMG log']), exist_ok=True)
+        with open(t3.paths['RMG log'], 'w') as f:
+            f.write(RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK)
+        return True
+
+    with mock.patch('t3.main.rmg_runner', side_effect=fake_runner):
+        t3.run_rmg()
+    assert t3.rmg_exceptions_counter == 1
+    assert t3.rmg_walltime_stops == {1: RMGWalltimeStop(datetime.datetime(2026, 11, 7, 9, 7, 29), 'execution-time')}
+
+
+def test_run_rmg_normal_completion_records_no_walltime_stop(minimal_project_directory):
+    """A live RMG run that completed normally leaves no stop time."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, None)
+
+    def fake_runner(**kwargs):
+        os.makedirs(os.path.dirname(t3.paths['RMG log']), exist_ok=True)
+        with open(t3.paths['RMG log'], 'w') as f:
+            f.write(RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK)
+        return False
+
+    with mock.patch('t3.main.rmg_runner', side_effect=fake_runner):
+        t3.run_rmg()
+    assert t3.rmg_exceptions_counter == 0
+    assert t3.rmg_walltime_stops == {}
+
+
+def test_max_t3_walltime_run_out_in_the_pdep_sa_ends_the_run(minimal_project_directory):
+    """T3WalltimeExceeded from the P-dep SA step logs the time limit, skips the final RMG run and logs the summaries."""
+    t3 = run_minimal(project_directory=minimal_project_directory)
+    t3.t3['options']['max_T3_walltime'] = '00:01:00:00'
+    t3.t3['options']['max_T3_iterations'] = 2
+    t3.t3['sensitivity'] = None
+    t3.qm['species'], t3.qm['reactions'] = [], []
+    t3.restart = lambda: (0, True, False)
+    rmg_iterations = []
+    t3.run_rmg = lambda *a, **k: rmg_iterations.append(t3.iteration)
+    t3.determine_species_and_reactions_to_calculate = mock.Mock(side_effect=T3WalltimeExceeded())
+    t3._generate_flux_diagrams = lambda: None
+    t3.t0 = datetime.datetime.now()
+    with mock.patch.object(t3.logger, 'log_max_time_reached') as log_max_time_reached, \
+            mock.patch.object(t3.logger, 'log_species_summary') as log_species_summary, \
+            mock.patch.object(t3.logger, 'log_reactions_summary') as log_reactions_summary:
+        t3.execute()
+    log_max_time_reached.assert_called_once()
+    assert rmg_iterations == [1]
+    log_species_summary.assert_called_once()
+    log_reactions_summary.assert_called_once()
+
+
+def test_remaining_max_t3_walltime(minimal_project_directory):
+    """The remaining budget is None without a limit, and the limit minus the elapsed time with one."""
+    t3 = run_minimal(project_directory=minimal_project_directory)
+    t3.t3['options']['max_T3_walltime'] = None
+    assert t3._remaining_max_t3_walltime_s() is None
+    t3.t3['options']['max_T3_walltime'] = '00:01:00:00'
+    t3.t0 = datetime.datetime.now() - datetime.timedelta(minutes=10)
+    assert 2990 < t3._remaining_max_t3_walltime_s() <= 3000
+    t3.t0 = datetime.datetime.now() - datetime.timedelta(hours=2)
+    assert t3._remaining_max_t3_walltime_s() < 0

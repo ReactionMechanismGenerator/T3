@@ -23,6 +23,7 @@ import tempfile
 import traceback
 from collections import deque
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import cantera as ct
 import yaml
@@ -105,7 +106,13 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               select_from_sa_dict_with_diagnostics,
                               select_sensitive_wells,
                               )
-from t3.runners.rmg_runner import rmg_runner, run_arkane_job
+from t3.runners.rmg_runner import (ArkaneJobResult,
+                                  RMGWalltimeStop,
+                                  find_rmg_walltime_stop,
+                                  newest_rmg_run_completed,
+                                  rmg_runner,
+                                  run_arkane_job,
+                                  )
 from t3.schema import InputBase
 from t3.simulate.factory import simulate_factory
 from t3.utils.fix_cantera import fix_cantera
@@ -143,6 +150,31 @@ ARC_FINALIZATION_MARKER_VERSION = 2
 # version -- older or newer -- fails the check and finalization is redone rather than skipped. The
 # closing parenthesis keeps the match exact: 'v2)' can never prefix-match a hypothetical 'v20)'.
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
+
+
+class RMGRunStatus(NamedTuple):
+    """
+    The state of the RMG run of one T3 iteration, as read from its ``RMG.log``.
+
+    Attributes:
+        began (bool): Whether RMG began running.
+        terminated (bool): Whether the run is terminal and must not be restarted. True for a run that
+                           reached ``MODEL GENERATION COMPLETED`` and for a run that stopped at its wall time.
+        walltime_stop (Optional[RMGWalltimeStop]): The stop time if the run stopped at its wall time,
+                                                   ``None`` otherwise (including a normally completed run).
+    """
+    began: bool
+    terminated: bool
+    walltime_stop: RMGWalltimeStop | None = None
+
+
+class T3WalltimeExceeded(BaseException):
+    """
+    Raised by the P-dep SA when ``max_T3_walltime`` runs out before or during a master-equation job.
+
+    Derived from ``BaseException`` so that ``except Exception`` handlers between the P-dep SA and
+    ``T3.execute()`` do not catch it.
+    """
 
 
 @dataclass(frozen=True)
@@ -361,6 +393,9 @@ class T3:
         pdep_network_assessments (list): Entries are ``PDepNetworkAssessment`` records of what happened to each
                                          examined PDep network, including the ones no decision could be reached
                                          about. Both lists cover one iteration only.
+        rmg_walltime_stops (Dict[int, RMGWalltimeStop]): The stop time of every RMG run that stopped at its
+                                                         wall time, keyed by T3 iteration. A normally
+                                                         completed run has no entry.
         rmg_species (List[T3Species]): Entries are RMG species objects in the model core for a certain T3 iteration.
         rmg_reactions (List[T3Reaction]): Entries are RMG reaction objects in the model core for a certain T3 iteration.
         sa_observables (list): Entries are RMG species labels for the SA observables.
@@ -422,6 +457,7 @@ class T3:
         self.logger.log_args(schema=self.schema_exclude_unset)
 
         self.rmg_exceptions_counter = 0
+        self.rmg_walltime_stops = dict()
         self.iteration = 0
         self.thermo_lib_base_path = os.path.join(RMG_DB_PATH, 'thermo', 'libraries')
         self.kinetics_lib_base_path = os.path.join(RMG_DB_PATH, 'kinetics', 'libraries')
@@ -492,6 +528,30 @@ class T3:
     def execute(self):
         """
         Execute T3.
+
+        If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
+        run follows. The other steps are not cut: the limit is checked at the end of each iteration.
+        The species and reaction summaries are logged either way.
+        """
+        try:
+            self._execute_iterations()
+        except T3WalltimeExceeded:
+            self.logger.log_max_time_reached(max_time=self.t3['options']['max_T3_walltime'])
+
+        self.logger.log_species_summary(species_dict=self.species)
+        self.logger.log_reactions_summary(reactions_dict=self.reactions)
+        self.logger.log_footer()
+        delete_root_rmg_log(project_directory=self.project_directory)
+
+    def _execute_iterations(self):
+        """
+        Run the T3 iterations: an optional ARC pre-run, the RMG / SA / ARC loop, and a final RMG run
+        if the last calculations are not yet in the model.
+
+        ``max_T3_walltime`` is checked at the end of each iteration, and in the P-dep SA.
+
+        Raises:
+            T3WalltimeExceeded: If ``max_T3_walltime`` runs out in the P-dep SA.
         """
         iteration_start, run_rmg_at_start, restart_rmg = self.restart()
 
@@ -608,11 +668,6 @@ class T3:
             self.set_paths()
             self.run_rmg(restart_rmg=False)
             self._generate_flux_diagrams()
-
-        self.logger.log_species_summary(species_dict=self.species)
-        self.logger.log_reactions_summary(reactions_dict=self.reactions)
-        self.logger.log_footer()
-        delete_root_rmg_log(project_directory=self.project_directory)
 
     def set_paths(self,
                   iteration: int | None = None,
@@ -750,7 +805,10 @@ class T3:
 
         self.load_species_and_reactions()
 
-        rmg_began, rmg_terminated = self.check_rmg_status()
+        rmg_status = self.check_rmg_status()
+        rmg_began, rmg_terminated = rmg_status.began, rmg_status.terminated
+        if rmg_status.walltime_stop is not None:
+            self.record_rmg_walltime_stop(iteration=i_max, walltime_stop=rmg_status.walltime_stop)
         arc_began, arc_terminated = self.check_arc_status()
 
         run_rmg = not rmg_began
@@ -820,22 +878,39 @@ class T3:
         self.set_paths(iteration=i_max)
         return i_max
 
-    def check_rmg_status(self) -> tuple[bool, bool]:
+    def check_rmg_status(self) -> RMGRunStatus:
         """
-        Check whether RMG has begun running and whether it terminated successfully
-        for the current iteration.
+        Check whether RMG has begun running and whether its run is terminal for the current iteration.
+
+        A run is terminal if it reached ``MODEL GENERATION COMPLETED``, or if RMG stopped it at its
+        own wall time (see ``RMGWalltimeStop``). The two are told apart by ``walltime_stop``, which
+        carries the stop time only for the latter. Any other ending (a crash, a foreign kill, a
+        max-iterations stop) is not terminal, and RMG is restarted.
 
         Returns:
-            Tuple[bool, bool]:
-                - Whether RMG already began running.
-                - Whether RMG terminated successfully.
+            RMGRunStatus: Whether RMG began, whether its run is terminal, and the wall-time stop if any.
         """
         if os.path.isfile(self.paths['RMG log']):
-            for line in _tail_lines(self.paths['RMG log']):
-                if 'MODEL GENERATION COMPLETED' in line:
-                    return True, True
-            return True, False
-        return False, False
+            if newest_rmg_run_completed(self.paths['RMG log']):
+                return RMGRunStatus(True, True)
+            walltime_stop = find_rmg_walltime_stop(self.paths['RMG log'])
+            if walltime_stop is not None:
+                return RMGRunStatus(True, True, walltime_stop)
+            return RMGRunStatus(True, False)
+        return RMGRunStatus(False, False)
+
+    def record_rmg_walltime_stop(self, iteration: int, walltime_stop: RMGWalltimeStop):
+        """
+        Record and log the stop time of an RMG run that stopped at its wall time.
+
+        Args:
+            iteration (int): The T3 iteration of the RMG run.
+            walltime_stop (RMGWalltimeStop): The wall-time stop read from that run's ``RMG.log``.
+        """
+        self.rmg_walltime_stops[iteration] = walltime_stop
+        self.logger.info(f'RMG stopped at its wall time for iteration {iteration}, '
+                         f'stop time {walltime_stop.stopped_at.isoformat(sep=" ")} '
+                         f'(from {walltime_stop.source}); not restarting RMG.')
 
     def check_arc_status(self) -> tuple[bool, bool]:
         """
@@ -1816,6 +1891,10 @@ class T3:
                                     f'exception raised by RMG.\n'
                                     f'The maximum number of exceptions allowed is {max_rmg_exceptions_allowed}.')
 
+        rmg_status = self.check_rmg_status()
+        if rmg_status.walltime_stop is not None:
+            self.record_rmg_walltime_stop(iteration=self.iteration, walltime_stop=rmg_status.walltime_stop)
+
         elapsed_time = time_lapse(tic)
         self.logger.info(f'RMG terminated, execution time: {elapsed_time}')
 
@@ -2419,6 +2498,8 @@ class T3:
         Raises:
             Exception: Re-raised unchanged, after being recorded, for any failure that is not one of
                 the outcomes named in :mod:`t3.pdep.reason_codes`.
+            T3WalltimeExceeded: If ``max_T3_walltime`` is spent before a master-equation job starts,
+                or runs out while it runs. The job gets the remaining budget as its ``timeout``.
 
         Returns:
             PDepNetworkAssessmentOutcome: The assessment, plus what the well analysis needs.
@@ -2529,10 +2610,21 @@ class T3:
                     isomer_labels = write_result.isomer_labels
                     self.logger.info(f'\nRunning PDep SA for network {network_name} using the {method} method\n'
                                      f'to examine reaction {reaction} (iteration {self.iteration})...')
-                    if not run_arkane_job(input_file=arkane_input,
-                                          output_directory=arkane_output_dir,
-                                          logger=self.logger,
-                                          ):
+                    remaining_s = self._remaining_max_t3_walltime_s()
+                    if remaining_s is not None and remaining_s <= 0:
+                        self.logger.error(f'max_T3_walltime ran out before the {method} master-equation job '
+                                          f'for network {network_name} could start; not starting it.')
+                        raise T3WalltimeExceeded()
+                    job_result = run_arkane_job(input_file=arkane_input,
+                                                output_directory=arkane_output_dir,
+                                                logger=self.logger,
+                                                timeout=remaining_s,
+                                                )
+                    if isinstance(job_result, ArkaneJobResult) and job_result.timed_out:
+                        self.logger.error(f'max_T3_walltime ran out while the {method} master-equation job '
+                                          f'for network {network_name} was running; the job was killed.')
+                        raise T3WalltimeExceeded()
+                    if not job_result:
                         # Recorded, not merely logged: without this the record would say nothing at
                         # all about a method that ran and failed, and the remaining codes would make
                         # it look as though that method had never been configured.
@@ -3675,6 +3767,36 @@ class T3:
         elif library_name in self.rmg['database'][library_type] and not exists_function(library_name):
             self.rmg['database'][library_type].pop(self.rmg['database'][library_type].index(library_name))
 
+    def _max_t3_walltime_delta(self) -> datetime.timedelta | None:
+        """
+        Parse ``max_T3_walltime`` ('DD:HH:MM:SS') into a timedelta.
+
+        Returns:
+            Optional[datetime.timedelta]: The T3 wall-time budget, or ``None`` if no budget is set.
+        """
+        max_walltime = self.t3['options'].get('max_T3_walltime')
+        if max_walltime is None:
+            return None
+        splits = max_walltime.split(':')  # 01:00:00:00
+        return datetime.timedelta(days=int(splits[0]),
+                                  hours=int(splits[1]),
+                                  minutes=int(splits[2]),
+                                  seconds=int(splits[3]),
+                                  )
+
+    def _remaining_max_t3_walltime_s(self) -> float | None:
+        """
+        The time left of ``max_T3_walltime``, counted from ``self.t0``.
+
+        Returns:
+            Optional[float]: The remaining budget in seconds (zero or negative once it is spent),
+                             or ``None`` if no budget is set.
+        """
+        max_delta = self._max_t3_walltime_delta()
+        if max_delta is None:
+            return None
+        return (max_delta - time_lapse(self.t0)).total_seconds()
+
     def check_overtime(self) -> bool:
         """
         Check that the timer hasn't run out.
@@ -3682,17 +3804,8 @@ class T3:
         Returns:
             bool: Whether T3 is running over time.
         """
-        if self.t3['options']['max_T3_walltime'] is not None:
-            delta = time_lapse(self.t0)
-            splits = self.t3['options']['max_T3_walltime'].split(':')  # 01:00:00:00
-            max_delta = datetime.timedelta(days=int(splits[0]),
-                                           hours=int(splits[1]),
-                                           minutes=int(splits[2]),
-                                           seconds=int(splits[3]),
-                                           )
-            if delta > max_delta:
-                return True
-        return False
+        max_delta = self._max_t3_walltime_delta()
+        return max_delta is not None and time_lapse(self.t0) > max_delta
 
     def cleanup(self):
         """
