@@ -421,17 +421,6 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#install-pyrdl-required-by-arc" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Install PyRDL (required by ARC)
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
   <a href="#compile-arc-extensions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -447,6 +436,17 @@
     <span class="md-ellipsis">
       
         Create the RMG conda environment
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#create-the-arc-conda-environment-and-install-arcs-tools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Create the ARC conda environment and install ARC's tools
       
     </span>
   </a>
@@ -975,17 +975,6 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#install-pyrdl-required-by-arc" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Install PyRDL (required by ARC)
-      
-    </span>
-  </a>
-  
-</li>
-        
-          <li class="md-nav__item">
   <a href="#compile-arc-extensions" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1001,6 +990,17 @@
     <span class="md-ellipsis">
       
         Create the RMG conda environment
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#create-the-arc-conda-environment-and-install-arcs-tools" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Create the ARC conda environment and install ARC's tools
       
     </span>
   </a>
@@ -1175,12 +1175,14 @@ rebuilding RMG.  Both environments must exist for T3 to run end-to-end.</p>
 make<span class="w"> </span>install
 </code></pre></div>
 
-<p>This creates <code>rmg_env</code> from <code>devtools/rmg_env.yml</code>, creates <code>t3_env</code>, clones
-ARC into the parent folder if it is not already there and compiles it, and
-installs a custom updated version of PyRDL. Last, it runs
-<code>devtools/check_rmg_env.py</code>, which stops the install with a list of failures
-if <code>rmg_env</code> does not match <code>devtools/rmg_env.yml</code> (see
-<a href="#keep-rmg_path-unset">Keep <code>RMG_PATH</code> unset</a>).</p>
+<p>This creates <code>rmg_env</code> from <code>devtools/rmg_env.yml</code>, creates <code>t3_env</code> (PyRDL,
+which ARC needs, is one of its conda packages), clones ARC into the parent
+folder if it is not already there, creates <code>arc_env</code>, and runs ARC's own
+<code>make install-all</code>. Last, it runs <code>devtools/check_rmg_env.py</code>, which stops the
+install with a list of failures if <code>rmg_env</code> does not match
+<code>devtools/rmg_env.yml</code> (see <a href="#keep-rmg_path-unset">Keep <code>RMG_PATH</code> unset</a>).</p>
+<p>A step that fails stops the install with a non-zero exit code, and the
+<code>Error:</code> line at the end says which step it was.</p>
 <h3 id="option-2-manual-installation">Option 2: Manual installation<a class="headerlink" href="#option-2-manual-installation" title="Permanent link">&para;</a></h3>
 <h4 id="clone-repositories">Clone repositories<a class="headerlink" href="#clone-repositories" title="Permanent link">&para;</a></h4>
 <p>Clone T3 and ARC (e.g., under <code>~/Code/</code>). RMG-Py and RMG-database come as
@@ -1190,15 +1192,18 @@ git<span class="w"> </span>clone<span class="w"> </span>https://github.com/React
 git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ReactionMechanismGenerator/ARC.git
 </code></pre></div>
 
+<p>If you already have an ARC folder next to T3, keep it and skip the second clone.</p>
+<p>If <code>make install</code> stopped at its <code>git pull</code> in the ARC folder and sent you here,
+T3, <code>rmg_env</code> and <code>t3_env</code> are in place already. If that pull stopped on a merge
+conflict, first undo it in the ARC folder with <code>git merge --abort</code> (or <code>git
+rebase --abort</code>); any other failed pull left the files there as they were. Skip
+the clones and the steps that create these two environments. Run <code>conda activate
+t3_env</code>, then follow "Compile ARC extensions", "Create the ARC conda environment
+and install ARC's tools" and "Set environment variables", in this order.</p>
 <h4 id="create-the-t3-conda-environment">Create the T3 conda environment<a class="headerlink" href="#create-the-t3-conda-environment" title="Permanent link">&para;</a></h4>
 <div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/T3
 mamba<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-f<span class="w"> </span>environment.yml
 conda<span class="w"> </span>activate<span class="w"> </span>t3_env
-</code></pre></div>
-
-<h4 id="install-pyrdl-required-by-arc">Install PyRDL (required by ARC)<a class="headerlink" href="#install-pyrdl-required-by-arc" title="Permanent link">&para;</a></h4>
-<div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/ARC
-bash<span class="w"> </span>devtools/install_pyrdl.sh<span class="w"> </span>t3_env
 </code></pre></div>
 
 <h4 id="compile-arc-extensions">Compile ARC extensions<a class="headerlink" href="#compile-arc-extensions" title="Permanent link">&para;</a></h4>
@@ -1225,6 +1230,20 @@ newer version into <code>rmg_env</code>:</p>
 <p><code>bash
 mamba install -n rmg_env "conda-forge::numdifftools&gt;=0.9.41"</code></p>
 </div>
+<h4 id="create-the-arc-conda-environment-and-install-arcs-tools">Create the ARC conda environment and install ARC's tools<a class="headerlink" href="#create-the-arc-conda-environment-and-install-arcs-tools" title="Permanent link">&para;</a></h4>
+<p>ARC runs its external tools in environments of their own. Create <code>arc_env</code>,
+then let ARC install the tools:</p>
+<div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/ARC
+mamba<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-f<span class="w"> </span>environment.yml
+conda<span class="w"> </span>activate<span class="w"> </span>arc_env
+make<span class="w"> </span>install-all
+</code></pre></div>
+
+<p>If you already have an <code>arc_env</code>, run <code>mamba env update -n arc_env -f
+environment.yml</code> in place of the <code>create</code> line.</p>
+<p>Do this after <code>rmg_env</code> exists: <code>make install-all</code> may change the packages in
+it, and if there is none it creates one that is not pinned by T3. Some of the
+tools are large, and the first one that fails stops the installation.</p>
 <h4 id="set-environment-variables">Set environment variables<a class="headerlink" href="#set-environment-variables" title="Permanent link">&para;</a></h4>
 <p>Add the following to your <code>~/.bashrc</code> (or <code>~/.zshrc</code> on macOS):</p>
 <div class="codehilite"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">PYTHONPATH</span><span class="o">=</span><span class="nv">$PYTHONPATH</span>:~/Code/T3:~/Code/ARC
