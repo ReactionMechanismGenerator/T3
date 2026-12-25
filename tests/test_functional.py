@@ -94,8 +94,11 @@ def test_computing_thermo():
         assert expected in log_text, f"Expected '{expected}' not found in t3.log"
 
     # Check species convergence line (key number depends on global counter, so use regex)
-    assert re.search(r'\d+: s\d+_C3H7 "\[CH2\]CC" \(status: Converged\)', log_text), \
-        "Expected a converged C3H7 species line in t3.log"
+    assert re.search(r'\d+: s\d+_C3H7 "C\[CH\]C" \(status: Converged\)', log_text), \
+        "Expected a converged 2-propyl species line in t3.log"
+    # 1-propyl enters the first five species of the thermo SA only at a pressure far below the declared 1 bar.
+    assert not re.search(r'\d+: \S+ "\[CH2\]CC" \(status: ', log_text), \
+        "Unexpected 1-propyl species line in t3.log"
 
 
 def test_rmg_files_backup_before_restart():
