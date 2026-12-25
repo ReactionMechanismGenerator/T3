@@ -20,8 +20,6 @@ import re
 
 import numpy as np
 
-from t3.common import get_chem_to_rmg_rxn_index_map
-
 
 # Regex for the name of an SA file: sensitivity_{reactor_index}_SPC_{species_index}.csv
 # RMG uses the species index -1 for a species without an index.
@@ -118,8 +116,9 @@ def parse_rmg_sa_csvs(solver_dir: str) -> dict:
     Returns:
         A raw dict with the key ``'conditions'``: a list with one entry per
         condition (reactor), in numeric order, each a dict with keys
-        ``'time'``, ``'kinetics'``, ``'thermo'``.  Kinetics keys are
-        RMG 1-based reaction indices (int).
+        ``'time'``, ``'kinetics'``, ``'thermo'``.  Kinetics keys are the
+        reaction numbers of the headers (int): the places of the reactions
+        in the Chemkin file, from 1.
 
     Raises:
         ValueError: If the condition of a sensitivity file cannot be told
@@ -169,9 +168,7 @@ def _parse_condition_csvs(csv_paths: list[str]) -> dict:
     return result
 
 
-def rmg_sa_csvs_to_sa_dict(solver_dir: str,
-                            chem_annotated_path: str | None = None,
-                            ) -> dict:
+def rmg_sa_csvs_to_sa_dict(solver_dir: str) -> dict:
     """Parse RMG SA CSVs and return a standardized per-condition sa_dict.
 
     This is the main entry point for converting RMG CSV output into the
@@ -181,24 +178,16 @@ def rmg_sa_csvs_to_sa_dict(solver_dir: str,
     Args:
         solver_dir: Path to the ``solver/`` directory containing
                     ``sensitivity_*.csv`` files.
-        chem_annotated_path: Optional path to ``chem_annotated.inp``.
-                             When provided, RMG reaction indices in the
-                             CSV headers are mapped to Chemkin indices.
 
     Returns:
         A dict with keys ``'time'``, ``'kinetics'``, ``'thermo'``,
-        each value being a list with one entry per condition.
+        each value being a list with one entry per condition.  Kinetics
+        keys are the places of the reactions in the Chemkin file, from 1.
     """
-    # Optionally remap reaction indices from RMG numbering to Chemkin numbering
-    rmg_to_chem: dict[int, int] = {}
-    if chem_annotated_path and os.path.isfile(chem_annotated_path):
-        chem_to_rmg = get_chem_to_rmg_rxn_index_map(chem_annotated_path)
-        rmg_to_chem = {v: k for k, v in chem_to_rmg.items()}
-
     sa_dict: dict[str, list] = {'time': [], 'kinetics': [], 'thermo': []}
     for condition in parse_rmg_sa_csvs(solver_dir)['conditions']:
         sa_dict['time'].append(np.array(condition['time']))
-        sa_dict['kinetics'].append({obs: {rmg_to_chem.get(idx, idx): np.array(v) for idx, v in params.items()}
+        sa_dict['kinetics'].append({obs: {number: np.array(v) for number, v in params.items()}
                                     for obs, params in condition['kinetics'].items()})
         sa_dict['thermo'].append({obs: {spc: np.array(v) for spc, v in params.items()}
                                   for obs, params in condition['thermo'].items()})

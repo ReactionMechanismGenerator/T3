@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from arc.common import read_yaml_file
 
-from t3.common import get_chem_to_rmg_rxn_index_map, get_values_within_range, time_lapse
+from t3.common import get_values_within_range, time_lapse
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import register_simulate_adapter
 from t3.runners.rmg_runner import run_rmg_sa_incore
@@ -156,14 +156,12 @@ class RMGConstantTP(SimulateAdapter):
         if not raw_sa_dict:
             return None
 
-        chem_to_rmg_map = get_chem_to_rmg_rxn_index_map(chem_annotated_path=self.paths['chem annotated'])
-        rmg_to_chem_map = {v: k for k, v in chem_to_rmg_map.items()}
-
         sa_dict = {'time': list(), 'kinetics': list(), 'thermo': list()}
         for condition in raw_sa_dict['conditions']:
             sa_dict['time'].append(np.array(condition['time']))
-            sa_dict['kinetics'].append({obs_label: {rmg_to_chem_map.get(rmg_index, rmg_index): np.array(values)
-                                                    for rmg_index, values in param_dict.items()}
+            # The reaction number is already the place of the reaction in the Chemkin file, from 1.
+            sa_dict['kinetics'].append({obs_label: {rxn_number: np.array(values)
+                                                    for rxn_number, values in param_dict.items()}
                                         for obs_label, param_dict in condition['kinetics'].items()})
             sa_dict['thermo'].append({obs_label: {spc_label: np.array(values)
                                                   for spc_label, values in param_dict.items()}
