@@ -805,6 +805,16 @@ together for reference purposes.</p>
 <span class="w">                  </span><span class="c1"># A horizon ending between two heat-release stages is not detected and can</span>
 <span class="w">                  </span><span class="c1"># report the first stage as the ignition, so set this well above the</span>
 <span class="w">                  </span><span class="c1"># longest expected IDT.</span>
+<span class="w">    </span><span class="nt">max_idt_refusal_fraction</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1.0</span><span class="w">  </span><span class="c1"># optional, from 0 to 1, default: 1, which never fails. The run fails</span>
+<span class="w">                                   </span><span class="c1"># when the share of IDT working points without a detected ignition is</span>
+<span class="w">                                   </span><span class="c1"># above this limit. The share is taken of all IDT working points of one</span>
+<span class="w">                                   </span><span class="c1"># IDT simulation, which is one T3 iteration, not of the whole run.</span>
+<span class="w">                                   </span><span class="c1"># The default is 1 because such points can be the right answer: of 25</span>
+<span class="w">                                   </span><span class="c1"># temperatures from 650 to 1800 K, stoichiometric n-heptane in air at</span>
+<span class="w">                                   </span><span class="c1"># 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s.</span>
+<span class="w">                                   </span><span class="c1"># Figures/idt_refused_points.yaml of the iteration lists each of these</span>
+<span class="w">                                   </span><span class="c1"># points with its condition and reason, also when there is none, and</span>
+<span class="w">                                   </span><span class="c1"># t3.log gives their number after the simulation and at its end.</span>
 <span class="w">    </span><span class="nt">delta_h</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.1</span><span class="w">  </span><span class="c1"># optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1</span>
 <span class="w">    </span><span class="nt">delta_k</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.05</span><span class="w">  </span><span class="c1"># optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05</span>
 <span class="w">    </span><span class="nt">adaptive_perturbation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">  </span><span class="c1"># optional, enable adaptive perturbation sizing. When true,</span>
