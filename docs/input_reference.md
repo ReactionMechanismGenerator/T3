@@ -222,8 +222,11 @@ rmg:
       # note: 'solvent' is only allowed in liquid phase simulations
 
   # fuel / oxidizer / diluent roles (used by the IDT adapter and the equivalence-ratio sweep)
-  # When 'role' is set, the species concentrations are recomputed per phi from the fuel
+  # For the ignition delay, the species concentrations are recomputed per phi from the fuel
   # concentration, the oxidizer's stoichiometric demand, and the diluent_to_oxidizer_ratio.
+  # RMG, the sensitivity adapters, and the flux diagram take 'concentration', so every species with
+  # a role needs one (T3 refuses the input otherwise, and gives the amounts for each phi).
+  # The equivalence_ratios set the mixtures of the ignition delay only.
   # Exactly one species must carry role='fuel'. Multiple oxidizers / diluents are allowed;
   # oxidizer_fraction must sum to 1 across oxidizers when more than one oxidizer is given.
   #
@@ -231,7 +234,7 @@ rmg:
   #   equivalence_ratios       — only on role='fuel'    (required for fuel)
   #   oxidizer_fraction        — only on role='oxidizer'
   #   diluent_to_oxidizer_ratio — only on role='diluent'
-  # Example below: an NH3 fuel in an O2/N2O oxidizer diluted with N2:
+  # Example below: an NH3 fuel in an O2/N2O oxidizer diluted with N2, with the amounts of phi = 1.0:
   #
   # species:
   #   - label: NH3
@@ -241,18 +244,22 @@ rmg:
   #     equivalence_ratios: [0.5, 1.0, 1.5]  # required on the fuel, drives the phi sweep
   #   - label: O2
   #     smiles: '[O][O]'
+  #     concentration: 0.6
   #     role: oxidizer
   #     oxidizer_fraction: 0.8  # fraction of total oxidizer demand carried by this oxidizer
   #   - label: N2O
   #     smiles: 'N#[N+][O-]'
+  #     concentration: 0.3
   #     role: oxidizer
   #     oxidizer_fraction: 0.2
   #   - label: N2
   #     adjlist: |
   #       1 N u0 p1 c0 {2,T}
   #       2 N u0 p1 c0 {1,T}
+  #     concentration: 3.384
   #     role: diluent
-  #     diluent_to_oxidizer_ratio: 3.76  # default 3.76 (air-like); set to 0 for an undiluted mixture
+  #     diluent_to_oxidizer_ratio: 3.76  # default 3.76 (air-like); must be above 0. For an undiluted
+  #                                      # mixture, leave the diluent out
 
   # reactors (List[dict]) (a required block)
   # reactor type: 'gas batch constant T P' or 'liquid batch constant T V'

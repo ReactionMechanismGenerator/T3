@@ -779,3 +779,69 @@ def determine_concentrations_by_equivalence_ratios(
         'equivalence_ratios': list(eq_ratios),
         'concentrations': concentrations,
     }
+
+
+def find_matching_equivalence_ratio(species: list[dict],
+                                    mixtures: dict,
+                                    tolerance: float = 0.01,
+                                    ) -> float | None:
+    """
+    Find the equivalence ratio whose mixture is the one given by the species concentrations.
+
+    Only species with a role are compared, each relative to the fuel, so the scale of the given
+    concentrations does not matter.
+
+    Args:
+        species (list[dict]): The species dicts following the schema format. Each species with a role
+                              must have a scalar concentration above 0.
+        mixtures (dict): The output of ``determine_concentrations_by_equivalence_ratios()`` for these species.
+        tolerance (float, optional): The largest relative difference that counts as equal.
+
+    Returns:
+        float | None: The equivalence ratio that fits best, ``None`` if none fits within the tolerance.
+    """
+    fuel = next(spc['label'] for spc in species if spc.get('role') == 'fuel')
+    given = {spc['label']: spc['concentration'] for spc in species if spc.get('role') is not None}
+    given_per_fuel = {label: amount / given[fuel] for label, amount in given.items()}
+    differences = dict()
+    for i, equivalence_ratio in enumerate(mixtures['equivalence_ratios']):
+        expected_per_fuel = {label: mixtures['concentrations'][label][i] / mixtures['concentrations'][fuel][i]
+                             for label in given}
+        pairs = [(given_per_fuel[label], expected_per_fuel[label]) for label in given]
+        differences[equivalence_ratio] = max(abs(a - b) / max(a, b) for a, b in pairs)
+    best = min(differences, key=differences.get)
+    return best if differences[best] <= tolerance else None
+
+
+def format_mixture(amounts: dict) -> str:
+    """
+    Format the amounts of a mixture as a single line.
+
+    Args:
+        amounts (dict): Keys are species labels, values are amounts (scalars or ranges).
+
+    Returns:
+        str: The formatted mixture, e.g., ``'CH4: 1, O2: 2, N2: 7.52'``.
+    """
+    return ', '.join(f'{label}: [{amount[0]:.6g}, {amount[1]:.6g}]' if isinstance(amount, (list, tuple))
+                     else f'{label}: {amount:.6g}' for label, amount in amounts.items())
+
+
+def format_mixtures_by_equivalence_ratio(species: list[dict],
+                                         mixtures: dict,
+                                         ) -> str:
+    """
+    Format the amounts of the species with a role, one line per equivalence ratio.
+
+    Args:
+        species (list[dict]): The species dicts following the schema format.
+        mixtures (dict): The output of ``determine_concentrations_by_equivalence_ratios()`` for these species.
+
+    Returns:
+        str: The formatted lines.
+    """
+    labels = [spc['label'] for spc in species if spc.get('role') is not None]
+    return '\n'.join(
+        f'  equivalence ratio {equivalence_ratio}: '
+        + format_mixture({label: mixtures['concentrations'][label][i] for label in labels})
+        for i, equivalence_ratio in enumerate(mixtures['equivalence_ratios']))

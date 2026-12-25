@@ -46,6 +46,10 @@ from t3.common import (DATA_BASE_PATH,
                        VALID_CHARS,
                        convert_termination_time_to_seconds,
                        delete_root_rmg_log,
+                       determine_concentrations_by_equivalence_ratios,
+                       find_matching_equivalence_ratio,
+                       format_mixture,
+                       format_mixtures_by_equivalence_ratio,
                        get_species_by_label,
                        remove_numeric_parentheses,
                        sa_dict_from_yaml,
@@ -482,6 +486,43 @@ class T3:
                for i in range(len(self.rmg['model']['core_tolerance']) - 1)):
             self.logger.warning('The RMG tolerances are not in descending order.')
             self.logger.info(f'Got: {self.rmg["model"]["core_tolerance"]}')
+
+        self.compare_amounts_with_equivalence_ratios()
+
+    def compare_amounts_with_equivalence_ratios(self):
+        """
+        Log whether the given species amounts are the mixture of one of the equivalence ratios.
+
+        Relevant only if an ignition delay is requested: it is computed for the mixtures of the
+        equivalence ratios, with a model that RMG generates for the given amounts. A difference
+        may be intended, so it is logged as a warning and T3 goes on.
+        """
+        sensitivity = self.t3['sensitivity']
+        if sensitivity is None or not any(go.lower() == 'idt' for go in sensitivity['global_observables'] or list()):
+            return
+        species = self.rmg['species']
+        given = {spc['label']: spc['concentration'] for spc in species if spc['role'] is not None}
+        try:
+            mixtures = determine_concentrations_by_equivalence_ratios(species)
+        except Exception as e:  # A comparison that cannot be made must not end the run.
+            self.logger.info(f'The given amounts were not compared with the equivalence ratios: {e}')
+            return
+        if mixtures is None:
+            return
+        if any(isinstance(amount, (list, tuple)) for amount in given.values()):
+            self.logger.info(f'The given amounts were not compared with the equivalence ratios, '
+                             f'since an amount is a range: {format_mixture(given)}')
+            return
+        equivalence_ratio = find_matching_equivalence_ratio(species, mixtures)
+        if equivalence_ratio is not None:
+            self.logger.info(f'The given amounts fit the equivalence ratio {equivalence_ratio} '
+                             f'({format_mixture(given)}).')
+            return
+        self.logger.warning(f'The given amounts fit none of the equivalence ratios.\n'
+                            f'RMG generates the model for the given amounts, and the ignition delay is computed '
+                            f'for the mixtures of the equivalence ratios.\n'
+                            f'  given amounts: {format_mixture(given)}\n'
+                            f'{format_mixtures_by_equivalence_ratio(species, mixtures)}')
 
     def as_dict(self) -> dict:
         """
