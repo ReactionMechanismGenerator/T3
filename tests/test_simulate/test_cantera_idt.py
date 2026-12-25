@@ -2134,11 +2134,16 @@ def _run_brute_force(adapter: CanteraIDT, worker_function=worker) -> tuple[dict,
     return read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report']), integrations
 
 
-def _top_rop_adapter(temperatures: list[float], reactions: int | None = None, species: int | None = None) -> CanteraIDT:
-    """Build and simulate a brute-force adapter on the reduced CH4 model (31 species, 299 reactions)."""
+def _top_rop_adapter(temperatures: list[float], reactions: int | None = None, species: int | None = None,
+                     simulate: bool = True, **sensitivity) -> CanteraIDT:
+    """
+    Build a brute-force adapter on the reduced CH4 model (31 species, 299 reactions), and simulate it unless told not
+    to. Extra keyword arguments are set in the ``sensitivity`` block.
+    """
     adapter = _ch4_phi1_adapter('max_dOHdt', temperatures, idt_sa_method='brute_force', save_sa_yaml=True,
-                                idt_sa_top_rop_reactions=reactions, idt_sa_top_rop_species=species)
-    adapter.simulate()
+                                idt_sa_top_rop_reactions=reactions, idt_sa_top_rop_species=species, **sensitivity)
+    if simulate:
+        adapter.simulate()
     return adapter
 
 
@@ -2364,3 +2369,26 @@ def test_top_rop_skips_a_point_that_did_not_ignite():
     assert _coefficients_by_point(sa, 'thermo')[800.0] == {}
     assert [point['T'] for point in report['points_without_nominal_idt']] == [800.0]
     assert report['coefficients'] == {'reported': 64, 'dropped': 0, 'unperturbed': 0, 'not_selected': 298 * 2}
+
+
+@pytest.mark.parametrize('reactions, species', [(2, 0), (0, 0)])
+def test_top_rop_holds_when_the_ignition_delays_were_set_from_outside(reactions, species, caplog):
+    """
+    An adapter that was handed its ignition delays never chose its parameters. The limit must hold all the same: the
+    points are simulated again, one warning says so, and the choice is the one an ordinary run makes.
+    """
+    simulated = _top_rop_adapter([1600.0], reactions=reactions, species=species)
+    adapter = _top_rop_adapter([1600.0], reactions=reactions, species=species, simulate=False)
+    adapter.reactor_idt_dict = simulated.reactor_idt_dict
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
+            patch('t3.simulate.cantera_idt.worker', _unperturbed_worker), \
+            caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        adapter._get_sa_coefficients_brute_force()
+    report = read_yaml_file(adapter.paths['SA IDT report'])
+    assert report['tasks']['total'] == reactions + species
+    assert simulated.sa_selection is not None and adapter.sa_selection == simulated.sa_selection
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'reactions').items()} == {1600.0: reactions}
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'species').items()} == {1600.0: species}
+    warnings = [message for message in _sa_warnings(caplog) if 'simulates the points again' in message]
+    assert len(warnings) == 1
+    print(warnings[0])

@@ -193,7 +193,8 @@ class CanteraIDT(SimulateAdapter):
         # The detection of every point of the nominal run (simulate()), keyed by (r, φ, P, T).
         self.detections: dict[tuple, Detection] = dict()
         # The parameters brute-force SA perturbs at each point that ignited in the nominal run, by descending rate of
-        # progress: sa_selection[(r, φ, P, T)][token] = [index, ...]. None when neither idt_sa_top_rop key is set.
+        # progress: sa_selection[(r, φ, P, T)][token] = [index, ...]. None when neither idt_sa_top_rop key is set,
+        # and until simulate() has run.
         self.sa_selection: dict[tuple, dict[str, list[int]]] | None = None
 
         sensitivity = self.t3.get('sensitivity', {})
@@ -787,11 +788,19 @@ class CanteraIDT(SimulateAdapter):
         points in a worker process. Then collapse to ``dlnIDT / dX`` coefficients and keep
         only the top ``top_SA_*`` of each. With an ``idt_sa_top_rop_*`` key set, a parameter is
         re-run only at the points whose :attr:`sa_selection` holds it, and not at all if none does.
+        Only :meth:`simulate` makes that selection, so it is called when a key is set and there is none,
+        also when the ignition delays are already there.
         """
         top_SA_species, top_SA_reactions, max_workers, save_yaml = self._sa_opts()
         if self.logger is not None:
             self.logger.info(f'Running brute-force IDT SA using {max_workers} workers...')
-        if not self.reactor_idt_dict:
+        limited = any(top is not None for top in self.idt_sa_top_rop.values())
+        selection_missing = limited and self.sa_selection is None
+        if selection_missing and self.reactor_idt_dict:
+            py_logger.warning('Brute-force IDT SA is limited by idt_sa_top_rop_reactions or idt_sa_top_rop_species, but '
+                              'the ignition delays at hand did not come from simulate(), so no parameters were chosen. '
+                              'T3 simulates the points again to choose them, and replaces these ignition delays.')
+        if selection_missing or not self.reactor_idt_dict:
             self.simulate()
 
         # Adaptive perturbation: scale delta_h relative to |H298|
