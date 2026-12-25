@@ -143,7 +143,7 @@ def test_convert_termination_time_to_seconds_unknown_unit_raises():
         common.convert_termination_time_to_seconds((1.0, 'fortnights'))
     message = str(error.value)
     assert 'fortnights' in message
-    for unit in TerminationTimeEnum:
+    for unit in TerminationTimeEnum.__members__.values():
         assert f"'{unit.value}'" in message
 
 
