@@ -7,6 +7,7 @@ A script for running RMG Sensitivity Analysis (SA) incore using the rmg_env.
 
 import argparse
 import os
+import re
 import sys
 import traceback
 import yaml
@@ -23,6 +24,9 @@ except ImportError:
     sys.stderr.write("Error: Could not import rmgpy. Ensure this script runs in the rmg_env.\n")
     sys.exit(1)
 
+# The names given to the SA files in main(). RMG uses the species index -1 for a species without an index.
+SA_FILE_NAME = re.compile(r'sensitivity_(\d+)_SPC_(-?\d+)\.csv')
+
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description='Run RMG Sensitivity Analysis')
@@ -35,19 +39,49 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def process_sa_csvs(output_dir: str) -> dict[str, Any]:
-    """Parse output CSVs to YAML dict."""
+def reconcile_initial_conditions(reactor, species_map: dict[str, Any]) -> None:
+    """
+    Replace the species in the initial conditions of a reactor with the species of the Chemkin model.
+    A liquid reactor has initial concentrations, a gas reactor has initial mole fractions.
+    """
+    attribute = 'initial_concentrations' if hasattr(reactor, 'initial_concentrations') else 'initial_mole_fractions'
+    setattr(reactor, attribute,
+            {species_map.get(spc.label, spc): val for spc, val in getattr(reactor, attribute).items()})
+
+
+def process_sa_csvs(output_dir: str) -> dict[str, list[dict[str, Any]]]:
+    """
+    Parse output CSVs to YAML dict.
+
+    RMG writes one file per condition (reactor) and observable. The returned ``conditions`` list has one entry
+    per condition, in the order of the reactors, each with its own ``time``, ``kinetics``, and ``thermo``.
+    """
     solver_path = os.path.join(output_dir, 'solver')
     if not os.path.exists(solver_path):
         # If no solver dir, return empty (implies no SA performed)
-        return {'kinetics': {}, 'thermo': {}, 'time': []}
+        return {'conditions': []}
 
-    sa_files = [f for f in os.listdir(solver_path) if 'sensitivity' in f and f.endswith(".csv")]
+    paths_by_condition = {}
+    for sa_file in sorted(os.listdir(solver_path)):
+        if 'sensitivity' not in sa_file or not sa_file.endswith('.csv'):
+            continue
+        match = SA_FILE_NAME.fullmatch(sa_file)
+        if match is None:
+            raise ValueError(f'Cannot tell the condition of the sensitivity file {sa_file} in {solver_path}, '
+                             f'expected a name like sensitivity_<condition>_SPC_<species index>.csv')
+        paths_by_condition.setdefault(int(match.group(1)), []).append(os.path.join(solver_path, sa_file))
+
+    return {'conditions': [process_condition_csvs(paths_by_condition[condition])
+                           for condition in sorted(paths_by_condition)]}
+
+
+def process_condition_csvs(sa_paths: list[str]) -> dict[str, Any]:
+    """Parse the CSVs of a single condition, one per observable."""
     sa_dict = {'kinetics': {}, 'thermo': {}, 'time': []}
     time_set = False
 
-    for sa_file in sa_files:
-        df = pd.read_csv(os.path.join(solver_path, sa_file))
+    for sa_path in sa_paths:
+        df = pd.read_csv(sa_path)
         if not time_set:
             for col in df.columns:
                 if 'Time' in col:
@@ -139,14 +173,7 @@ def main():
 
         # 4. Initialize & Update Reactors
         for reactor in rmg.reaction_systems:
-            # Reconcile Initial Conditions
-            new_initials = {}
-            for spc, val in reactor.initial_mole_fractions.items():
-                if spc.label in species_map:
-                    new_initials[species_map[spc.label]] = val
-                else:
-                    new_initials[spc] = val
-            reactor.initial_mole_fractions = new_initials
+            reconcile_initial_conditions(reactor, species_map)
 
             # Force Sensitivity from CLI if provided
             if sensitive_species:
