@@ -911,6 +911,44 @@ def test_experiment_refused_without_ambiguity_says_no_point_compared(tmp_path, c
     assert 'ambiguous' not in summary[0].lower()
 
 
+def test_versioned_file_without_points_logs_an_error(tmp_path, caplog):
+    """A version-1 file that holds no point compares nothing, and one error line says so."""
+    result = _compare(_adapter(), tmp_path, [])
+
+    assert result == {'version': 1, 'status': 'no point compared', 'n_points': 0, 'n_matched': 0, 'n_refused': 0,
+                      'refusals_by_reason': {}, 'rmse_log': None, 'points': []}
+    assert _errors(caplog) == ['Experimental IDT comparison: no point compared, the file holds no point.']
+
+
+def _compare_unversioned(tmp_path, simulated: dict, data: list[dict]) -> dict:
+    """Compare a file without a version with the simulated IDTs of one reactor, keyed by temperature, at 10 bar."""
+    path = tmp_path / 'unversioned.yaml'
+    path.write_text(yaml.safe_dump({'citation': 'Legacy et al., 2024', 'data': data}))
+    adapter = _adapter()
+    adapter.reactor_idt_dict = {0: {1.0: {10.0: simulated}}}
+    return adapter.compare_with_experiment(str(path))
+
+
+def test_unversioned_file_without_a_match_logs_an_error(tmp_path, caplog):
+    """When no point of an unversioned file is matched, one error line gives the citation and the count of points."""
+    for simulated, measured in (({}, 0.002), ({1000.0: 0.001}, 0.0)):
+        caplog.clear()
+        point = {'T': 1000.0, 'P': 10.0, 'phi': 1.0}
+        result = _compare_unversioned(tmp_path, simulated, [{**point, 'idt': measured}] * 2)
+
+        assert result == {'citation': 'Legacy et al., 2024', 'n_points': 2, 'n_matched': 0, 'rmse_log': None,
+                          'points': [{**point, 'idt_exp': measured, 'idt_sim': None, 'log10_error': None}] * 2}
+        assert _errors(caplog) == ['Experimental comparison (Legacy et al., 2024): no matched points (0 of 2).']
+
+
+def test_unversioned_file_without_points_logs_an_error(tmp_path, caplog):
+    """An unversioned file that holds no point leaves the same error line, with the count 0."""
+    result = _compare_unversioned(tmp_path, {1000.0: 0.001}, [])
+
+    assert result == {'citation': 'Legacy et al., 2024', 'n_points': 0, 'n_matched': 0, 'rmse_log': None, 'points': []}
+    assert _errors(caplog) == ['Experimental comparison (Legacy et al., 2024): no matched points (0 of 0).']
+
+
 def _mixture_point(fractions: dict[str, float]) -> dict:
     """Return a point with the given mole fractions by SMILES."""
     point = _point()

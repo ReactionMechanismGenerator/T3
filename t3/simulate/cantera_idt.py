@@ -1401,7 +1401,9 @@ class CanteraIDT(SimulateAdapter):
             log_errors.append(log_error)
             comparisons.append(comparison)
 
-        if parsed.points and not log_errors:
+        if not parsed.points:
+            py_logger.error('Experimental IDT comparison: no point compared, the file holds no point.')
+        elif not log_errors:
             counts = ', '.join(f'{reason}: {count}' for reason, count in refusals.items())
             names = f' Ambiguous species names: {ambiguous_names}' if ambiguous_names else ''
             py_logger.error(f'Experimental IDT comparison: no point compared, all {len(parsed.points)} points are '
@@ -1529,7 +1531,7 @@ class CanteraIDT(SimulateAdapter):
                            f"{n_matched}/{len(points)} points matched, "
                            f"RMSE(log10) = {rmse_log:.3f}")
         else:
-            py_logger.info(f"Experimental comparison ({citation}): no matched points")
+            py_logger.error(f"Experimental comparison ({citation}): no matched points (0 of {len(points)}).")
 
         return result
 
