@@ -14,6 +14,7 @@ import pytest
 import yaml
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
+from t3.schema import RMGReactor
 from tests.common import run_minimal
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import CanteraBase
@@ -27,10 +28,12 @@ TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
 
 
-def _make_adapter(adapter_class, observable_list=None):
+def _make_adapter(adapter_class, observable_list=None, termination_time=None):
     """Helper to construct a Cantera adapter using the minimal example model."""
     t3 = run_minimal(project_directory=TEST_DIR)
     t3.set_paths()
+    if termination_time is not None:
+        t3.rmg['reactors'][0]['termination_time'] = termination_time
     adapter = adapter_class(t3=t3.t3,
                             rmg=t3.rmg,
                             paths=t3.paths,
@@ -42,6 +45,80 @@ def _make_adapter(adapter_class, observable_list=None):
                             sa_rtol=t3.t3['sensitivity']['rtol'],
                             )
     return adapter
+
+
+def _make_adapter_with_reactor(adapter_class, **reactor_overrides):
+    """Construct a Cantera adapter after overriding keys of the first RMG reactor."""
+    t3 = run_minimal(project_directory=TEST_DIR)
+    t3.set_paths()
+    t3.rmg['reactors'][0].update(reactor_overrides)
+    return adapter_class(t3=t3.t3,
+                         rmg=t3.rmg,
+                         paths=t3.paths,
+                         logger=t3.logger,
+                         atol=t3.rmg['model']['atol'],
+                         rtol=t3.rmg['model']['rtol'],
+                         observable_list=list(),
+                         sa_atol=t3.t3['sensitivity']['atol'],
+                         sa_rtol=t3.t3['sensitivity']['rtol'],
+                         )
+
+
+def _initialize_first_condition(adapter):
+    """Load the first condition into Cantera the way ``simulate`` does."""
+    condition = adapter.conditions[0]
+    T0, P0, V0 = adapter._get_initial_state(condition)
+    adapter.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+    return condition
+
+
+# ---------------------------------------------------------------------------
+# Units reaching Cantera
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('adapter_class', [CanteraConstantTP, CanteraConstantHP, CanteraConstantUV])
+def test_set_up_pressure_reaches_cantera_in_pa(adapter_class):
+    """A reactor declared at P: 1 bar is held by Cantera at 1e5 Pa after set_up."""
+    adapter = _make_adapter_with_reactor(adapter_class, P=1)
+    _initialize_first_condition(adapter)
+    assert adapter.model.P == pytest.approx(1e5)
+    assert adapter.cantera_reactor.thermo.P == pytest.approx(1e5)
+
+
+@pytest.mark.parametrize('termination_time, expected_seconds',
+                         [((1.0, 'ms'), 1e-3), ((1.0, 'hours'), 3600.0), ((1.0, 'days'), 86400.0)])
+def test_set_up_termination_time_converted_to_seconds(termination_time, expected_seconds):
+    """The integration bound is the declared termination time expressed in seconds."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, termination_time=termination_time)
+    assert adapter.conditions[0].reaction_time.value_si == pytest.approx(expected_seconds)
+
+
+def test_set_up_micro_s_bound_end_to_end():
+    """A schema-validated 1 micro-s termination time bounds the Cantera integration at 1e-6 s."""
+    validated = RMGReactor(type='gas batch constant T P', T=1000, P=1,
+                           termination_time=[1.0, 'micro-s']).termination_time
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, termination_time=validated)
+    assert adapter.conditions[0].reaction_time.value_si == pytest.approx(1e-6)
+    adapter.simulate()
+    assert 1e-6 <= adapter.cantera_simulation.time < 1e-3
+
+
+def test_set_up_unknown_time_unit_raises():
+    """An unknown termination_time unit refuses to build the adapter, naming the unit and the permitted set."""
+    with pytest.raises(ValueError) as error:
+        _make_adapter_with_reactor(CanteraConstantTP, termination_time=(1.0, 'fortnights'))
+    message = str(error.value)
+    assert 'fortnights' in message
+    for unit in ('micro-s', 'ms', 's', 'hrs', 'hours', 'days'):
+        assert f"'{unit}'" in message
+
+
+def test_set_up_seconds_and_kelvin_unchanged():
+    """Inputs already in s and K reach Cantera unchanged."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=800, termination_time=(1.0, 's'))
+    condition = _initialize_first_condition(adapter)
+    assert condition.reaction_time.value_si == 1.0
+    assert adapter.model.T == pytest.approx(800.0)
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +274,9 @@ def test_all_adapters_produce_valid_sa_dict():
     structure is consistent.
     """
     for cls in (CanteraConstantTP, CanteraConstantHP, CanteraConstantUV):
-        adapter = _make_adapter(cls, observable_list=['OH', 'H'])
+        # Do not lengthen to 5 s: at 1000 K and 1 bar the temperature settles at 0.47 s (HP) and 0.38 s (UV).
+        # After that the true sensitivities are about zero and CVODES can stop with error -4.
+        adapter = _make_adapter(cls, observable_list=['OH', 'H'], termination_time=(0.3, 's'))
         adapter.simulate()
         sa_dict = adapter.get_sa_coefficients()
 
@@ -327,51 +406,28 @@ def test_nh3_thermo_sa_keys_not_none():
 RANGE_800_900_K = [800.0, 810.0, 820.2532, 830.7692, 841.5584, 852.6316, 864.0, 875.6757, 887.6712, 900.0]
 
 
-def _make_adapter_with_reactor(adapter_class, T, P, termination_time=None):
-    """
-    Construct a Cantera adapter on the minimal example model with the first reactor's
-    ``T`` and ``P`` overridden (and optionally its ``termination_time``).
-    """
-    t3 = run_minimal(project_directory=TEST_DIR)
-    t3.set_paths()
-    t3.rmg['reactors'][0]['T'] = T
-    t3.rmg['reactors'][0]['P'] = P
-    if termination_time is not None:
-        t3.rmg['reactors'][0]['termination_time'] = termination_time
-    return adapter_class(t3=t3.t3,
-                         rmg=t3.rmg,
-                         paths=t3.paths,
-                         logger=t3.logger,
-                         atol=t3.rmg['model']['atol'],
-                         rtol=t3.rmg['model']['rtol'],
-                         observable_list=list(),
-                         sa_atol=t3.t3['sensitivity']['atol'],
-                         sa_rtol=t3.t3['sensitivity']['rtol'],
-                         )
-
-
 def _condition_tps(adapter):
-    """Return the (T0, P0) ``value_si`` pair of every condition, in order."""
+    """Return the (T0, P0) ``value_si`` pair of every condition, in K and Pa, in order."""
     return [(c.T0.value_si, c.P0.value_si) for c in adapter.conditions]
 
 
 def test_conditions_scalar_t_and_p():
     """A scalar T and P give exactly one condition at those values."""
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=1)
-    assert _condition_tps(adapter) == [(1000.0, 1.0)]
+    assert _condition_tps(adapter) == [(1000.0, 1e5)]
 
 
 def test_conditions_length_one_lists():
     """A length-1 T or P list is one condition at that value."""
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[1000.0], P=[2.0])
-    assert _condition_tps(adapter) == [(1000.0, 2.0)]
+    assert _condition_tps(adapter) == [(1000.0, 2e5)]
 
 
 def test_conditions_length_two_t_is_a_range():
     """A length-2 T list is a (min, max) range, interpolated linearly in 1/T."""
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[800, 900], P=1)
     tps = _condition_tps(adapter)
-    assert [p for _, p in tps] == [1.0] * len(RANGE_800_900_K)
+    assert [p for _, p in tps] == [1e5] * len(RANGE_800_900_K)
     np.testing.assert_allclose([t for t, _ in tps], RANGE_800_900_K, rtol=1e-6)
 
 
@@ -380,17 +436,17 @@ def test_conditions_length_two_p_is_a_range():
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=[1, 100])
     tps = _condition_tps(adapter)
     assert [t for t, _ in tps] == [1000.0] * 3
-    np.testing.assert_allclose([p for _, p in tps], [1.0, 10.0, 100.0], rtol=1e-9)
+    np.testing.assert_allclose([p for _, p in tps], [1e5, 1e6, 1e7], rtol=1e-9)
 
 
 def test_conditions_long_lists_are_explicit_values():
     """A T or P list longer than two is honoured value by value, in the given order."""
     temperatures = [1200, 800, 1000, 900, 1100]
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=temperatures, P=1)
-    assert _condition_tps(adapter) == [(float(t), 1.0) for t in temperatures]
+    assert _condition_tps(adapter) == [(float(t), 1e5) for t in temperatures]
     pressures = [5, 1, 20, 2, 10]
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=pressures)
-    np.testing.assert_allclose([p for _, p in _condition_tps(adapter)], pressures, rtol=1e-9)
+    np.testing.assert_allclose([p for _, p in _condition_tps(adapter)], [p * 1e5 for p in pressures], rtol=1e-9)
     assert [t for t, _ in _condition_tps(adapter)] == [1000.0] * 5
 
 
@@ -399,7 +455,7 @@ def test_conditions_cross_product_of_t_range_and_p_values():
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[800, 900], P=[1, 5, 10])
     tps = _condition_tps(adapter)
     assert len(tps) == len(RANGE_800_900_K) * 3
-    expected = [(t, p) for t in RANGE_800_900_K for p in (1.0, 5.0, 10.0)]
+    expected = [(t, p) for t in RANGE_800_900_K for p in (1e5, 5e5, 1e6)]
     np.testing.assert_allclose(tps, expected, rtol=1e-6)
 
 
