@@ -207,19 +207,20 @@ class RMGConstantTP(SimulateAdapter):
             t_vals = get_values_within_range(value_range=reactor['T'],
                                              num=self.t3['options']['num_sa_per_temperature_range'])
             p_vals = v_vals = None
-            if 'P' in reactor.keys():
+            if reactor.get('P') is not None:
                 p_vals = get_values_within_range(value_range=reactor['P'],
                                                  num=self.t3['options']['num_sa_per_pressure_range'],
                                                  use_log_scale=True)
-            elif 'V' in reactor.keys():
+            elif reactor.get('V') is not None:
                 v_vals = get_values_within_range(value_range=reactor['V'],
                                                  num=self.t3['options']['num_sa_per_volume_range'])
             for t_val in t_vals:
-                for param in p_vals if ranged_p else v_vals:
+                # A liquid reactor may have neither P nor V, it still needs one condition per temperature.
+                for param in p_vals or v_vals or [None]:
                     for species_list in species_lists:
                         new_reactor = {k: v for k, v in reactor.items() if k not in ['T', 'P', 'V']}
                         new_reactor['T'] = t_val
-                        new_reactor['P' if ranged_p else 'V'] = param
+                        new_reactor['P' if p_vals else 'V'] = param
                         new_reactor['species_list'] = species_list
                         mod_rmg['reactors'].append(new_reactor)
 

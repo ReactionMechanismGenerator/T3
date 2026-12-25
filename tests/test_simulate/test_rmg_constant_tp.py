@@ -13,6 +13,7 @@ subprocesses.
 """
 
 import os
+import re
 import shutil
 from unittest import mock
 
@@ -20,9 +21,12 @@ import numpy as np
 import pytest
 import yaml
 
+from arc.common import read_yaml_file
+
+from t3.common import EXAMPLES_BASE_PATH
 from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, get_chem_to_rmg_rxn_index_map,
                         sa_dict_to_yaml, sa_dict_from_yaml, save_yaml_file)
-from t3.schema import RMGReactor, RMGSpecies, T3Options
+from t3.schema import InputBase, RMGReactor, RMGSpecies, T3Options
 from tests.common import run_minimal
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.rmg_constant_tp import RMGConstantTP
@@ -586,7 +590,7 @@ def test_generate_reactors_with_ranged_temperature_and_pressure():
 
 
 O2, N2, FUEL = ('O2', 0.2), ('N2', 0.4), ('fuel', (0.1, 0.3))
-GAS = 'gas batch constant T P'
+GAS, LIQUID = 'gas batch constant T P', 'liquid batch constant T V'
 
 
 def _sort_conditions(conditions):
@@ -627,6 +631,27 @@ def _expected(*conditions):
                  _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
                              for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
                  id='N2-fixed_species_before_ranged_combinations'),
+    pytest.param([O2, N2], [{'type': GAS, 'T': [800, 1200], 'P': 1}], None,
+                 _expected(*[(t, 1, None, {'O2': 0.2, 'N2': 0.4}) for t in (800, 1000, 1200)]),
+                 id='N3-ranged_T_single_P'),
+    pytest.param([O2, FUEL, N2], [{'type': GAS, 'T': [800, 1200], 'P': 1}], None,
+                 _expected(*[(t, 1, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                             for t in (800, 1000, 1200) for x in (0.1, 0.2, 0.3)]),
+                 id='N4-ranged_T_single_P_ranged_species'),
+    pytest.param([O2, N2], [{'type': LIQUID, 'T': [293, 393]}], None,
+                 _expected(*[(t, None, None, {'O2': 0.2, 'N2': 0.4}) for t in (293, 343, 393)]),
+                 id='N5-liquid_ranged_T_without_V'),
+    pytest.param([O2, N2], [{'type': LIQUID, 'T': [293, 393], 'V': 1}], None,
+                 _expected(*[(t, None, 1, {'O2': 0.2, 'N2': 0.4}) for t in (293, 343, 393)]),
+                 id='N6-liquid_ranged_T_single_V'),
+    pytest.param([O2, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}, {'type': LIQUID, 'T': 300}], None,
+                 _expected((1000, 1, None, {'O2': 0.2, 'N2': 0.4}),
+                           (1000, 10, None, {'O2': 0.2, 'N2': 0.4}),
+                           (300, None, None, {'O2': 0.2, 'N2': 0.4})),
+                 id='N7-gas_ranged_P_and_liquid'),
+    pytest.param([O2, N2], [{'type': LIQUID, 'T': 300, 'V': [1, 2]}], None,
+                 _expected(*[(300, None, v, {'O2': 0.2, 'N2': 0.4}) for v in (1, 1.5, 2)]),
+                 id='N8-liquid_ranged_V'),
 ])
 def test_generate_reactors_uses_each_entry_own_values(species, reactors, options, expected):
     """Each condition should have the amounts, and the P or V if any, of its own input entry."""
@@ -655,6 +680,28 @@ def test_generate_reactors_uses_each_entry_own_values(species, reactors, options
 def test_generate_reactors_keeps_supported_ranges(species, reactors, options, expected):
     """Inputs that were already expanded correctly should keep their conditions."""
     assert _expand_ranges(species, reactors, options) == expected
+
+
+def test_liquid_phase_example_writes_one_reactor_per_temperature(tmp_path):
+    """The liquid phase example (a T range, no V) should give an RMG input file with three liquid reactors."""
+    input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'liquid_phase', 'input.yml'))
+    schema = InputBase(**input_dict).model_dump()
+    sa_input_path = tmp_path / 'SA' / 'input.py'
+    adapter = RMGConstantTP(t3=schema['t3'],
+                            rmg=schema['rmg'],
+                            paths={'SA': str(tmp_path / 'SA'), 'SA input': str(sa_input_path)},
+                            logger=mock.Mock(),
+                            observable_list=['OHCH2OO', 'cyanoisopropylOO'],
+                            )
+    amounts = {'AIBN': 4.9e-06, 'MeOH': 0.0124, 'water': 0.0278, 'O2': 2.73e-07, 'N2': 4.819e-07}
+    assert _get_conditions(adapter.generate_rmg_reactors_for_simulation()['reactors']) \
+        == _expected(*[(t, None, None, amounts) for t in (293, 343, 393)])
+    content = sa_input_path.read_text()
+    assert content.count('liquidReactor(') == 3
+    assert 'simpleReactor(' not in content
+    assert re.findall(r"temperature=\((.+), 'K'\)", content) == ['293.0', '343.0', '393.0']
+    for label, amount in amounts.items():
+        assert content.count(f"'{label}': ({amount}, 'mol/cm^3'),") == 3
 
 
 # ===========================================================================
