@@ -359,9 +359,11 @@ class CanteraIDT(SimulateAdapter):
         refused = sum(detection.refusal is not None for detection in detections.values())
         if refused and refused / len(detections) > self.max_idt_refusal_fraction:
             listed = f' The refused points are listed in {refused_points_path}.' if refused_points_path else ''
-            raise RuntimeError(f'No ignition was detected at {refused} of {len(detections)} IDT working points, above '
-                               f'the limit of {self.max_idt_refusal_fraction} set by '
-                               f'sensitivity.max_idt_refusal_fraction.{listed}')
+            message = (f'No ignition was detected at {refused} of {len(detections)} IDT working points, above the limit '
+                       f'of {self.max_idt_refusal_fraction} set by sensitivity.max_idt_refusal_fraction.{listed}')
+            # The error stops T3, so t3.log has to say why before it is raised.
+            (self.logger or py_logger).error(message)
+            raise RuntimeError(message)
 
     def detect_idt_for_all_reactors(self,
                                     save_fig: bool = True,

@@ -1884,6 +1884,18 @@ def test_refusal_limit_below_the_share_fails_after_the_list_is_written():
     assert not os.path.exists(path)
 
 
+def test_a_run_stopped_by_the_refusal_limit_says_so_in_the_log():
+    """The error that stops the run is in ``t3.log`` too, once: both counts and the path of the list."""
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.3)
+    adapter.logger.verbose = 20
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value}']
+    assert '2 of 5' in errors[0] and path in errors[0]
+
+
 def test_refusal_limit_equal_to_the_share_passes():
     """The limit is the largest share that is accepted: one refused point of two at a limit of 0.5 does not fail."""
     adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0.5)
