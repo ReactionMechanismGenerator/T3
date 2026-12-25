@@ -714,17 +714,25 @@ class T3:
 
             restart_rmg = False
 
-        if additional_calcs_required:
+        # A restart may begin at the final RMG run itself, the main T3 loop then had no iteration to do.
+        restarted_at_final_run = iteration_start == max_t3_iterations + 1
+        if additional_calcs_required or restarted_at_final_run and (run_rmg_at_start or restart_rmg):
             # The main T3 loop terminated, but the latest calculations were not included in the model.
             # Run RMG for the last time.
-            self.iteration += 1
+            self.iteration = iteration_start if restarted_at_final_run else self.iteration + 1
             self.logger.info(f'\n\n\nT3 iteration {self.iteration} (just generating a model using RMG):\n'
                              f'------------------------------------------------------\n')
             self.set_paths()
             exceptions_before = self.rmg_exceptions_counter
-            self.run_rmg(restart_rmg=False)
+            # After a loop that did run, restart_rmg may still be set for the iteration that T3 restarted from.
+            self.run_rmg(restart_rmg=restarted_at_final_run and restart_rmg)
             self._check_stopped_rmg_left_a_model(exceptions_before=exceptions_before)
             self._generate_flux_diagrams()
+        elif restarted_at_final_run:
+            # The final RMG run has ended, but it may have stopped at its wall time without a model.
+            self.iteration = iteration_start
+            self.set_paths()
+            self._check_stopped_rmg_left_a_model(exceptions_before=self.rmg_exceptions_counter)
 
     def set_paths(self,
                   iteration: int | None = None,

@@ -2271,6 +2271,118 @@ def test_a_stop_without_a_model_in_the_final_rmg_run_ends_t3(minimal_project_dir
     assert error.rmg_folder.endswith(os.path.join('iteration_2', 'RMG'))
 
 
+def _build_t3_with_rmg_folders(project_directory: str,
+                               folders: dict[int, tuple[str | None, bool]],
+                               ) -> tuple[T3, list]:
+    """
+    Build a T3 object of one iteration, so that the final RMG run is iteration 2, on existing iteration folders.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        folders (dict): For each iteration, the text of ``RMG.log`` (``None`` for no log) and whether a model is there.
+
+    Returns:
+        tuple[T3, list]: The T3 object, and the ``(iteration, restart_rmg)`` of each call of ``run_rmg()``, which is
+                         a stand-in that leaves a completed run with a model.
+    """
+    t3 = _build_t3_for_one_iteration(project_directory)
+    for iteration, (log, model) in folders.items():
+        t3.set_paths(iteration=iteration)
+        if log is None:
+            os.makedirs(t3.paths['RMG'])
+        else:
+            _write_rmg_output(t3, log=log, model=model)
+    t3.set_paths(iteration=1)
+    calls = []
+
+    def fake_run_rmg(restart_rmg):
+        calls.append((t3.iteration, restart_rmg))
+        _write_rmg_output(t3, log=RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, model=True)
+
+    t3.run_rmg = fake_run_rmg
+    return t3, calls
+
+
+COMPLETED_RMG_RUN = (RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, True)
+
+
+def test_restart_on_a_final_rmg_run_stopped_without_a_model_ends_t3(minimal_project_directory, monkeypatch):
+    """A restart finds that the final RMG run stopped at its wall time without a model: T3 ends with the typed error."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory,
+                                           {1: COMPLETED_RMG_RUN, 2: (RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK, False)})
+    error, log = _execute(t3, monkeypatch)
+    assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
+    assert error.rmg_folder.endswith(os.path.join('iteration_2', 'RMG'))
+    assert calls == []
+    _assert_logged_before_the_footer(error, log)
+
+
+@pytest.mark.parametrize('rmg_log, restart_rmg', [(RMG_LOG_KILLED_AFTER_A_SAVE, True), (None, False)],
+                         ids=['killed', 'no log'])
+def test_restart_does_the_final_rmg_run(minimal_project_directory, monkeypatch, rmg_log, restart_rmg):
+    """A final RMG run that was killed is restarted, and one that never began is started."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN, 2: (rmg_log, False)})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == [(2, restart_rmg)]
+    assert t3.simulate_calls == []
+
+
+@pytest.mark.parametrize('rmg_log', [RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK],
+                         ids=['completed', 'wall-time stop'])
+def test_restart_leaves_an_ended_final_rmg_run_alone(minimal_project_directory, monkeypatch, rmg_log):
+    """A final RMG run that ended and left its model is not run again."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN, 2: (rmg_log, True)})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == []
+    assert t3.iteration == 2
+
+
+def test_restart_of_arc_in_the_last_iteration_is_followed_by_the_final_rmg_run(minimal_project_directory, monkeypatch):
+    """If the restart finishes ARC of the last iteration, the new calculations still get into a model."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    t3.check_arc_status = lambda: (True, False)
+    t3.run_arc = t3.process_arc_run = lambda **kwargs: None
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == [(2, False)]
+
+
+def test_restart_starts_no_rmg_beyond_the_final_run(minimal_project_directory, monkeypatch):
+    """A folder beyond the final run, left from a larger ``max_T3_iterations``, starts nothing."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN, 3: (None, False)})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == []
+
+
+def test_the_final_run_after_a_restarted_iteration_is_not_a_restart(minimal_project_directory, monkeypatch):
+    """The restart of RMG in the last iteration is not carried over to the final run, also if the time is over."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: (RMG_LOG_KILLED_AFTER_A_SAVE, False)})
+    t3.determine_species_and_reactions_to_calculate = lambda: True
+    t3.check_overtime = lambda: True
+    t3.run_arc = t3.process_arc_run = lambda **kwargs: None
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == [(1, True), (2, False)]
+
+
+def test_restart_of_a_killed_final_rmg_run_starts_a_process(minimal_project_directory, tmp_path, monkeypatch):
+    """The restarted final run goes through T3's own runner, and leaves its model."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory,
+                                       {1: COMPLETED_RMG_RUN, 2: (RMG_LOG_KILLED_AFTER_A_SAVE, False)})
+    del t3.run_rmg  # The real method again.
+    spawned = _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, model=True,
+                                command='true')
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert len(spawned) == 1
+    assert os.path.isfile(os.path.join(minimal_project_directory, 'iteration_2', 'RMG', 'cantera_from_ck',
+                                       'chem_annotated.yaml'))
+    assert log.count('T3 iteration 2 (just generating a model using RMG):') == 1
+
+
 @pytest.mark.parametrize('stop', ['T3 timeout', 'RMG wall time', 'RMG wall time, restart'])
 def test_a_stopped_rmg_run_with_a_model_goes_on(minimal_project_directory, tmp_path, monkeypatch, stop):
     """If the stopped run did leave its model, T3 goes on with it."""
