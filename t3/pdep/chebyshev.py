@@ -179,7 +179,8 @@ def parse_arkane_rate_tables(output_path: str) -> list:
         list: The :class:`RateTable` entries, in file order.
 
     Raises:
-        ValueError: If a table is truncated or a row does not match its header.
+        ValueError: If a table is truncated, a row does not match its header, or a table has no
+                    temperature row or no pressure column.
     """
     with open(output_path, 'r') as f:
         lines = f.read().splitlines()
@@ -204,6 +205,9 @@ def parse_arkane_rate_tables(output_path: str) -> list:
             i += 1
         if i >= len(lines):
             raise ValueError(f"Truncated k(T,P) table in '{output_path}': no closing rule.")
+        if not temperatures or not pressures:
+            raise ValueError(f"Empty k(T,P) table in '{output_path}': {len(temperatures)} temperature "
+                             f"row(s) and {len(pressures)} pressure column(s).")
         i += 1
         following = next((line for line in lines[i:] if line.strip()), '')
         tables.append(RateTable(temperatures=tuple(temperatures), pressures=pressures,
@@ -242,6 +246,9 @@ def measure_fit_agreement(output_path: str, reactions) -> list:
         if reaction.kinetics_type != 'Chebyshev':
             continue
         fit = ChebyshevFit.from_kinetics_params(reaction.kinetics_params)
+        if not any(row and table.pressures for _, row in zip(table.temperatures, table.rates)):
+            raise ValueError(f"Reaction #{index} in '{output_path}': no ME table rate to compare its "
+                             f"Chebyshev fit with.")
         worst = (-1.0, None, None)
         for temperature, row in zip(table.temperatures, table.rates):
             for pressure, rate in zip(table.pressures, row):
