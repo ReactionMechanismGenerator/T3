@@ -798,11 +798,11 @@ def test_label_shared_by_isomers_is_ambiguous(tmp_path):
         print(f'species without an error: {label}')
 
 
-def test_experimental_smiles_takes_the_first_of_two_equal_names(tmp_path):
-    """The composition map by SMILES takes the first model species whose name without the index is the SMILES."""
+def test_experimental_smiles_is_not_mapped_by_a_model_name_equal_to_it(tmp_path):
+    """A SMILES that no input species has is not mapped, though two model species have its text as their name."""
     adapter = _shared_name_adapter(tmp_path, species=[])
     composition = [SimpleNamespace(smiles='CC=O', mole_fraction=1.0)]
-    assert adapter._map_experimental_composition(composition) == ({'CC=O(5)': 1.0}, None)
+    assert adapter._map_experimental_composition(composition) == (None, 'CC=O')
 
 
 def test_experimental_smiles_reports_an_ambiguous_label():
@@ -860,14 +860,16 @@ def _compare_target(adapter: CanteraIDT, tmp_path, target: str) -> dict:
 
 def test_absent_ignition_target_is_a_typed_refusal(tmp_path):
     """An ignition target that matches no species refuses its point and names the target."""
-    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'OH*')
+    adapter = _shared_name_adapter(tmp_path, species=[{'label': 'CC=O(5)', 'smiles': 'CC=O'}])
+    result = _compare_target(adapter, tmp_path, 'OH*')
     assert result['refusals_by_reason'] == {'target species absent': 1}
     assert "'OH*'" in result['points'][0]['refusal']['detail']
 
 
 def test_ambiguous_ignition_target_is_a_typed_refusal(tmp_path):
     """An ignition target that matches two species refuses its point and names both."""
-    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'CH')
+    adapter = _shared_name_adapter(tmp_path, species=[{'label': 'CC=O(5)', 'smiles': 'CC=O'}])
+    result = _compare_target(adapter, tmp_path, 'CH')
     assert result['refusals_by_reason'] == {'ambiguous species': 1}
     assert "'CH(7)', 'CH(8)'" in result['points'][0]['refusal']['detail']
 

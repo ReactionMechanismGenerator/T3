@@ -189,6 +189,7 @@ class CanteraIDT(SimulateAdapter):
         self.species_names_without_indices: list[str] = list()
         self.idt_sa_dict: dict = dict()
         self.experimental_smiles_lookup: dict[str, str | None] = dict()
+        self.experimental_smiles_advice: dict[str, str] = dict()  # What to do about a SMILES that is not mapped.
         # The detection of every point of the nominal run (simulate()), keyed by (r, φ, P, T).
         self.detections: dict[tuple, Detection] = dict()
 
@@ -1086,7 +1087,7 @@ class CanteraIDT(SimulateAdapter):
                 self.experimental_smiles_lookup[entry.smiles] = None
                 return None, entry.smiles
 
-            cantera_label = None
+            cantera_label, absent_label = None, None
             for species_dict in self.rmg.get('species', []):
                 descriptor = next((key for key in ('smiles', 'inchi', 'adjlist') if species_dict.get(key)), None)
                 if descriptor is None:
@@ -1102,14 +1103,14 @@ class CanteraIDT(SimulateAdapter):
                     cantera_label = self.get_cantera_species_label(species_dict['label'])
                     if cantera_label is not None:
                         break
+                    absent_label = species_dict['label']
 
             if cantera_label is None:
-                cantera_label = next(
-                    (species.name for species in self.model.species()
-                     if remove_numeric_parentheses(species.name) == entry.smiles),
-                    None,
-                )
-            if cantera_label is None:
+                self.experimental_smiles_advice[entry.smiles] = (
+                    ' No species of the T3 input has this structure. Add it to the species of the T3 input.'
+                    if absent_label is None else
+                    f' The T3 input gives this structure the label {absent_label!r}, but the model has no species of '
+                    f'that label.')
                 self.experimental_smiles_lookup[entry.smiles] = None
                 return None, entry.smiles
             self.experimental_smiles_lookup[entry.smiles] = cantera_label
@@ -1275,7 +1276,8 @@ class CanteraIDT(SimulateAdapter):
                 reason = ExperimentalIDTRefusalReason.unmappable_species.value
                 comparison['refusal'] = {
                     'reason': reason,
-                    'detail': f'Could not map SMILES {unmapped_smiles!r} to a model species.',
+                    'detail': f'Could not map SMILES {unmapped_smiles!r} to a model species.'
+                              f'{self.experimental_smiles_advice.get(unmapped_smiles, "")}',
                 }
                 refusals[reason] = refusals.get(reason, 0) + 1
                 comparisons.append(comparison)
