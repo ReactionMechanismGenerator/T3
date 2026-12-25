@@ -142,7 +142,8 @@ def test_real_run_pes_loop_wires_the_real_arc_qm_runner_across_rounds(tmp_path, 
     write_hybrid_calls = []
 
     def _fake_capture_ts_artifacts(*, join_records, arc_project_directory, capture_dir, networks,
-                                   sensitivity_by_ts, sensitivity_aggregation):
+                                   sensitivity_by_ts, sensitivity_aggregation, selection_basis=None):
+        assert selection_basis is None, 'this run has no selection, so its evidence must justify it'
         # Defect 1: the real capture_ts_artifacts refuses (via its verify_capture self-check) any
         # captured artifact whose join record carries no finite sensitivity evidence -- so even
         # this double must insist the runner actually passed it, keyed and finite, or the pairing

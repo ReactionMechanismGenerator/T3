@@ -42,7 +42,7 @@ from arc.level import Level, assign_frequency_scale_factor
 from arc.main import ARC
 from arc.statmech.arkane import get_arkane_model_chemistry
 
-from t3.pdep.capture import (CAPTURE_MANIFEST_FILE_NAME,
+from t3.pdep.capture import (CAPTURE_MANIFEST_FILE_NAME, SELECTION_BASIS_REQUESTED,
                              SENSITIVITY_AGGREGATION_ALL_DIRECTIONS_MAX_ABS,
                              capture_ts_artifacts, verify_capture)
 from t3.pdep.discovery import ARTIFACT_STATUS_USABLE
@@ -424,7 +424,8 @@ def arc_qm_runner(candidates: tuple, paths: RoundPaths, config: PESLoopConfig,
 
     Raises:
         ValueError: If any candidate that would be queued carries no sensitivity evidence
-                   (``QMCandidate.coefficient``/``delta_ln_k`` is ``None``) -- refused BEFORE ARC
+                   (``QMCandidate.coefficient``/``delta_ln_k`` is ``None``; under a
+                   ``config.selection``, if only one of the two is) -- refused BEFORE ARC
                    runs, because ``capture_ts_artifacts`` would refuse the artifact AFTER the QM
                    spend; anything ``capture_ts_artifacts`` itself raises; anything the hybrid
                    write raises.
@@ -453,10 +454,13 @@ def arc_qm_runner(candidates: tuple, paths: RoundPaths, config: PESLoopConfig,
     # chance. run_pes_loop stamps this evidence from the round's own master-equation SA
     # (t3.pdep.pes_sa via t3.pdep.pes_rounds.attach_sensitivity_evidence); a caller driving this
     # function directly must supply QMCandidate.coefficient/delta_ln_k itself. Refused here rather
-    # than defaulted: no rate-determining parameter may ever be invented.
+    # than defaulted: no rate-determining parameter may ever be invented. Under a ``selection`` the
+    # request is the justification, so a candidate may have no evidence at all (TSJoinRecord, below,
+    # still refuses half of it).
+    requested = config.selection is not None
     missing_evidence = sorted(candidate.ts_label for candidate in queued_candidates
                               if candidate.coefficient is None or candidate.delta_ln_k is None)
-    if missing_evidence:
+    if missing_evidence and not requested:
         raise ValueError(
             f'Refusing to queue transition state(s) {missing_evidence} of network {network_id!r}: '
             f'they carry no sensitivity evidence (QMCandidate.coefficient/delta_ln_k is None). '
@@ -474,7 +478,7 @@ def arc_qm_runner(candidates: tuple, paths: RoundPaths, config: PESLoopConfig,
             path_reaction_labels=(candidate.path_reaction.label,) if candidate.path_reaction is not None else (),
             # The sensitivity evidence that justified selecting this transition state, frozen onto
             # the join record at queue time exactly as t3.main.T3.queue_pdep_transition_states
-            # freezes it -- the guaranteed-present-by-now evidence the refusal above enforced.
+            # freezes it -- present by now, by the refusal above, unless the request selected it.
             coefficient=candidate.coefficient,
             delta_ln_k=candidate.delta_ln_k,
         )
@@ -523,6 +527,7 @@ def arc_qm_runner(candidates: tuple, paths: RoundPaths, config: PESLoopConfig,
             # NOT T3's in-run observable-gated convention -- mark the manifest so the two can
             # never be silently compared on the shared coefficient/delta_ln_k field names.
             sensitivity_aggregation=SENSITIVITY_AGGREGATION_ALL_DIRECTIONS_MAX_ABS,
+            **({'selection_basis': SELECTION_BASIS_REQUESTED} if requested else {}),
         )
     else:
         # Defect-2 fix: a round with nothing to queue (every candidate satisfied by adoption, or

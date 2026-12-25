@@ -1359,14 +1359,16 @@ class PESQMSection(LevelOfTheoryMixin, PESStrictSection):
     # BEFORE any QM runs -- a flat energy window over the E0 surface, the barrier's provenance, and
     # RMG's own RateUncertainty variance -- so it reaches the low bimolecular entrance channels whose
     # sensitivity is a structural zero the 'sensitive' screen cannot measure (see t3.pdep.distrust).
-    scope: Literal['all', 'sensitive', 'distrust'] = 'sensitive'
+    # 'all' is another spelling of ``selection: all``: no ranking and no floor. ``None`` is what
+    # PESLoopConfig sets beside a ``selection`` list, which replaces the scope.
+    scope: Literal['all', 'sensitive', 'distrust'] | None = 'sensitive'
     max_transition_states_per_round: Annotated[int, Field(gt=0, strict=True)] = 10
     # The smallest measured ln(k) response that justifies spending QM on a transition state,
     # mirroring T3's in-run ``t3.sensitivity.pdep_min_delta_ln_k`` (same default, same bounds).
-    # Applies under the 'sensitive' and 'all' scopes: 'sensitive' ranks and 'all' does not, but
-    # neither may queue a transition state whose measured leverage is below this floor -- its capture
-    # manifest would then record a coefficient that never justified anything. The 'distrust' scope
-    # does not gate on it (its whole point is that a structural-zero sensitivity is meaningless).
+    # Applies under the 'sensitive' scope only: it may not queue a transition state whose measured
+    # leverage is below this floor -- its capture manifest would then record a coefficient that never
+    # justified anything. The 'distrust' scope does not gate on it (its whole point is that a
+    # structural-zero sensitivity is meaningless), and under a ``selection`` the request decides.
     min_delta_ln_k: Annotated[float, Field(gt=0, lt=1)] = 1e-3
     # The flat energy window half-width (kJ/mol) for the 'distrust' scope: a saddle more than this
     # above the lowest saddle on the surface carries negligible flux and is declined. Unused under
@@ -1381,6 +1383,7 @@ class PESTerminationSection(PESStrictSection):
     # strict=True because bool is a subclass of int: without it, `max_rounds: true` in a YAML
     # input validates happily as 1 and silently caps the loop at a single round.
     max_rounds: Annotated[int, Field(gt=0, strict=True)] = 5
+    # With False, a transition state that failed is asked for again each round, up to max_rounds.
     stop_when_no_new_ts: bool = True
 
 
@@ -1391,14 +1394,51 @@ class PESReuseSection(PESStrictSection):
     from_t3_projects: list[str] = Field(default_factory=list)
 
 
+class PESSelectionSection(PESStrictSection):
+    """
+    A class for validating a ``selection`` list: the labels of the transition states and wells to
+    compute, spelled as in the ``network`` file (``None`` means ``pes.network``).
+    """
+    transition_states: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    wells: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    network: Annotated[str, Field(min_length=1)] | None = None
+
+    @model_validator(mode='after')
+    def check_entries(self):
+        """Refuse a selection of nothing, and count a repeated label once."""
+        self.transition_states = list(dict.fromkeys(self.transition_states))
+        self.wells = list(dict.fromkeys(self.wells))
+        if not self.transition_states and not self.wells:
+            raise ValueError("The PES 'selection' names no entry: give 'transition_states', 'wells' "
+                             "or both, or write 'selection: all'.")
+        return self
+
+
 class PESLoopConfig(PESStrictSection):
     """
     A class for validating the standalone PES exploration loop's input file.
     """
     pes: PESSection
     qm: PESQMSection = Field(default_factory=PESQMSection)
+    selection: Literal['all'] | PESSelectionSection | None = None
     termination: PESTerminationSection = Field(default_factory=PESTerminationSection)
     reuse: PESReuseSection = Field(default_factory=PESReuseSection)
+
+    @model_validator(mode='after')
+    def check_selection_and_scope(self):
+        """A selection replaces ``qm.scope``, and ``qm.scope: all`` is ``selection: all``."""
+        scope = self.qm.scope if 'scope' in self.qm.model_fields_set else None
+        if self.selection is None:
+            if self.qm.scope is None:
+                raise ValueError("Without a 'selection' the PES loop needs a scope in 'qm.scope'.")
+            self.selection = 'all' if scope == 'all' else None
+            return self
+        own_scope = 'all' if self.selection == 'all' else None
+        if scope not in (None, own_scope):
+            raise ValueError(f"A PES 'selection' replaces the scope, so it cannot be combined with "
+                             f"'qm.scope: {scope}'. Remove one of the two.")
+        self.qm = self.qm.model_copy(update={'scope': own_scope})
+        return self
 
 
 class InputBase(BaseModel):

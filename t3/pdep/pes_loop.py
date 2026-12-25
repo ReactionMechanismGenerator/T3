@@ -51,7 +51,7 @@ file: everything at that boundary flows through ``t3.pdep.parser`` (``ast.parse`
 
 import logging
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -72,6 +72,7 @@ from t3.pdep.pes_rounds import (SKIP_BELOW_FLOOR, SKIP_NO_EVIDENCE, SKIP_OUTSIDE
                                 channel_keys_by_ts_label, hybrid_network_path, round_paths,
                                 split_qm_candidates)
 from t3.pdep.pes_sa import run_round_me_sensitivity
+from t3.pdep.pes_selection import KIND_TS, KIND_WELL, SelectionTracker, resolve_selection
 from t3.schema import PESLoopConfig
 
 _logger = logging.getLogger(__name__)
@@ -113,6 +114,11 @@ _logger = logging.getLogger(__name__)
 # - 'failed'          a round could not explore its network at all -- including a round whose
 #                     expected hybrid network input file was never written by ``qm_runner`` -- never
 #                     papered over as convergence.
+# - 'incomplete'      under a ``selection``: every selected entry was dealt with, and at least one
+#                     has no QM (``PESLoopResult.not_computed`` says which, and why). There,
+#                     'converged' means that every selected entry has QM, and 'max_rounds' that the
+#                     budget ended before every one was offered.
+PES_LOOP_INCOMPLETE = 'incomplete'
 PES_LOOP_CONVERGED = 'converged'
 PES_LOOP_MAX_ROUNDS = 'max_rounds'
 PES_LOOP_NO_CANDIDATES = 'no_candidates'
@@ -157,6 +163,8 @@ class RoundRecord:
             the loop's last one; otherwise one of the ``PES_LOOP_*`` status constants, matching the
             ``PESLoopResult.status`` this round ended the loop with.
         reason (str): Why, for a non-obvious status (chiefly ``'failed'``). ``''`` otherwise.
+        deferred_ts_labels (tuple): The candidates that the cap on this round put off. In the file
+            only under a ``selection``.
     """
     index: int
     network_path: str
@@ -165,6 +173,7 @@ class RoundRecord:
     skipped: tuple
     status: str
     reason: str = ''
+    deferred_ts_labels: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -190,6 +199,8 @@ class PESLoopResult:
             the loop stops.
         qm_artifacts_by_channel (dict): Structural channel key -> originating captured artifact
             path for every channel whose QM artifact is available when the loop stops.
+        not_computed (tuple): Under a ``selection``, one ``t3.pdep.pes_selection.NotComputed`` per
+            selected entry that has no QM. Empty without a selection and after a dry run.
     """
     rounds: tuple
     status: str
@@ -198,6 +209,7 @@ class PESLoopResult:
     final_diagram_path: str | None
     computed_channels: frozenset
     qm_artifacts_by_channel: dict
+    not_computed: tuple = ()
 
 
 def _build_explorer_config(config: PESLoopConfig, project_directory: str,
@@ -227,9 +239,9 @@ def _trim_candidates(candidates: tuple, config: PESLoopConfig, logger) -> tuple:
     stamped by ``t3.pdep.pes_rounds.attach_sensitivity_evidence``), so ``scope == 'sensitive'``
     ranks by that evidence -- descending ``abs(coefficient)``, ties keeping network-file order --
     rather than degrading to file order the way it had to before the loop had an SA of its own.
-    ``scope == 'all'`` keeps the network file's own order. ``scope == 'distrust'`` keeps the order
+    ``scope == 'distrust'`` keeps the order
     already imposed by ``t3.pdep.distrust.select_by_distrust`` (descending distrust), so it must not
-    be re-sorted here. All take the first ``limit``.
+    be re-sorted here. Both take the first ``limit``.
 
     Args:
         candidates (tuple): The ``QMCandidate`` entries to trim, in network-file order (or, for the
@@ -240,7 +252,7 @@ def _trim_candidates(candidates: tuple, config: PESLoopConfig, logger) -> tuple:
 
     Returns:
         tuple: The trimmed candidates -- evidence-ranked for ``scope == 'sensitive'``,
-        distrust-ranked for ``scope == 'distrust'``, network-file order for ``scope == 'all'``.
+        distrust-ranked for ``scope == 'distrust'``.
     """
     limit = config.qm.max_transition_states_per_round
     if config.qm.scope == 'sensitive':
@@ -257,6 +269,37 @@ def _trim_candidates(candidates: tuple, config: PESLoopConfig, logger) -> tuple:
         if logger is not None:
             logger.info(message)
     return candidates[:limit]
+
+
+def _warn(message: str, logger) -> None:
+    """Log a warning to this module's logger and to the T3 ``Logger``, if there is one."""
+    _logger.warning(message)
+    if logger is not None:
+        logger.warning(message)
+
+
+def _stamp_requested(candidates: tuple, config: PESLoopConfig, network_path: str, sa_dir: str,
+                     logger) -> tuple:
+    """
+    Stamp requested candidates with the sensitivity evidence this round has for them.
+
+    The request selected them, not the evidence. So a missing row or a failed sensitivity run is a
+    warning, and the coefficient stays ``None``: it is never invented.
+    """
+    evidence, why = dict(), 'the sensitivity analysis gave no finite row'
+    if candidates:
+        try:
+            evidence = run_round_me_sensitivity(network_path=network_path, sa_dir=sa_dir, logger=logger,
+                                                method=config.pes.method, timeout=config.pes.timeout)
+        except (OSError, ValueError, yaml.YAMLError) as e:
+            why = f'the sensitivity analysis failed: {e}'
+    bare = [candidate.ts_label for candidate in candidates if candidate.ts_label not in evidence]
+    if bare:
+        _warn(f'PES loop: computing {", ".join(bare)} as requested, with no sensitivity coefficient on '
+              f'record ({why}).', logger)
+    pairs = [evidence.get(candidate.ts_label, (None, None)) for candidate in candidates]
+    return tuple(replace(candidate, coefficient=coefficient, delta_ln_k=delta_ln_k)
+                 for candidate, (coefficient, delta_ln_k) in zip(candidates, pairs))
 
 
 def _draw_round_diagram(explored_network_path: str, diagram_path: str, logger) -> str | None:
@@ -303,7 +346,7 @@ def round_record_path(paths: RoundPaths) -> str:
     return os.path.join(paths.root, ROUND_RECORD_FILENAME)
 
 
-def _record_round(rounds: list, record: RoundRecord, paths: RoundPaths, logger) -> None:
+def _record_round(rounds: list, record: RoundRecord, paths: RoundPaths, logger, selected: bool) -> None:
     """
     Append one round's record to the in-memory list AND persist it to the round's directory.
 
@@ -323,12 +366,17 @@ def _record_round(rounds: list, record: RoundRecord, paths: RoundPaths, logger) 
         record (RoundRecord): The record to append and persist.
         paths (RoundPaths): The round's directory layout (the YAML goes to ``paths.root``).
         logger: A T3 ``Logger``, or ``None``.
+        selected (bool): Whether the run has a ``selection``. Only then does the file have the field
+            ``deferred_ts_labels``: without one, it is what it was before selections existed.
     """
     rounds.append(record)
     record_path = round_record_path(paths)
     try:
+        fields = to_json_safe(asdict(record))
+        if not selected:
+            del fields['deferred_ts_labels']
         with open(record_path, 'w') as f:
-            yaml.safe_dump(to_json_safe(asdict(record)), f, sort_keys=False)
+            yaml.safe_dump(fields, f, sort_keys=False)
     except Exception as e:
         message = (f'PES loop: could not write the round {record.index} record to '
                    f'{record_path!r} ({type(e).__name__}): {e}')
@@ -395,7 +443,8 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
 
     Raises:
         ValueError: If ``config.pes`` cannot build a valid ``PDepExplorerConfig`` (e.g. no
-            ``bath_gas``), propagated from ``PDepExplorerConfig.__post_init__``.
+            ``bath_gas``), propagated from ``PDepExplorerConfig.__post_init__``; or, before
+            anything is explored, if ``config.selection`` does not match its labels file.
         FileNotFoundError: If a successfully explored network's own output file cannot be read,
             propagated from ``parse_pdep_network_file``. A round-N ``qm_runner`` that fails to
             write its hybrid network file is NOT this case -- that is caught explicitly and
@@ -499,15 +548,38 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             key = seed_channel_keys[ts_label]
             computed_channels.add(key)
             qm_artifacts_by_channel[key] = artifact_path
-    # Whether round 0 starts with adopted ARTIFACTS to fold (reuse), as opposed to labels merely
-    # marked computed (adopted_ts_labels carries no artifact paths) -- the round-0 fold decision.
+    max_rounds = config.termination.max_rounds
+    cap = config.qm.max_transition_states_per_round
+    tracker = SelectionTracker() if config.selection == 'all' else None
+    if config.selection not in (None, 'all'):
+        own_rounds = os.path.join(os.path.realpath(project_directory), network_id, 'round_')
+        if config.selection.network and os.path.realpath(config.selection.network).startswith(own_rounds):
+            raise ValueError(f'Refusing to read the labels of the PES selection in '
+                             f'{config.selection.network!r}: this run overwrites that file and may '
+                             f'number it anew. Copy it out of the project first.')
+        tracker = SelectionTracker(resolve_selection(config.selection, parse_pdep_network_file(
+            path=config.selection.network or config.pes.network, require_reactions=False)))
+    unoffered = f'not offered: max_rounds ({max_rounds}) x cap ({cap})'
+
     def _result(**kwargs):
+        if tracker is not None and kwargs['status'] != PES_LOOP_DIAGRAM_ONLY:
+            kwargs['not_computed'] = tracker.not_computed(
+                computed_channels, 'not offered: the run failed first'
+                if kwargs['status'] == PES_LOOP_FAILED else unoffered)
         return PESLoopResult(**kwargs, computed_channels=frozenset(computed_channels),
                              qm_artifacts_by_channel=dict(qm_artifacts_by_channel))
 
+    def _selection_outcome() -> tuple:
+        missing = tracker.not_computed(computed_channels, unoffered)
+        status = PES_LOOP_INCOMPLETE if missing else PES_LOOP_CONVERGED
+        if any(entry.reason == unoffered for entry in missing):
+            status = PES_LOOP_MAX_ROUNDS
+        return status, tracker.message(missing)
+
+    # Whether round 0 starts with adopted ARTIFACTS to fold (reuse), as opposed to labels merely
+    # marked computed (adopted_ts_labels carries no artifact paths) -- the round-0 fold decision.
     prior_adopted_artifacts = bool(qm_artifacts_by_channel)
     current_network_path = config.pes.network
-    max_rounds = config.termination.max_rounds
     # Whether the round that ran last folded QM into a hybrid network -- read only by the
     # final-draw pass below, which is reachable only after at least one round ran.
     last_round_made_progress = False
@@ -529,7 +601,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             _record_round(rounds, RoundRecord(index=round_index, network_path=current_network_path,
                                               diagram_path=None, queued_ts_labels=(), skipped=(),
                                               status=PES_LOOP_FAILED, reason=reason),
-                          paths, logger)
+                          paths, logger, tracker is not None)
             return _result(rounds=tuple(rounds), status=PES_LOOP_FAILED, reason=reason,
                                  final_network_path=prior.network_path if prior else None,
                                  final_diagram_path=prior.diagram_path if prior else None)
@@ -552,7 +624,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             _record_round(rounds, RoundRecord(index=round_index, network_path=current_network_path,
                                               diagram_path=None, queued_ts_labels=(), skipped=(),
                                               status=PES_LOOP_FAILED, reason=reason),
-                          paths, logger)
+                          paths, logger, tracker is not None)
             # The same rule as the missing-hybrid branch above: this round failed, but rounds
             # 0..N-1 explored real networks and drew real diagrams, and those remain the best
             # result this run has. Reporting None here throws them away and makes the caller (e.g.
@@ -570,7 +642,27 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
         # freshly explored network -- the only labels this round's file, runner, and hybrid speak.
         keys_by_ts = channel_keys_by_ts_label(network)
         declared_ts_labels = tuple(sorted(network.path_reactions_by_ts()))
-        if declared_ts_labels and not keys_by_ts:
+        computed_ts_labels = frozenset(
+            ts_label for ts_label, key in keys_by_ts.items() if key in computed_channels)
+        split = split_qm_candidates(network, computed_ts_labels)
+        reason = ''
+        if tracker is not None:
+            tracker.observe(network, split.skipped)
+            if round_index == 0 and tracker.everything:
+                kinds = [entry.kind for entry in tracker.entries.values()]
+                _warn(f"PES loop: 'selection: all' (or 'qm.scope: all') asks for {kinds.count(KIND_TS)} "
+                      f"transition state(s) and {kinds.count(KIND_WELL)} well(s) of the explored network. "
+                      f"The sensitivity floor (qm.min_delta_ln_k) does not apply.", logger)
+            absent = tracker.absent() if round_index == 0 else ()
+            if absent:
+                reason = (f'the explored network {explored_network_path!r} does not hold these '
+                          f'selected entries: {"; ".join(str(entry) for entry in absent)}. No QM was run.')
+            split = tracker.choose(split, retry=not config.termination.stop_when_no_new_ts)
+            rounds_needed = -(-len(split.candidates) // cap)
+            if round_index == 0 and rounds_needed > max_rounds:
+                _warn(f'PES loop: the selection needs {rounds_needed} rounds at {cap} transition states '
+                      f'per round, and termination.max_rounds is {max_rounds}.', logger)
+        elif declared_ts_labels and not keys_by_ts:
             # The network declares transition states but NOT ONE of them could be structurally
             # keyed (no parseable structures, or every channel duplicated). The refusal semantics
             # alone are fail-closed but operationally silent: nothing is ever "already computed",
@@ -584,17 +676,15 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                       f'structures, or structurally duplicated channels). QM computed for them '
                       f'could not be carried across rounds, so every round would re-submit the '
                       f'same transition states to ARC; refusing to spend the budget on that.')
+        if reason:
             _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                               diagram_path=diagram_path, queued_ts_labels=(),
-                                              skipped=split_qm_candidates(network, frozenset()).skipped,
+                                              skipped=split.skipped,
                                               status=PES_LOOP_FAILED, reason=reason),
-                          paths, logger)
+                          paths, logger, tracker is not None)
             return _result(rounds=tuple(rounds), status=PES_LOOP_FAILED, reason=reason,
                                  final_network_path=explored_network_path,
                                  final_diagram_path=diagram_path)
-        computed_ts_labels = frozenset(
-            ts_label for ts_label, key in keys_by_ts.items() if key in computed_channels)
-        split = split_qm_candidates(network, computed_ts_labels)
 
         # C2: a round that adopted prior QM at round 0 must not early-return here just because it
         # has no NEW candidates to queue -- every candidate having been satisfied by reuse is the
@@ -603,13 +693,16 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
         # network; only when there is also no qm_runner to do that (no way to write a hybrid at
         # all) does this fall through to the diagram-only return below.
         round0_has_adopted = round_index == 0 and prior_adopted_artifacts
-        if not split.candidates and not round0_has_adopted:
+        # A selection with nothing to queue is a dry run too when there is no qm_runner.
+        if not split.candidates and not round0_has_adopted and (tracker is None or qm_runner is not None):
             status = PES_LOOP_NO_CANDIDATES if round_index == 0 else PES_LOOP_CONVERGED
+            if tracker is not None:
+                status, reason = _selection_outcome()
             _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                               diagram_path=diagram_path, queued_ts_labels=(),
-                                              skipped=split.skipped, status=status),
-                          paths, logger)
-            return _result(rounds=tuple(rounds), status=status, reason='',
+                                              skipped=split.skipped, status=status, reason=reason),
+                          paths, logger, tracker is not None)
+            return _result(rounds=tuple(rounds), status=status, reason=reason,
                                  final_network_path=explored_network_path,
                                  final_diagram_path=diagram_path)
 
@@ -617,21 +710,30 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             # Offered, not queued -- no runner ever runs, so nothing can be dropped, and this is
             # the honest record. No ME SA runs on this path either (there is no QM spend to
             # justify and no capture to evidence), so scope='sensitive' cannot rank here: the
-            # record simply reports the first `limit` candidates in network-file order.
-            offered = split.candidates[:config.qm.max_transition_states_per_round]
+            # record simply reports the first `cap` candidates in network-file order. A selection is
+            # not cut: its record lists every transition state that would be sent.
+            offered = split.candidates[:cap if tracker is None else None]
+            reason = 'no qm_runner configured: explored and drew the diagram only, nothing was computed.'
+            if tracker is not None and not offered:  # the record has no label to show: name the entries
+                reason += f' {_selection_outcome()[1]}'
+            elif tracker is not None:
+                held = '; '.join(f'{entry.label} ({entry.identity}): {entry.reason}' for entry in
+                                 tracker.not_computed(computed_channels, unoffered) if entry.reason != unoffered)
+                reason += (f' Selected and not offered: {held}.' if held else '') + tracker.aside
             _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                               diagram_path=diagram_path,
                                               queued_ts_labels=tuple(candidate.ts_label
                                                                      for candidate in offered),
                                               skipped=split.skipped, status=PES_LOOP_DIAGRAM_ONLY,
-                                              reason='no qm_runner configured: explored and drew the '
-                                                     'diagram only, nothing was computed.'),
-                          paths, logger)
+                                              deferred_ts_labels=tuple(
+                                                  c.ts_label for c in split.candidates[len(offered):]),
+                                              reason=reason),
+                          paths, logger, tracker is not None)
             return _result(rounds=tuple(rounds), status=PES_LOOP_DIAGRAM_ONLY,
                                  reason=rounds[-1].reason, final_network_path=explored_network_path,
                                  final_diagram_path=diagram_path)
 
-        if split.candidates:
+        if tracker is None and split.candidates:
             # Defect-1 fix: every queued transition state must carry REAL sensitivity evidence --
             # capture_ts_artifacts refuses (fail-closed, by design) any captured artifact without
             # it, so a loop with no evidence source could never complete a round that converged
@@ -656,7 +758,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                                                   diagram_path=diagram_path, queued_ts_labels=(),
                                                   skipped=split.skipped, status=PES_LOOP_FAILED,
                                                   reason=reason),
-                              paths, logger)
+                              paths, logger, tracker is not None)
                 return _result(rounds=tuple(rounds), status=PES_LOOP_FAILED, reason=reason,
                                      final_network_path=explored_network_path,
                                      final_diagram_path=diagram_path)
@@ -698,7 +800,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                                                       diagram_path=diagram_path, queued_ts_labels=(),
                                                       skipped=split.skipped, status=PES_LOOP_FAILED,
                                                       reason=reason),
-                                  paths, logger)
+                                  paths, logger, tracker is not None)
                     return _result(rounds=tuple(rounds), status=PES_LOOP_FAILED,
                                          reason=reason,
                                          final_network_path=explored_network_path,
@@ -749,7 +851,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                     _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                                       diagram_path=diagram_path, queued_ts_labels=(),
                                                       skipped=split.skipped, status=status, reason=reason),
-                                  paths, logger)
+                                  paths, logger, tracker is not None)
                     return _result(rounds=tuple(rounds), status=status, reason=reason,
                                          final_network_path=explored_network_path,
                                          final_diagram_path=diagram_path)
@@ -816,12 +918,15 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                 _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                                   diagram_path=diagram_path, queued_ts_labels=(),
                                                   skipped=split.skipped, status=status, reason=reason),
-                              paths, logger)
+                              paths, logger, tracker is not None)
                 return _result(rounds=tuple(rounds), status=status, reason=reason,
                                      final_network_path=explored_network_path,
                                      final_diagram_path=diagram_path)
 
-        candidates = _trim_candidates(split.candidates, config, logger)
+        candidates = _trim_candidates(split.candidates, config, logger) if tracker is None else \
+            _stamp_requested(split.candidates[:cap], config, explored_network_path, paths.sa, logger)
+        taken = {candidate.ts_label for candidate in candidates}
+        deferred = tuple(c.ts_label for c in split.candidates if c.ts_label not in taken)
         # The candidates are OFFERED, not yet queued: the round record's queued_ts_labels comes
         # from qm_runner's own reported queued half (below), never from this list, because
         # build_arc_input can silently drop a candidate the loop offered (N3).
@@ -860,6 +965,8 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             qm_artifacts_by_channel[key] = captured_qm_artifact_path(
                 paths.capture, arc_ts_label(network.network_id, ts_label))
         queued_ts_labels = tuple(actually_queued)
+        if tracker is not None:
+            tracker.record_offer(candidates, queued_ts_labels)
 
         # Important: qm_runner's returned newly_computed excludes adopted TS labels by contract
         # (t3.pdep.pes_qm.arc_qm_runner's converged_ts_labels is what ARC itself converged THIS
@@ -870,15 +977,20 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
         # alone.
         made_progress = bool(newly_computed) or round0_has_adopted
 
-        if config.termination.stop_when_no_new_ts and not made_progress:
+        # A selection does not stop while the cap still holds back an entry that was never offered.
+        if config.termination.stop_when_no_new_ts and not made_progress \
+                and (tracker is None or not deferred):
+            status = PES_LOOP_STALLED
             reason = ('qm_runner returned no newly-converged transition states and '
                      'termination.stop_when_no_new_ts is set: continuing would not make progress.')
+            if tracker is not None:
+                status, reason = _selection_outcome()
             _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                               diagram_path=diagram_path, queued_ts_labels=queued_ts_labels,
-                                              skipped=split.skipped, status=PES_LOOP_STALLED,
-                                              reason=reason),
-                          paths, logger)
-            return _result(rounds=tuple(rounds), status=PES_LOOP_STALLED, reason=reason,
+                                              skipped=split.skipped, status=status,
+                                              reason=reason, deferred_ts_labels=deferred),
+                          paths, logger, tracker is not None)
+            return _result(rounds=tuple(rounds), status=status, reason=reason,
                                  final_network_path=explored_network_path,
                                  final_diagram_path=diagram_path)
 
@@ -896,8 +1008,8 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
         _record_round(rounds, RoundRecord(index=round_index, network_path=explored_network_path,
                                           diagram_path=diagram_path, queued_ts_labels=queued_ts_labels,
                                           skipped=split.skipped, status='continuing',
-                                          reason=no_progress_reason),
-                      paths, logger)
+                                          reason=no_progress_reason, deferred_ts_labels=deferred),
+                      paths, logger, tracker is not None)
 
         # The next round explores the QM-informed surface: a real qm_runner (Task 6) writes this
         # round's hybrid network input file (t3.pdep.hybrid) to hybrid_network_path(paths,
@@ -911,7 +1023,8 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                                 else explored_network_path)
         last_round_made_progress = made_progress
 
-    reason = f'the round budget ({max_rounds}) was exhausted without converging.'
+    status = PES_LOOP_MAX_ROUNDS
+    exhausted = reason = f'the round budget ({max_rounds}) was exhausted without converging.'
     final_network_path = rounds[-1].network_path
     final_diagram_path = rounds[-1].diagram_path
 
@@ -939,6 +1052,9 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
             reason = (f'{reason} The final network and diagram are the QM-informed re-exploration '
                       f'of round {max_rounds - 1}\'s hybrid network {current_network_path!r}, '
                       f'drawn after that round\'s quantum chemistry was folded in.')
+            if tracker is not None:  # under 'all', an entry that first appears here is named too
+                network = parse_pdep_network_file(final_network_path)
+                tracker.observe(network, split_qm_candidates(network, frozenset()).skipped)
         else:
             # Fail OPEN, loudly: the last round's own explored network and diagram remain the best
             # result this run has, and reporting them is truthful -- they simply predate this
@@ -955,6 +1071,11 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                 logger.warning(message)
             reason = f'{reason} {message}'
 
-    return _result(rounds=tuple(rounds), status=PES_LOOP_MAX_ROUNDS, reason=reason,
+    if tracker is not None:
+        status, outcome = _selection_outcome()
+        reason = outcome + reason.removeprefix(exhausted)
+        # The last round was recorded as 'continuing' before the outcome was known: record it again.
+        _record_round(rounds, replace(rounds.pop(), status=status, reason=reason), paths, logger, True)
+    return _result(rounds=tuple(rounds), status=status, reason=reason,
                          final_network_path=final_network_path,
                          final_diagram_path=final_diagram_path)

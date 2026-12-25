@@ -1,0 +1,62 @@
+index: 0
+network_path: <project>/explored_round0.py
+diagram_path: <project>/network0_full_cho2/round_0/pes_diagram.png
+queued_ts_labels:
+- TS7
+skipped:
+- label: reaction4
+  reason: '''reaction4'': family R_Recombination is barrierless -- it has no saddle
+    point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS3
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction2
+  reason: '''reaction2'': family Birad_R_Recombination is barrierless -- it has no
+    saddle point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS5
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction4
+  reason: '''reaction4'': family R_Recombination is barrierless -- it has no saddle
+    point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS8
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction9
+  reason: '''reaction9'': family Birad_R_Recombination is barrierless -- it has no
+    saddle point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS9
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction3
+  reason: '''reaction3'': transition state TS2 sits 92.1 kJ/mol above the lowest saddle
+    on the surface, outside the 30.0 kJ/mol flat energy window; it carries too little
+    reactive flux to justify the QM spend, whatever the (dis)trust in its barrier.'
+  ts_label: TS2
+  classification: outside_energy_window
+  coefficient: -4.0e-05
+  delta_ln_k: 0.33472
+- label: reaction5
+  reason: '''reaction5'': transition state TS4 sits 114.0 kJ/mol above the lowest
+    saddle on the surface, outside the 30.0 kJ/mol flat energy window; it carries
+    too little reactive flux to justify the QM spend, whatever the (dis)trust in its
+    barrier.'
+  ts_label: TS4
+  classification: outside_energy_window
+  coefficient: 3.0e-05
+  delta_ln_k: 0.25104
+- label: reaction3
+  reason: '''reaction3'': transition state TS6 sits 354.1 kJ/mol above the lowest
+    saddle on the surface, outside the 30.0 kJ/mol flat energy window; it carries
+    too little reactive flux to justify the QM spend, whatever the (dis)trust in its
+    barrier.'
+  ts_label: TS6
+  classification: outside_energy_window
+  coefficient: 1.0e-09
+  delta_ln_k: 8.368e-06
+status: continuing
+reason: ''
