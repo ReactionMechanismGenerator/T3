@@ -443,6 +443,8 @@ class T3:
         rmg_reactions (List[T3Reaction]): Entries are RMG reaction objects in the model core for a certain T3 iteration.
         sa_observables (list): Entries are RMG species labels for the SA observables.
         sa_dict (dict): Dictionary with keys of `kinetics`, `thermo`, and `time`.
+        idt_refusal_summaries (Dict[int, str]): What was logged on the IDT working points without a detected ignition,
+                                                keyed by T3 iteration. An iteration without such points has no entry.
     """
 
     def __init__(self,
@@ -458,6 +460,7 @@ class T3:
         qm = qm or {}
         self.sa_dict = None
         self.sa_dict_idt = None
+        self.idt_refusal_summaries = dict()
         self.sa_observables = list()
         self.t0 = datetime.datetime.now()  # initialize the timer as datetime object
 
@@ -573,7 +576,7 @@ class T3:
         If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
         If RMG was stopped before it wrote its model, that error is logged, and raised at the end.
-        The species and reaction summaries are logged in each of these cases.
+        The species, reaction and refused IDT point summaries are logged in each of these cases.
 
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
@@ -589,6 +592,7 @@ class T3:
 
         self.logger.log_species_summary(species_dict=self.species)
         self.logger.log_reactions_summary(reactions_dict=self.reactions)
+        self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
         self.logger.log_footer()
         delete_root_rmg_log(project_directory=self.project_directory)
         if rmg_stop_error is not None:
@@ -680,6 +684,8 @@ class T3:
                                                             global_observables=['IDT'],
                                                             )
                     idt_simulate_adapter.simulate()
+                    if idt_simulate_adapter.refusal_summary is not None:
+                        self.idt_refusal_summaries[self.iteration] = idt_simulate_adapter.refusal_summary
                     self.sa_dict_idt = idt_simulate_adapter.get_sa_coefficients()
                     exp_path = self.t3['sensitivity'].get('experimental_idt_path')
                     if exp_path is not None:

@@ -148,6 +148,16 @@ t3:
                   # A horizon ending between two heat-release stages is not detected and can
                   # report the first stage as the ignition, so set this well above the
                   # longest expected IDT.
+    max_idt_refusal_fraction: 1.0  # optional, from 0 to 1, default: 1, which never fails. The run fails
+                                   # when the share of IDT working points without a detected ignition is
+                                   # above this limit. The share is taken of all IDT working points of one
+                                   # IDT simulation, which is one T3 iteration, not of the whole run.
+                                   # The default is 1 because such points can be the right answer: of 25
+                                   # temperatures from 650 to 1800 K, stoichiometric n-heptane in air at
+                                   # 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s.
+                                   # Figures/idt_refused_points.yaml of the iteration lists each of these
+                                   # points with its condition and reason, also when there is none, and
+                                   # t3.log gives their number after the simulation and at its end.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,
