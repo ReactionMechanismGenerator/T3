@@ -785,6 +785,20 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">idt_sa_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">brute_force</span><span class="w">  </span><span class="c1"># optional, SA method for IDT.</span>
 <span class="w">                                </span><span class="c1"># 'brute_force' (default): perturb each parameter, re-simulate</span>
 <span class="w">                                </span><span class="c1"># 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)</span>
+<span class="w">    </span><span class="nt">idt_sa_top_rop_reactions</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span><span class="w">  </span><span class="c1"># optional, brute-force IDT SA only: perturb, at each working point,</span>
+<span class="w">                                  </span><span class="c1"># only the N reactions with the largest |net rate of progress| at the</span>
+<span class="w">                                  </span><span class="c1"># ignition of the unperturbed run. T3 picks them for each point in each</span>
+<span class="w">                                  </span><span class="c1"># iteration, and re-runs a reaction only at the points that picked it.</span>
+<span class="w">                                  </span><span class="c1"># 0 perturbs no reaction. default: None (all reactions).</span>
+<span class="w">                                  </span><span class="c1"># Must be an integer &gt;= 0 when given; booleans are refused, and so is</span>
+<span class="w">                                  </span><span class="c1"># setting it together with idt_sa_method: adjoint.</span>
+<span class="w">    </span><span class="nt">idt_sa_top_rop_species</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">20</span><span class="w">  </span><span class="c1"># optional, the same for species enthalpies: the N species with the</span>
+<span class="w">                                </span><span class="c1"># largest sum of |net rate of progress| over the reactions that hold</span>
+<span class="w">                                </span><span class="c1"># them as a reactant or a product (a third-body collider does not count).</span>
+<span class="w">                                </span><span class="c1"># 0 perturbs no species. default: None (all species).</span>
+<span class="w">                                </span><span class="c1"># Same restrictions as above.</span>
+<span class="w">                                </span><span class="c1"># With either key set, points that do not ignite in the unperturbed run</span>
+<span class="w">                                </span><span class="c1"># are not re-run, and SA/sa_idt_report.yaml lists what was selected.</span>
 <span class="w">    </span><span class="nt">max_idt</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1.0</span><span class="w">  </span><span class="c1"># optional, integration horizon of every IDT trace (production and both SA</span>
 <span class="w">                  </span><span class="c1"># methods), Units: s, default: 1.0. A point whose trace ends while the</span>
 <span class="w">                  </span><span class="c1"># mixture is still heating is refused with a warning; raise this to resolve it.</span>
