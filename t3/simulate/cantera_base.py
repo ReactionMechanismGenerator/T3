@@ -316,7 +316,7 @@ class CanteraBase(SimulateAdapter):
             T0 (float): Initial temperature in Kelvin.
             P0 (float): Initial pressure in Pascals.
             X0 (dict): Initial mole fractions.
-            V0 (float): Initial volume in m3.
+            V0 (float): Initial specific volume in m^3/kg.
         """
         # assign initial conditions
         if V0 is None:

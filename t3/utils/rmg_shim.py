@@ -16,22 +16,22 @@ class Quantity:
     """
     Minimal shim for RMG Quantity that holds a value already in SI.
 
-    Unlike RMG's Quantity it performs no unit conversion, so it accepts only the SI
-    units its callers use and refuses any other unit rather than mislabel the value.
+    Unlike RMG's Quantity it performs no unit conversion, so it accepts only the one SI
+    unit of the argument it stands for and refuses any other unit rather than mislabel the value.
 
     Args:
         value: The value, already expressed in ``units``.
-        units (str): One of ``'K'``, ``'Pa'`` or ``'s'``.
+        units (str): The units the value was given in.
+        si_unit (str): The one unit accepted, e.g., ``'K'`` for a temperature.
 
     Raises:
-        ValueError: If ``units`` is not one of the accepted SI units.
+        ValueError: If ``units`` is not ``si_unit``.
     """
-    si_units = ('K', 'Pa', 's')
 
-    def __init__(self, value, units=None):
-        if units not in self.si_units:
-            raise ValueError(f'Quantity holds SI values only; got units {units!r}. '
-                             f'Convert the value to one of {", ".join(repr(u) for u in self.si_units)} first.')
+    def __init__(self, value, units, si_unit):
+        if units != si_unit:
+            raise ValueError(f'Quantity performs no unit conversion; got units {units!r}. '
+                             f'Convert the value to {si_unit!r} first.')
         self.value_si = value
         self.units = units
 
@@ -206,10 +206,10 @@ def generate_cantera_conditions(reactor_type_list: list[str],
                     for P0 in P0s:
                         for V0 in V0s:
                             # Create Quantity objects
-                            qt_time = Quantity(reaction_time, r_time_units)
-                            qt_T0 = Quantity(T0, T0_units) if T0 is not None else None
-                            qt_P0 = Quantity(P0, P0_units) if P0 is not None else None
-                            qt_V0 = Quantity(V0, V0_units) if V0 is not None else None
+                            qt_time = Quantity(reaction_time, r_time_units, 's')
+                            qt_T0 = Quantity(T0, T0_units, 'K') if T0 is not None else None
+                            qt_P0 = Quantity(P0, P0_units, 'Pa') if P0 is not None else None
+                            qt_V0 = Quantity(V0, V0_units, 'm^3/kg') if V0 is not None else None
 
                             cond = CanteraCondition(
                                 reactor_type=reactor_type,

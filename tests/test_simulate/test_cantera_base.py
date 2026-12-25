@@ -121,6 +121,18 @@ def test_set_up_seconds_and_kelvin_unchanged():
     assert adapter.model.T == pytest.approx(800.0)
 
 
+@pytest.mark.parametrize('adapter_class', [CanteraConstantTP, CanteraConstantHP, CanteraConstantUV])
+def test_specific_volume_reaches_cantera_as_a_density(adapter_class):
+    """An initial state given by T and a specific volume of 2 m^3/kg is held by Cantera at 0.5 kg/m^3."""
+    adapter = _make_adapter_with_reactor(adapter_class)
+    condition = adapter.conditions[0]
+    adapter.generate_conditions([condition.reactor_type], ([1.0], 's'), [condition.mol_frac],
+                                T0_list=([1000.0], 'K'), V0_list=([2.0], 'm^3/kg'))
+    _initialize_first_condition(adapter)
+    assert adapter.model.T == pytest.approx(1000.0)
+    assert adapter.model.density == pytest.approx(0.5)
+
+
 # ---------------------------------------------------------------------------
 # Inheritance
 # ---------------------------------------------------------------------------
