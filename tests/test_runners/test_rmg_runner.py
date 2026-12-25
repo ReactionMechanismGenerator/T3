@@ -945,6 +945,56 @@ The current model edge has 58151 species and 152674 reactions
 """
 
 
+_RMG_LOG_ENLARGEMENT = """After model enlargement:
+    The model core has {species} species and {reactions} reactions
+    The model edge has 56 species and 78 reactions
+"""
+
+_RMG_LOG_SAVE = """Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:00:10:00
+"""
+
+
+@pytest.mark.parametrize('log, expected', [
+    ('', (None, None)),
+    (_RMG_LOG_HEAD, (None, None)),
+    (_RMG_LOG_HEAD + _RMG_LOG_ENLARGEMENT.format(species=5, reactions=6), (None, None)),
+    (_RMG_LOG_HEAD + _RMG_LOG_ENLARGEMENT.format(species=5, reactions=6) + _RMG_LOG_SAVE
+     + _RMG_LOG_ENLARGEMENT.format(species=7, reactions=8), (5, 6)),
+    (_RMG_LOG_HEAD + _RMG_LOG_ENLARGEMENT.format(species=5, reactions=6)
+     + _RMG_LOG_ENLARGEMENT.format(species=7, reactions=8) + _RMG_LOG_SAVE, (7, 8)),
+    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK, (616, 27494)),
+    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK + _RMG_LOG_SAVE, (616, 27494)),
+    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK + _RMG_LOG_HEAD, (None, None)),
+], ids=['empty', 'no size', 'not saved', 'saved, then enlarged', 'last of two before a save', 'own stop',
+        'own stop, then the final save', 'only in an earlier run'])
+def test_core_size_of_the_last_save(tmp_path, log, expected):
+    """The core size is that of the last finished save of the newest run."""
+    log_path = tmp_path / 'RMG.log'
+    log_path.write_text(log)
+    summary = rmg_runner.read_newest_rmg_run(str(log_path))
+    assert (summary.core_species, summary.core_reactions) == expected
+    assert summary.walltime_stop == rmg_runner.find_rmg_walltime_stop(str(log_path))
+
+
+@pytest.mark.parametrize('command, stopped_by_t3', [('sleep 600', True), ('exit 1', False), ('true', False)])
+def test_rmg_runner_tells_its_timeout_from_a_crash(tmp_path, monkeypatch, command, stopped_by_t3):
+    """The bool is the same for a timeout and a crash; only a timeout fills the record."""
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(rmg_runner, 'local_t3_path', str(tmp_path / '.t3'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda cmd, **kwargs: real_popen(command, **kwargs))
+    record = rmg_runner.RMGTimeoutRecord()
+    exception_raised = rmg_runner.rmg_runner(rmg_input_file_path=str(tmp_path / 'input.py'),
+                                             job_log_path=str(tmp_path / 'job.log'),
+                                             logger=logging.getLogger('test_rmg_runner'),
+                                             rmg_execution_type='incore',
+                                             walltime='00:00:00:01',
+                                             timeout_record=record,
+                                             )
+    assert exception_raised is (command != 'true')
+    assert (record.timeout_s is not None) is stopped_by_t3
+
+
 class TestRMGRunnerLocalResubmission(object):
     """
     Test the local-queue re-submit loop of ``rmg_runner()`` against synthetic ``RMG.log``/``err.txt`` fixtures.

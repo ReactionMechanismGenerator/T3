@@ -106,9 +106,12 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               select_sensitive_wells,
                               )
 from t3.runners.rmg_runner import (ArkaneJobResult,
+                                  RMGLogSummary,
+                                  RMGTimeoutRecord,
                                   RMGWalltimeStop,
                                   find_rmg_walltime_stop,
                                   newest_rmg_run_completed,
+                                  read_newest_rmg_run,
                                   rmg_runner,
                                   run_arkane_job,
                                   )
@@ -174,6 +177,46 @@ class T3WalltimeExceeded(BaseException):
     Derived from ``BaseException`` so that ``except Exception`` handlers between the P-dep SA and
     ``T3.execute()`` do not catch it.
     """
+
+
+RMG_STOP_T3_TIMEOUT = 'T3 timeout'
+RMG_STOP_RMG_WALLTIME = 'RMG wall time'
+
+
+class RMGStoppedWithoutModelError(Exception):
+    """
+    Raised when RMG was stopped before it wrote the Cantera model file that T3 reads.
+
+    Args:
+        stop (str): What stopped RMG, ``RMG_STOP_T3_TIMEOUT`` or ``RMG_STOP_RMG_WALLTIME``.
+        when (str): When it was stopped, for the message, e.g. ``'after 1200 s'``.
+        core_species (Optional[int]): The number of core species at RMG's last save, ``None`` if not known.
+        core_reactions (Optional[int]): The number of core reactions at RMG's last save, ``None`` if not known.
+        rmg_folder (str): The RMG folder of the iteration.
+        model_path (str): The path of the absent model file.
+    """
+
+    def __init__(self,
+                 stop: str,
+                 when: str,
+                 core_species: int | None,
+                 core_reactions: int | None,
+                 rmg_folder: str,
+                 model_path: str,
+                 ):
+        self.stop = stop
+        self.core_species = core_species
+        self.core_reactions = core_reactions
+        self.rmg_folder = rmg_folder
+        self.model_path = model_path
+        core = 'not known' if core_species is None else f'{core_species} species and {core_reactions} reactions'
+        # A restart runs RMG again after T3's timeout, but takes RMG's own stop as final.
+        advice = 'raise max_RMG_walltime' if stop == RMG_STOP_T3_TIMEOUT \
+            else 'raise max_RMG_walltime and move this folder away, so that a restart runs RMG again'
+        super().__init__(f'RMG was stopped by {"T3" if stop == RMG_STOP_T3_TIMEOUT else "its own wall time"} {when} '
+                         f'and wrote no model file ({os.path.basename(model_path)}), so T3 does not go on; '
+                         f'core size at the last save of RMG: {core}; RMG folder: {rmg_folder}; '
+                         f'to get a model, {advice}.')
 
 
 @dataclass(frozen=True)
@@ -526,17 +569,27 @@ class T3:
 
         If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
-        The species and reaction summaries are logged either way.
+        If RMG was stopped before it wrote its model, that error is logged, and raised at the end.
+        The species and reaction summaries are logged in each of these cases.
+
+        Raises:
+            RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
         """
+        rmg_stop_error = None
         try:
             self._execute_iterations()
         except T3WalltimeExceeded:
             self.logger.log_max_time_reached(max_time=self.t3['options']['max_T3_walltime'])
+        except RMGStoppedWithoutModelError as e:
+            self.logger.error(str(e))
+            rmg_stop_error = e
 
         self.logger.log_species_summary(species_dict=self.species)
         self.logger.log_reactions_summary(reactions_dict=self.reactions)
         self.logger.log_footer()
         delete_root_rmg_log(project_directory=self.project_directory)
+        if rmg_stop_error is not None:
+            raise rmg_stop_error
 
     def _execute_iterations(self):
         """
@@ -547,6 +600,7 @@ class T3:
 
         Raises:
             T3WalltimeExceeded: If ``max_T3_walltime`` runs out in the P-dep SA.
+            RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
         """
         iteration_start, run_rmg_at_start, restart_rmg = self.restart()
 
@@ -574,11 +628,14 @@ class T3:
             self.set_paths()
 
             # RMG
+            exceptions_before = self.rmg_exceptions_counter
             if self._should_run_rmg(iteration=self.iteration,
                                     iteration_start=iteration_start,
                                     run_rmg_at_start=run_rmg_at_start,
                                     restart_rmg=restart_rmg):
                 self.run_rmg(restart_rmg=restart_rmg)
+            # Also if RMG did not run now: a restart may have found a run that stopped at its wall time.
+            self._check_stopped_rmg_left_a_model(exceptions_before=exceptions_before)
 
             # SA
             if self.t3['sensitivity'] is not None:
@@ -661,7 +718,9 @@ class T3:
             self.logger.info(f'\n\n\nT3 iteration {self.iteration} (just generating a model using RMG):\n'
                              f'------------------------------------------------------\n')
             self.set_paths()
+            exceptions_before = self.rmg_exceptions_counter
             self.run_rmg(restart_rmg=False)
+            self._check_stopped_rmg_left_a_model(exceptions_before=exceptions_before)
             self._generate_flux_diagrams()
 
     def set_paths(self,
@@ -906,6 +965,43 @@ class T3:
         self.logger.info(f'RMG stopped at its wall time for iteration {iteration}, '
                          f'stop time {walltime_stop.stopped_at.isoformat(sep=" ")} '
                          f'(from {walltime_stop.source}); not restarting RMG.')
+
+    def _check_stopped_rmg_left_a_model(self,
+                                        exceptions_before: int,
+                                        timeout_s: int | None = None,
+                                        ) -> None:
+        """
+        End the run if RMG was stopped, by T3 or at its own wall time, before it wrote its model.
+
+        A run that crashed or that ended normally is not judged here. This end is not counted as an
+        RMG exception.
+
+        Args:
+            exceptions_before (int): The number of RMG exceptions counted before this RMG run.
+            timeout_s (int, optional): The seconds after which T3 stopped RMG, ``None`` if T3 did not stop it.
+
+        Raises:
+            RMGStoppedWithoutModelError: If RMG was stopped and the model file is absent.
+        """
+        if os.path.isfile(self.paths['cantera annotated']):
+            return
+        walltime_stop = self.check_rmg_status().walltime_stop
+        if timeout_s is not None:
+            stop, when = RMG_STOP_T3_TIMEOUT, f'after {timeout_s} s'
+        elif walltime_stop is not None:
+            stop, when = RMG_STOP_RMG_WALLTIME, f'at {walltime_stop.stopped_at.isoformat(sep=" ")}'
+        else:
+            return
+        self.rmg_exceptions_counter = exceptions_before
+        log_path = self.paths['RMG log']
+        newest_run = read_newest_rmg_run(log_path) if os.path.isfile(log_path) else RMGLogSummary()
+        raise RMGStoppedWithoutModelError(stop=stop,
+                                          when=when,
+                                          core_species=newest_run.core_species,
+                                          core_reactions=newest_run.core_reactions,
+                                          rmg_folder=self.paths['RMG'],
+                                          model_path=self.paths['cantera annotated'],
+                                          )
 
     def check_arc_status(self) -> tuple[bool, bool]:
         """
@@ -1839,6 +1935,7 @@ class T3:
 
         Raises:
             Various RMG Exceptions if RMG crushed too many times.
+            RMGStoppedWithoutModelError: If T3's timeout stopped RMG before it wrote its model.
         """
         self.logger.info(f'Running RMG (tolerance = {self.get_current_rmg_tol()}, iteration {self.iteration})...')
 
@@ -1861,6 +1958,7 @@ class T3:
         tic = datetime.datetime.now()
 
         max_rmg_exceptions_allowed = self.t3['options']['max_RMG_exceptions_allowed']
+        timeout_record = RMGTimeoutRecord()
         rmg_exception_encountered = rmg_runner(rmg_input_file_path=self.paths['RMG input'],
                                                job_log_path=self.paths['RMG job log'],
                                                logger=self.logger,
@@ -1872,8 +1970,13 @@ class T3:
                                                rmg_execution_type=self.rmg['rmg_execution_type'],
                                                restart_rmg=restart_rmg,
                                                walltime=self.t3['options']['max_RMG_walltime'],
+                                               timeout_record=timeout_record,
                                                )
         if rmg_exception_encountered:
+            if timeout_record.timeout_s is not None or self.rmg_exceptions_counter >= max_rmg_exceptions_allowed:
+                # A stop without a model has its own end, which comes before the limit on exceptions.
+                self._check_stopped_rmg_left_a_model(exceptions_before=self.rmg_exceptions_counter,
+                                                     timeout_s=timeout_record.timeout_s)
             self.rmg_exceptions_counter += 1
             if self.rmg_exceptions_counter > max_rmg_exceptions_allowed:
                 self.logger.error(f'This is the {get_number_with_ordinal_indicator(self.rmg_exceptions_counter)} '
