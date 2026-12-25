@@ -2242,7 +2242,7 @@ def test_top_rop_at_or_above_all_equals_the_full_run():
     assert sa == full
     assert sorted(integrations) == sorted(full_integrations)
     print(f'N at or above all: {len(integrations)} integrations against {len(full_integrations)} with no key; '
-          f'{report["coefficients"]["reported"]} coefficients, all equal: {sa == full}')
+          f'{report["coefficients"]["reported"]} coefficients, all equal')
 
 
 def test_top_rop_reactions_equal_the_full_run_and_run_only_where_chosen():
@@ -2392,3 +2392,43 @@ def test_top_rop_holds_when_the_ignition_delays_were_set_from_outside(reactions,
     warnings = [message for message in _sa_warnings(caplog) if 'simulates the points again' in message]
     assert len(warnings) == 1
     print(warnings[0])
+
+
+def _real_pool_refusal() -> str | None:
+    """
+    Run one harmless task in a real process pool. Return the refusal when the machine does not permit a pool (a
+    ``PermissionError``), and ``None`` when the task ran. Any other error, a time-out included, is raised.
+    """
+    try:
+        with cf.ProcessPoolExecutor(max_workers=1) as executor:
+            try:
+                executor.submit(os.getpid).result(timeout=120)
+            except TimeoutError:
+                executor.kill_workers()  # Leaving the block waits for the workers, so a hung one would hang the test.
+                raise
+    except PermissionError as e:
+        return repr(e)
+    return None
+
+
+def test_top_rop_through_the_real_process_pool():
+    """
+    Three reactions at 1200 and at 1600 K, no species, with nothing patched: each task and the points it is restricted
+    to are pickled into a worker process, and every coefficient equals that of the full run.
+    """
+    refusal = _real_pool_refusal()
+    if refusal is not None:
+        pytest.skip(f'this machine refuses a process pool: {refusal}')
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=3, species=0, max_sa_workers=2)
+    adapter._get_sa_coefficients_brute_force()
+    # The full run writes to the same paths, so this run's files are read first.
+    sa, report = read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report'])
+    full, _, _ = _full_brute_force()
+    coefficients, full_coefficients = (_coefficients_by_point(d, 'kinetics') for d in (sa, full))
+    assert {T: len(c) for T, c in coefficients.items()} == {1200.0: 3, 1600.0: 3}
+    for T, by_index in coefficients.items():
+        for index, coefficient in by_index.items():
+            print(f'T={T} K, reaction {index}: {coefficient!r} pool run, {full_coefficients[T][index]!r} full run')
+            assert coefficient == full_coefficients[T][index]
+    assert report['coefficients']['reported'] == 6
+    assert report['tasks']['failed'] == 0
