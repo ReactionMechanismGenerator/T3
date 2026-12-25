@@ -12,9 +12,13 @@ available.  All other tests use synthetic CSV/YAML fixtures and mocked
 subprocesses.
 """
 
+import csv
+import importlib.util
 import os
 import re
 import shutil
+import sys
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -23,7 +27,7 @@ import yaml
 
 from arc.common import read_yaml_file
 
-from t3.common import EXAMPLES_BASE_PATH
+from t3.common import EXAMPLES_BASE_PATH, t3_path
 from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, get_chem_to_rmg_rxn_index_map,
                         sa_dict_to_yaml, sa_dict_from_yaml, save_yaml_file)
 from t3.schema import InputBase, RMGReactor, RMGSpecies, T3Options
@@ -63,10 +67,167 @@ def _make_adapter(observable_list=None):
 
 def _mock_simulate(adapter):
     """Simulate what run_rmg_sa_incore does: parse CSV fixtures and write sa_output.yml."""
-    raw = parse_rmg_sa_csvs(os.path.join(adapter.paths['SA'], 'solver'))
+    raw = _load_sa_script().process_sa_csvs(adapter.paths['SA'])
     with open(adapter.sa_output_file, 'w') as f:
         yaml.dump(raw, f, default_flow_style=False)
     _GENERATED_FILES.append(adapter.sa_output_file)
+
+
+def _load_sa_script():
+    """Load the script that runs in the rmg_env, with stand-ins for the RMG modules it imports."""
+    stand_ins = {name: mock.MagicMock() for name in ('rmgpy', 'rmgpy.rmg', 'rmgpy.rmg.main', 'rmgpy.rmg.model',
+                                                     'rmgpy.rmg.settings', 'rmgpy.chemkin')}
+    spec = importlib.util.spec_from_file_location('rmg_incore_sa_under_test',
+                                                  os.path.join(t3_path,'t3', 'runners', 'rmg_incore_sa.py'))
+    script = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(sys.modules, stand_ins):
+        spec.loader.exec_module(script)
+    return script
+
+
+def _write_condition_csvs(output_dir, num_conditions):
+    """
+    Write the RMG SA files of several conditions with two observables each. The conditions differ in the number of
+    time points and in all values, and reaction k23 is only in condition 2.
+
+    Returns the expected (time, kinetics, thermo) of each condition, with Chemkin reaction indices.
+    """
+    solver_dir = output_dir / 'solver'
+    solver_dir.mkdir()
+    expected = list()
+    for condition in range(1, num_conditions + 1):
+        time = [condition * 0.5 * point for point in range(condition + 2)]
+        kinetics, thermo = dict(), dict()
+        for spc_index, observable in ((3, 'H'), (4, 'OH')):
+            # The Chemkin file maps RMG reactions 3, 2, 23 to Chemkin reactions 2, 12, 18.
+            parameters = {'dln[k3]': 2, 'dln[k2]': 12, 'dG[H2(1)]': 'H2(1)'}
+            if condition == 2:
+                parameters['dln[k23]'] = 18
+            columns = {parameter: [1000.0 * condition + 100 * spc_index + 10 * i + point for point in range(len(time))]
+                       for i, parameter in enumerate(parameters)}
+            with open(solver_dir / f'sensitivity_{condition}_SPC_{spc_index}.csv', 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(['Time (s)'] + [f'dln[{observable}({spc_index})]/{parameter}' for parameter in columns])
+                writer.writerows(zip(time, *columns.values()))
+            kinetics[observable] = {key: columns[p] for p, key in parameters.items() if isinstance(key, int)}
+            thermo[observable] = {key: columns[p] for p, key in parameters.items() if isinstance(key, str)}
+        expected.append((time, kinetics, thermo))
+    return expected
+
+
+def _get_coefficients_through_script(output_dir):
+    """Send the files of an RMG output directory through the script's reader, the YAML file, and the adapter."""
+    adapter = _make_adapter(observable_list=['OH', 'H'])
+    adapter.sa_output_file = str(output_dir / 'sa_output.yml')
+    with open(adapter.sa_output_file, 'w') as f:
+        yaml.dump(_load_sa_script().process_sa_csvs(str(output_dir)), f)
+    return adapter.get_sa_coefficients()
+
+
+def _to_conditions(sa_dict):
+    """Turn an sa_dict into a list of (time, kinetics, thermo) entries of plain lists, one per condition."""
+    def to_lists(section):
+        return {observable: {parameter: values.tolist() for parameter, values in parameters.items()}
+                for observable, parameters in section.items()}
+    return [(time.tolist(), to_lists(kinetics), to_lists(thermo))
+            for time, kinetics, thermo in zip(sa_dict['time'], sa_dict['kinetics'], sa_dict['thermo'], strict=True)]
+
+
+# ===========================================================================
+# One set of SA results per condition
+# ===========================================================================
+
+@pytest.mark.parametrize('num_conditions', [3, 11])
+def test_script_keeps_conditions_apart(tmp_path, num_conditions):
+    """Each condition should keep its own times and coefficients, in numeric order, from the CSV files to T3."""
+    expected = _write_condition_csvs(tmp_path, num_conditions)
+    conditions = _to_conditions(_get_coefficients_through_script(tmp_path))
+    assert len(conditions) == num_conditions
+    assert conditions == expected
+    for i, (time, kinetics, thermo) in enumerate(conditions):
+        assert all(len(values) == len(time) for section in (kinetics, thermo)
+                   for parameters in section.values() for values in parameters.values())
+        assert (18 in kinetics['H'], 18 in kinetics['OH']) == (i == 1, i == 1)
+
+
+@pytest.mark.parametrize('num_conditions', [3, 11])
+def test_csv_parser_keeps_conditions_apart(tmp_path, num_conditions):
+    """The standalone parser should give the same numbers, it only strips the RMG index of a thermo parameter."""
+    expected = [(time, kinetics, {observable: {'H2': parameters['H2(1)']} for observable, parameters in thermo.items()})
+                for time, kinetics, thermo in _write_condition_csvs(tmp_path, num_conditions)]
+    conditions = _to_conditions(rmg_sa_csvs_to_sa_dict(str(tmp_path / 'solver'), chem_annotated_path=CHEM_ANNOTATED))
+    assert len(conditions) == num_conditions
+    assert conditions == expected
+
+
+def test_script_single_condition(tmp_path):
+    """The files of a single condition should give one entry with the values of the files."""
+    shutil.copytree(SA_SOLVER_DIR, tmp_path / 'solver')
+    rmg_to_chem = {v: k for k, v in get_chem_to_rmg_rxn_index_map(CHEM_ANNOTATED).items()}
+    kinetics, thermo = {'H': dict(), 'OH': dict()}, {'H': dict(), 'OH': dict()}
+    for spc_index, observable in ((3, 'H'), (4, 'OH')):
+        with open(os.path.join(SA_SOLVER_DIR, f'sensitivity_1_SPC_{spc_index}.csv'), newline='') as f:
+            header, *rows = csv.reader(f)
+        time, *columns = [[float(value) for value in column] for column in zip(*rows)]
+        for name, column in zip(header[1:], columns):
+            parameter = name.split('/')[1].split('[')[1].rstrip(']')
+            if '/dG[' in name:
+                thermo[observable][parameter] = column
+            else:
+                kinetics[observable][rmg_to_chem.get(int(parameter[1:]), int(parameter[1:]))] = column
+    assert _to_conditions(_get_coefficients_through_script(tmp_path)) == [(time, kinetics, thermo)]
+
+
+@pytest.mark.parametrize('file_name', ['sensitivity_SPC_3.csv', 'sensitivity_1_SPC_3_old.csv'])
+def test_unknown_sensitivity_file_name_is_refused(tmp_path, file_name):
+    """A sensitivity file whose condition cannot be told from its name should be named in an error."""
+    _write_condition_csvs(tmp_path, 1)
+    shutil.copy(tmp_path / 'solver' / 'sensitivity_1_SPC_3.csv', tmp_path / 'solver' / file_name)
+    with pytest.raises(ValueError, match=re.escape(file_name)):
+        _load_sa_script().process_sa_csvs(str(tmp_path))
+    with pytest.raises(ValueError, match=re.escape(file_name)):
+        parse_rmg_sa_csvs(str(tmp_path / 'solver'))
+
+
+# ===========================================================================
+# The SA script prepares gas and liquid reactors
+# ===========================================================================
+
+INITIAL_ATTRIBUTES = ['initial_mole_fractions', 'initial_concentrations']
+
+
+class _StandInSpecies:
+    """A stand-in for an RMG species, compared by identity."""
+    def __init__(self, label):
+        self.label = label
+
+
+@pytest.mark.parametrize('attribute', INITIAL_ATTRIBUTES)
+def test_reconcile_initial_conditions(attribute):
+    """The species of the model should become the keys, and a species that the model does not have keeps its key."""
+    input_species, unknown_species, model_species = _StandInSpecies('OH'), _StandInSpecies('X'), _StandInSpecies('OH')
+    reactor = SimpleNamespace(**{attribute: {input_species: 0.2, unknown_species: 0.8}})
+    _load_sa_script().reconcile_initial_conditions(reactor, {'OH': model_species})
+    assert vars(reactor) == {attribute: {model_species: 0.2, unknown_species: 0.8}}
+
+
+@pytest.mark.parametrize('attribute', INITIAL_ATTRIBUTES)
+def test_script_main_prepares_reactor(tmp_path, attribute):
+    """The script should get through with a gas and with a liquid reactor, and keep the kind of its amounts."""
+    script = _load_sa_script()
+    input_species, unknown_species, model_species = _StandInSpecies('OH'), _StandInSpecies('X'), _StandInSpecies('OH')
+    reactor = SimpleNamespace(sensitive_species=[], initialize_model=mock.Mock(),
+                              **{attribute: {input_species: 0.2, unknown_species: 0.8}})
+    script.parse_arguments = lambda: SimpleNamespace(input=str(tmp_path / 'input.py'), chemkin='', dictionary='',
+                                                     output=str(tmp_path / 'out.yml'), observables=[], threshold=0.1)
+    script.RMG = lambda **_: SimpleNamespace(load_input=mock.Mock(), output_directory=str(tmp_path),
+                                             reaction_systems=[reactor],
+                                             simulator_settings_list=[], model_settings_list=[])
+    script.load_chemkin_file = lambda *_, **__: ([model_species], [])
+    script.main()
+    reactor.initialize_model.assert_called_once()
+    assert getattr(reactor, attribute) == {model_species: 0.2, unknown_species: 0.8}
+    assert [name for name in INITIAL_ATTRIBUTES if hasattr(reactor, name)] == [attribute]
 
 
 # ===========================================================================
@@ -197,41 +358,41 @@ def test_parse_single_csv_initial_values_zero():
 # ===========================================================================
 
 def test_parse_all_csvs_merges_observables():
-    raw = parse_rmg_sa_csvs(SA_SOLVER_DIR)
-    assert 'H' in raw['kinetics']
-    assert 'OH' in raw['kinetics']
-    assert 'H' in raw['thermo']
-    assert 'OH' in raw['thermo']
+    condition, = parse_rmg_sa_csvs(SA_SOLVER_DIR)['conditions']
+    assert 'H' in condition['kinetics']
+    assert 'OH' in condition['kinetics']
+    assert 'H' in condition['thermo']
+    assert 'OH' in condition['thermo']
 
 
 def test_parse_all_csvs_time_from_first_file():
-    raw = parse_rmg_sa_csvs(SA_SOLVER_DIR)
-    assert len(raw['time']) == 10
-    assert raw['time'][0] == 0.0
+    condition, = parse_rmg_sa_csvs(SA_SOLVER_DIR)['conditions']
+    assert len(condition['time']) == 10
+    assert condition['time'][0] == 0.0
 
 
 def test_parse_all_csvs_kinetics_count():
-    raw = parse_rmg_sa_csvs(SA_SOLVER_DIR)
-    assert len(raw['kinetics']) == 2  # H and OH
+    condition, = parse_rmg_sa_csvs(SA_SOLVER_DIR)['conditions']
+    assert len(condition['kinetics']) == 2  # H and OH
     for obs in ['H', 'OH']:
-        assert len(raw['kinetics'][obs]) == 18
+        assert len(condition['kinetics'][obs]) == 18
 
 
 def test_parse_all_csvs_thermo_count():
-    raw = parse_rmg_sa_csvs(SA_SOLVER_DIR)
-    assert len(raw['thermo']) == 2
+    condition, = parse_rmg_sa_csvs(SA_SOLVER_DIR)['conditions']
+    assert len(condition['thermo']) == 2
     for obs in ['H', 'OH']:
-        assert len(raw['thermo'][obs]) == 8
+        assert len(condition['thermo'][obs]) == 8
 
 
 def test_parse_all_csvs_empty_directory(tmp_path):
     raw = parse_rmg_sa_csvs(str(tmp_path))
-    assert raw == {'time': [], 'kinetics': {}, 'thermo': {}}
+    assert raw == {'conditions': []}
 
 
 def test_parse_all_csvs_nonexistent_directory():
     raw = parse_rmg_sa_csvs('/nonexistent/path')
-    assert raw == {'time': [], 'kinetics': {}, 'thermo': {}}
+    assert raw == {'conditions': []}
 
 
 # ===========================================================================
@@ -649,9 +810,10 @@ def _expected(*conditions):
                            (1000, 10, None, {'O2': 0.2, 'N2': 0.4}),
                            (300, None, None, {'O2': 0.2, 'N2': 0.4})),
                  id='N7-gas_ranged_P_and_liquid'),
-    pytest.param([O2, N2], [{'type': LIQUID, 'T': 300, 'V': [1, 2]}], None,
-                 _expected(*[(300, None, v, {'O2': 0.2, 'N2': 0.4}) for v in (1, 1.5, 2)]),
-                 id='N8-liquid_ranged_V'),
+    pytest.param([O2, FUEL, N2], [{'type': LIQUID, 'T': [293, 393], 'V': 1}], None,
+                 _expected(*[(t, None, 1, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                             for t in (293, 343, 393) for x in (0.1, 0.2, 0.3)]),
+                 id='N8-liquid_ranged_T_single_V_ranged_species'),
 ])
 def test_generate_reactors_uses_each_entry_own_values(species, reactors, options, expected):
     """Each condition should have the amounts, and the P or V if any, of its own input entry."""
@@ -802,9 +964,9 @@ def test_csv_parser_matches_adapter():
                 csv_params[param], yaml_params[param],
                 err_msg=f'kinetics/{obs}/{param} mismatch')
 
-    # Thermo values should match
+    # Thermo values should match, the adapter keeps the RMG index of a species and the standalone parser strips it
     for obs in sa_dict_yaml['thermo'][0]:
-        yaml_params = sa_dict_yaml['thermo'][0][obs]
+        yaml_params = {_strip_rmg_index(label): values for label, values in sa_dict_yaml['thermo'][0][obs].items()}
         csv_params = sa_dict_csv['thermo'][0][obs]
         assert set(csv_params.keys()) == set(yaml_params.keys())
         for param in yaml_params:
