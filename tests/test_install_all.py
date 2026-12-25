@@ -138,3 +138,26 @@ def test_install_stops_at_the_step_that_fails(tmp_path, step, state):
     assert calls == CALLS[state][:step]
     assert code != 0
     assert output.splitlines()[-1].startswith('Error: ')
+
+
+@pytest.mark.parametrize('state, own_text, other_text', [
+    ('fresh', 'clone ARC next to T3', 'git pull'),
+    ('update', 'git pull in the ARC folder next to T3', 'clone ARC next to T3'),
+])
+def test_a_failed_clone_and_a_failed_pull_have_their_own_text(tmp_path, state, own_text, other_text):
+    """Each failure is named as what it is, and only a failed pull points to the manual installation."""
+    _, output, _ = _run_install(tmp_path, state, fail_at=4)
+    print(output)  # shown by pytest if the test fails, or with -rP
+    last_line = output.splitlines()[-1]
+    assert own_text in last_line
+    assert other_text not in output
+    assert ('Option 2: Manual installation' in last_line) == (state == 'update')
+    # The text must not send a user to a command that can drop their own work.
+    for word in ('reset', 'stash', 'checkout', 'rebase', 'force'):
+        assert word not in last_line
+
+
+def test_the_manual_installation_is_in_the_documentation():
+    """The heading that the text of a failed pull names is in the installation page."""
+    with open(os.path.join(t3_path, 'docs', 'installation.md')) as f:
+        assert '### Option 2: Manual installation' in f.read().splitlines()

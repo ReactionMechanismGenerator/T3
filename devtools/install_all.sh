@@ -67,10 +67,14 @@ fi || fail "activate t3_env, to install ARC"
 
 cd ..
 if [ -d "./ARC" ]; then
-    cd ARC && git pull https://github.com/ReactionMechanismGenerator/ARC
+    cd ARC || fail "enter the ARC folder next to T3"
+    git pull https://github.com/ReactionMechanismGenerator/ARC \
+        || fail "git pull in the ARC folder next to T3; git's own message is above. If this folder has commits or changes of its own, either bring it up to date by hand and run 'make install' again, or keep it as it is and follow 'Option 2: Manual installation' in docs/installation.md"
 else
-    git clone https://github.com/ReactionMechanismGenerator/ARC && cd ARC
-fi || fail "clone ARC next to T3, or run git pull in the ARC folder that is there"
+    git clone https://github.com/ReactionMechanismGenerator/ARC \
+        || fail "clone ARC next to T3"
+    cd ARC || fail "enter the ARC folder next to T3"
+fi
 
 PYTHONPATH=$PYTHONPATH:$(pwd)
 export PYTHONPATH
