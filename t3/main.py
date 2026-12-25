@@ -105,17 +105,20 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               select_from_sa_dict_with_diagnostics,
                               select_sensitive_wells,
                               )
-from t3.runners.rmg_runner import (ArkaneJobResult,
+from t3.runners.rmg_runner import (RMG_NO_WALLTIME,
+                                  ArkaneJobResult,
                                   RMGLogSummary,
                                   RMGTimeoutRecord,
                                   RMGWalltimeStop,
                                   find_rmg_walltime_stop,
+                                  get_rmg_execution_type,
+                                  get_rmg_time_limits,
                                   newest_rmg_run_completed,
                                   read_newest_rmg_run,
                                   rmg_runner,
                                   run_arkane_job,
                                   )
-from t3.schema import InputBase
+from t3.schema import InputBase, T3Options
 from t3.simulate.factory import simulate_factory
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.arc_status import read_arc_failure_causes
@@ -962,9 +965,11 @@ class T3:
             walltime_stop (RMGWalltimeStop): The wall-time stop read from that run's ``RMG.log``.
         """
         self.rmg_walltime_stops[iteration] = walltime_stop
-        self.logger.info(f'RMG stopped at its wall time for iteration {iteration}, '
-                         f'stop time {walltime_stop.stopped_at.isoformat(sep=" ")} '
-                         f'(from {walltime_stop.source}); not restarting RMG.')
+        self.logger.warning(f'RMG stopped at its wall time for iteration {iteration}, '
+                            f'stop time {walltime_stop.stopped_at.isoformat(sep=" ")} '
+                            f'(from {walltime_stop.source}); not restarting RMG. The model may be incomplete: '
+                            f'raise max_RMG_walltime to give RMG more time, '
+                            f'or set it to {RMG_NO_WALLTIME} for no limit.')
 
     def _check_stopped_rmg_left_a_model(self,
                                         exceptions_before: int,
@@ -1929,6 +1934,24 @@ class T3:
             if len(self.rmg['model']['core_tolerance']) >= self.iteration \
             else self.rmg['model']['core_tolerance'][-1]
 
+    def _get_rmg_time_budget(self) -> str:
+        """
+        Get the time budget of an RMG run, ``max_RMG_walltime``.
+
+        Returns:
+            str: The budget, 'DD:HH:MM:SS'. '00:00:00:00' is no limit.
+        """
+        budget = self.t3['options']['max_RMG_walltime']
+        # The exception for a queue run: with no value set by the user, RMG keeps no limit. The default would
+        # shorten the final model of a user who changed nothing. Take this block out, and return the option as
+        # it stands, once T3 runs a full model at the end of a run.
+        options_in_input = (self.schema_exclude_unset.get('t3') or {}).get('options') or {}
+        set_by_user = 'max_RMG_walltime' in options_in_input \
+            or budget != T3Options.model_fields['max_RMG_walltime'].default
+        if get_rmg_execution_type(self.rmg['rmg_execution_type']) == 'local' and not set_by_user:
+            return RMG_NO_WALLTIME
+        return budget
+
     def run_rmg(self, restart_rmg: bool = False):
         """
         Run RMG.
@@ -1938,6 +1961,16 @@ class T3:
             RMGStoppedWithoutModelError: If T3's timeout stopped RMG before it wrote its model.
         """
         self.logger.info(f'Running RMG (tolerance = {self.get_current_rmg_tol()}, iteration {self.iteration})...')
+        budget = self._get_rmg_time_budget()
+        limits = get_rmg_time_limits(budget)
+        if limits.kill_timeout_s is None:
+            limits_text = 'no limit'
+        else:
+            kill_text = 'T3 sets no timer for a queue run' \
+                if get_rmg_execution_type(self.rmg['rmg_execution_type']) == 'local' \
+                else f'T3 stops RMG after {limits.kill_timeout_s} s'
+            limits_text = f'{budget}; RMG stops itself at {limits.rmg_walltime}; {kill_text}'
+        self.logger.info(f'RMG time budget (max_RMG_walltime): {limits_text}.')
 
         # Use the T3 libraries only if they exist and not already in use.
         for token in ['thermo', 'kinetics']:
@@ -1951,7 +1984,7 @@ class T3:
             t3=self.t3,
             iteration=self.iteration,
             path=self.paths['RMG input'],
-            walltime=self.t3['options']['max_RMG_walltime'],
+            walltime=limits.rmg_walltime,
         )
         if not os.path.isfile(self.paths['RMG input']):
             raise ValueError(f"The RMG input file {self.paths['RMG input']} could not be written.")
@@ -1969,7 +2002,7 @@ class T3:
                                                t3_project_name=self.project,
                                                rmg_execution_type=self.rmg['rmg_execution_type'],
                                                restart_rmg=restart_rmg,
-                                               walltime=self.t3['options']['max_RMG_walltime'],
+                                               walltime=budget,
                                                timeout_record=timeout_record,
                                                )
         if rmg_exception_encountered:

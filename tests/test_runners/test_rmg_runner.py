@@ -995,6 +995,33 @@ def test_rmg_runner_tells_its_timeout_from_a_crash(tmp_path, monkeypatch, comman
     assert (record.timeout_s is not None) is stopped_by_t3
 
 
+@pytest.mark.parametrize('walltime', [None, '00:00:00:00'])
+def test_run_rmg_incore_without_a_limit_sets_no_timer(tmp_path, monkeypatch, walltime):
+    """No value and '00:00:00:00' both mean no limit: no hidden number takes their place."""
+    timeouts = []
+
+    class FakeProcess(object):
+        returncode = 0
+
+        def communicate(self, timeout):
+            timeouts.append(timeout)
+            return '', ''
+
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: FakeProcess())
+    assert run_rmg_incore(rmg_input_file_path=str(tmp_path / 'input.py'), walltime=walltime) is False
+    assert timeouts == [None]
+
+
+@pytest.mark.parametrize('walltime', ['', '5', '02:00:00', '00:02:00:0x', '-1:02:00:00'])
+def test_run_rmg_incore_refuses_a_walltime_it_cannot_read(tmp_path, monkeypatch, walltime):
+    """An unreadable text does not become "no limit" in silence, and RMG is not started."""
+    started = []
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: started.append(args))
+    with pytest.raises(ValueError, match=f"got: '{walltime}'"):
+        run_rmg_incore(rmg_input_file_path=str(tmp_path / 'input.py'), walltime=walltime)
+    assert started == []
+
+
 class TestRMGRunnerLocalResubmission(object):
     """
     Test the local-queue re-submit loop of ``rmg_runner()`` against synthetic ``RMG.log``/``err.txt`` fixtures.

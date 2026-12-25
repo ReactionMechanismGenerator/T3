@@ -2329,6 +2329,138 @@ def test_a_normal_rmg_run_logs_no_warning(minimal_project_directory, tmp_path, m
     assert f'This RMG model has {len(t3.rmg_species)} species and {len(t3.rmg_reactions)} reactions in its core.' in log
 
 
+def _build_t3_with_budget(project_directory: str,
+                          budget: str | None,
+                          execution_type: str | None,
+                          t3_block: dict | None = None,
+                          ) -> T3:
+    """
+    Build the minimal T3 project from an input that sets ``max_RMG_walltime``, or that does not.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        budget (Optional[str]): The value of ``max_RMG_walltime``; ``None`` leaves the key out of the input.
+        execution_type (Optional[str]): The value of ``rmg_execution_type``.
+        t3_block (Optional[dict]): The whole ``t3`` block of the input, in place of the one with the budget.
+
+    Returns:
+        T3: The T3 object, with its paths set for iteration 1.
+    """
+    input_dict = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
+    input_dict['project_directory'] = project_directory
+    input_dict['rmg']['rmg_execution_type'] = execution_type
+    options = input_dict['t3']['options']
+    options.pop('max_RMG_walltime')
+    if budget is not None:
+        options['max_RMG_walltime'] = budget
+    if t3_block is not None:
+        input_dict['t3'] = t3_block
+    t3 = T3(**input_dict)
+    t3.iteration = 1
+    t3.set_paths()
+    return t3
+
+
+def _read_rmg_walltime(t3: T3) -> str:
+    """
+    Read the wall time that T3 wrote into the RMG input file.
+
+    Args:
+        t3 (T3): The T3 object.
+
+    Returns:
+        str: The value of ``wallTime``.
+    """
+    with open(t3.paths['RMG input']) as f:
+        return re.search(r"wallTime='(.*)'", f.read()).group(1)
+
+
+# The columns: the budget, RMG's own limit, and the seconds to T3's kill.
+@pytest.mark.parametrize('budget, rmg_limit, kill_s', [
+    ('00:00:00:01', '00:00:00:01', 2),
+    ('00:00:10:00', '00:00:08:00', 1200),
+    ('00:00:15:00', '00:00:12:00', 1800),
+    ('00:00:50:00', '00:00:40:00', 3900),
+    ('00:02:00:00', '00:01:50:00', 8100),
+    ('00:03:20:00', '00:03:10:00', 12900),
+    (None, '00:05:42:00', 22500),
+    ('01:00:00:00', '00:22:48:00', 87300),
+    ('00:00:00:00', '00:00:00:00', None),
+])
+def test_one_budget_gives_the_limits_of_rmg_and_of_t3(minimal_project_directory, tmp_path, monkeypatch,
+                                                      budget, rmg_limit, kill_s):
+    """The RMG input file carries RMG's limit, and T3's runner waits for the kill time."""
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=budget, execution_type='incore')
+    process = mock.Mock(returncode=0, **{'communicate.return_value': ('', '')})
+    monkeypatch.setattr(rmg_runner_module, 'local_t3_path', str(tmp_path / '.t3'))
+    monkeypatch.setattr(rmg_runner_module.subprocess, 'Popen', lambda *args, **kwargs: process)
+    t3.run_rmg()
+    process.communicate.assert_called_once()
+    assert (_read_rmg_walltime(t3), process.communicate.call_args.kwargs['timeout']) == (rmg_limit, kill_s)
+
+
+@pytest.mark.parametrize('budget, in_input, in_settings, rmg_limit', [
+    (None, 'local', 'incore', '00:00:00:00'),
+    (None, None, 'local', '00:00:00:00'),
+    (None, None, 'incore', '00:05:42:00'),
+    (None, 'incore', 'local', '00:05:42:00'),
+    ('00:06:00:00', 'local', 'incore', '00:05:42:00'),
+    ('00:06:00:00', None, 'local', '00:05:42:00'),
+    ('00:02:00:00', 'local', 'incore', '00:01:50:00'),
+    ('00:00:00:00', 'local', 'incore', '00:00:00:00'),
+])
+def test_a_local_run_without_a_value_keeps_no_limit(minimal_project_directory, monkeypatch,
+                                                    budget, in_input, in_settings, rmg_limit):
+    """Only a ``local`` run whose input sets no value has no limit; a written 6 hours is a value."""
+    monkeypatch.setattr(rmg_runner_module, 'RMG_EXECUTION_TYPE', in_settings)
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=budget, execution_type=in_input)
+    monkeypatch.setattr(t3_main, 'rmg_runner', lambda **kwargs: False)
+    t3.run_rmg()
+    assert _read_rmg_walltime(t3) == rmg_limit
+
+
+@pytest.mark.parametrize('t3_block', [{}, {'options': {}}, {'options': {'max_T3_iterations': 2}}])
+def test_a_local_run_with_an_absent_t3_block_keeps_no_limit(minimal_project_directory, monkeypatch, t3_block):
+    """The ``t3`` block and its ``options`` may be absent. A value set on the object later does count."""
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=None, execution_type='local', t3_block=t3_block)
+    monkeypatch.setattr(t3_main, 'rmg_runner', lambda **kwargs: False)
+    t3.run_rmg()
+    assert _read_rmg_walltime(t3) == '00:00:00:00'
+    t3.t3['options']['max_RMG_walltime'] = '00:02:00:00'
+    t3.run_rmg()
+    assert _read_rmg_walltime(t3) == '00:01:50:00'
+
+
+@pytest.mark.parametrize('budget, execution_type, line', [
+    ('00:02:00:00', 'incore', 'RMG time budget (max_RMG_walltime): 00:02:00:00; RMG stops itself at 00:01:50:00; '
+                              'T3 stops RMG after 8100 s.'),
+    ('00:02:00:00', 'local', 'RMG time budget (max_RMG_walltime): 00:02:00:00; RMG stops itself at 00:01:50:00; '
+                             'T3 sets no timer for a queue run.'),
+    ('00:00:00:00', 'incore', 'RMG time budget (max_RMG_walltime): no limit.'),
+    (None, 'local', 'RMG time budget (max_RMG_walltime): no limit.'),
+])
+def test_the_time_budget_is_logged_once_per_rmg_run(minimal_project_directory, monkeypatch,
+                                                    budget, execution_type, line):
+    """One line states the budget, RMG's limit and T3's kill time."""
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=budget, execution_type=execution_type)
+    monkeypatch.setattr(t3_main, 'rmg_runner', lambda **kwargs: False)
+    t3.run_rmg()
+    with open(os.path.join(minimal_project_directory, 't3.log')) as f:
+        log = f.read()
+    assert log.count('RMG time budget') == log.count(f'\n{line}\n') == 1
+
+
+def test_an_rmg_walltime_stop_is_a_warning_that_names_the_option(minimal_project_directory):
+    """The line on RMG's own stop says that the model may be incomplete, and what to raise."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK)
+    t3.restart()
+    with open(os.path.join(minimal_project_directory, 't3.log')) as f:
+        log = f.read()
+    assert ('\nWARNING: RMG stopped at its wall time for iteration 1, stop time 2026-11-07 09:07:29 '
+            '(from execution-time); not restarting RMG. The model may be incomplete: '
+            'raise max_RMG_walltime to give RMG more time, or set it to 00:00:00:00 for no limit.\n') in log
+
+
 def test_max_t3_walltime_run_out_in_the_pdep_sa_ends_the_run(minimal_project_directory):
     """T3WalltimeExceeded from the P-dep SA step logs the time limit, skips the final RMG run and logs the summaries."""
     t3 = run_minimal(project_directory=minimal_project_directory)

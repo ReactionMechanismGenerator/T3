@@ -41,7 +41,16 @@ t3:
     max_T3_iterations: 10  # optional, maximum T3 iterations, default: 10
     max_RMG_exceptions_allowed: 10  # optional, maximum number of times RMG is allowed to crash,
                                     # default: 10
-    max_RMG_walltime: '00:02:00:00'  # optional, format is 'DD:HH:MM:SS', default: '00:00:00:00'
+    max_RMG_walltime: '00:02:00:00'  # optional, the time budget of one RMG run, format is
+                                     # 'DD:HH:MM:SS', default: '00:06:00:00' (6 hours). It gives two
+                                     # limits. RMG stops itself before the budget ends, by 5% of it
+                                     # but at least 10 min and at most 20% of it, to have time to
+                                     # write its model. T3 kills an 'incore' RMG run 15 min after
+                                     # the budget ends (a budget under 15 min: at twice the budget).
+                                     # If a stopped run left no model, T3 ends with the error
+                                     # RMGStoppedWithoutModelError. '00:00:00:00' means no limit.
+                                     # Exception: a 'local' (queue) RMG run has no limit if this
+                                     # argument is not set; T3 has no timer of its own there.
     max_T3_walltime: '01:00:00:00'  # optional, format is 'DD:HH:MM:SS', default: None
     max_rmg_processes: null  # optional, maximum number of processes for RMG multiprocessing,
                              # default: None

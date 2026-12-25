@@ -374,7 +374,14 @@ def _parse_dd_hh_mm_ss(text: str) -> datetime.timedelta | None:
     return datetime.timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
 
 
-_DEFAULT_RMG_TIMEOUT_S = 6 * 3600  # 6 hours
+# ``max_RMG_walltime`` is one budget with two limits. RMG stops itself a margin before the budget ends and
+# then writes its model. T3 kills RMG, and loses the model, a grace time after the budget ends.
+RMG_MARGIN_PERCENT = 5  # of the budget: the final save grows with the model, and so with the run time
+RMG_MARGIN_FLOOR_S = 600  # RMG looks at the time only between its iterations, and one takes minutes
+RMG_MARGIN_CAP_PERCENT = 20  # of the budget: in a short run the floor must not take most of the time
+T3_KILL_GRACE_S = 900  # for an RMG run that is late with its last iteration or save; at most the budget itself
+RMG_NO_WALLTIME = '00:00:00:00'  # no limit, for T3 and for RMG alike
+
 _KILL_GRACE_PERIOD_S = 10  # seconds to wait after SIGTERM before sending SIGKILL
 
 logger = logging.getLogger(__name__)
@@ -442,14 +449,16 @@ def _process_group_is_alive(pgid: int) -> bool:
 
 
 def _parse_walltime_to_seconds(walltime: str) -> int:
-    """Parse a 'DD:HH:MM:SS' walltime string to total seconds. Returns 0 for '00:00:00:00'."""
-    parts = walltime.split(':')
-    if len(parts) != 4:
-        return 0
-    try:
-        days, hours, minutes, seconds = (int(p) for p in parts)
-    except ValueError:
-        return 0
+    """
+    Parse a 'DD:HH:MM:SS' walltime string to total seconds. Returns 0 for '00:00:00:00'.
+
+    Raises:
+        ValueError: If the text is not of this form. As 0 means no limit, it must not stand for an error.
+    """
+    match = re.fullmatch(r'(\d+):(\d+):(\d+):(\d+)', walltime)
+    if match is None:
+        raise ValueError(f"The RMG walltime must be of the form 'DD:HH:MM:SS', got: '{walltime}'")
+    days, hours, minutes, seconds = (int(part) for part in match.groups())
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
@@ -487,6 +496,57 @@ else
 fi' '''
 
 
+class RMGTimeLimits(NamedTuple):
+    """
+    The two limits of an RMG run that follow from its time budget.
+
+    Attributes:
+        rmg_walltime (str): The wall time at which RMG stops itself, 'DD:HH:MM:SS'. '00:00:00:00' is no limit.
+        kill_timeout_s (Optional[int]): The seconds after which T3 kills an ``incore`` run, ``None`` for no limit.
+    """
+    rmg_walltime: str
+    kill_timeout_s: int | None
+
+
+def get_rmg_time_limits(walltime: str | None) -> RMGTimeLimits:
+    """
+    Get RMG's own limit and T3's kill time from the time budget of an RMG run.
+
+    Args:
+        walltime (Optional[str]): The budget, 'DD:HH:MM:SS'. ``None`` and '00:00:00:00' mean no limit.
+
+    Returns:
+        RMGTimeLimits: The two limits.
+
+    Raises:
+        ValueError: If the budget cannot be read.
+    """
+    budget = 0 if walltime is None else _parse_walltime_to_seconds(walltime)
+    if budget == 0:
+        return RMGTimeLimits(rmg_walltime=RMG_NO_WALLTIME, kill_timeout_s=None)
+    # In hundredths of a second, so that the percentages are exact.
+    margin = min(max(100 * RMG_MARGIN_FLOOR_S, RMG_MARGIN_PERCENT * budget), RMG_MARGIN_CAP_PERCENT * budget)
+    rmg_limit = max((100 * budget - margin) // 100, 1)  # 0 would mean no limit to RMG
+    minutes, seconds = divmod(rmg_limit, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    return RMGTimeLimits(rmg_walltime=f'{days:02}:{hours:02}:{minutes:02}:{seconds:02}',
+                         kill_timeout_s=budget + min(T3_KILL_GRACE_S, budget))
+
+
+def get_rmg_execution_type(rmg_execution_type: str | None) -> str:
+    """
+    Get the execution type that an RMG run uses.
+
+    Args:
+        rmg_execution_type (Optional[str]): The execution type asked for, ``None`` for the one in the settings.
+
+    Returns:
+        str: The execution type, e.g. ``'incore'`` or ``'local'``.
+    """
+    return rmg_execution_type or RMG_EXECUTION_TYPE
+
+
 def run_rmg_incore(rmg_input_file_path: str,
                    verbose: int | None = None,
                    max_iterations: int | None = None,
@@ -500,15 +560,14 @@ def run_rmg_incore(rmg_input_file_path: str,
         rmg_input_file_path (str): The path to the RMG input file.
         max_iterations (int, optional): Max RMG iterations.
         verbose (int, optional): Level of verbosity.
-        walltime (str, optional): Max walltime in 'DD:HH:MM:SS' format. Defaults to 6 hours.
+        walltime (str, optional): The time budget in 'DD:HH:MM:SS' format. T3 kills RMG a grace time after it
+                                  (see ``get_rmg_time_limits``). ``None`` and '00:00:00:00' mean no limit.
         timeout_record (RMGTimeoutRecord, optional): Filled if T3's timeout ends the run.
 
     Returns:
         bool: Whether an exception was raised.
     """
-    timeout_s = _parse_walltime_to_seconds(walltime) if walltime else 0
-    if timeout_s <= 0:
-        timeout_s = _DEFAULT_RMG_TIMEOUT_S
+    timeout_s = get_rmg_time_limits(walltime).kill_timeout_s
     project_directory = os.path.abspath(os.path.dirname(rmg_input_file_path))
     verbose = f' -v {verbose}' if verbose is not None else ''
     max_iterations = f' -m {max_iterations}' if max_iterations is not None else ''
@@ -632,7 +691,8 @@ def rmg_runner(rmg_input_file_path: str,
         t3_project_name (str, optional): The T3 project name, used for setting a job name on the server for the RMG run.
         rmg_execution_type (str, optional): The RMG execution type (incore or local). Also set via settings.py.
         restart_rmg (bool, optional): Whether to restart RMG from seed.
-        walltime (str, optional): Max walltime in 'DD:HH:MM:SS' format. Defaults to 6 hours.
+        walltime (str, optional): The time budget of an ``incore`` run in 'DD:HH:MM:SS' format, see
+                                  ``run_rmg_incore``. In ``local`` mode T3 sets no timer.
         fix_cantera_model (bool, optional): Whether to fix the Cantera model file after the RMG run completes.
         timeout_record (RMGTimeoutRecord, optional): Filled if T3's timeout ends an ``incore`` run.
 
@@ -643,7 +703,7 @@ def rmg_runner(rmg_input_file_path: str,
         os.makedirs(local_t3_path)
     new_memory = memory
 
-    rmg_execution_type = rmg_execution_type or RMG_EXECUTION_TYPE
+    rmg_execution_type = get_rmg_execution_type(rmg_execution_type)
     if rmg_execution_type == 'incore':
         rmg_exception_encountered = run_rmg_incore(rmg_input_file_path=rmg_input_file_path,
                                                    verbose=verbose,
