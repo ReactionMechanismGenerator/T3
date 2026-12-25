@@ -680,6 +680,16 @@ def test_get_sa_coefficients_missing_file():
     assert sa_dict is None
 
 
+def test_get_sa_coefficients_refuses_an_old_file(tmp_path):
+    """A file of an older T3 version, with one set for all conditions, should be refused with a clear text."""
+    adapter = _make_adapter(observable_list=['OH', 'H'])
+    adapter.sa_output_file = str(tmp_path / 'sa_output.yml')
+    save_yaml_file(path=adapter.sa_output_file,
+                   content={'time': [0.0, 1.0], 'kinetics': {'H': {1: [0.0, 0.1]}}, 'thermo': {'H': {'H2': [0.0, 0.2]}}})
+    with pytest.raises(ValueError, match=re.escape(adapter.sa_output_file) + '.*run the sensitivity analysis again'):
+        adapter.get_sa_coefficients()
+
+
 def test_get_sa_coefficients_nonzero_kinetics():
     adapter = _make_adapter(observable_list=['OH', 'H'])
     _mock_simulate(adapter)
