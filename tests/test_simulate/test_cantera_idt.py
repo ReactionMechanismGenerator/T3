@@ -2411,14 +2411,26 @@ def _real_pool_refusal() -> str | None:
     return None
 
 
+def _require_real_pool() -> None:
+    """
+    When the machine refuses a process pool, fail the calling test in a hosted run, which sets ``CI``, and skip it
+    elsewhere.
+    """
+    refusal = _real_pool_refusal()
+    if refusal is None:
+        return
+    message = f'this machine refuses a process pool: {refusal}'
+    if os.environ.get('CI'):
+        pytest.fail(message)
+    pytest.skip(message)
+
+
 def test_top_rop_through_the_real_process_pool():
     """
     Three reactions at 1200 and at 1600 K, no species, with nothing patched: each task and the points it is restricted
     to are pickled into a worker process, and every coefficient equals that of the full run.
     """
-    refusal = _real_pool_refusal()
-    if refusal is not None:
-        pytest.skip(f'this machine refuses a process pool: {refusal}')
+    _require_real_pool()
     adapter = _top_rop_adapter([1200.0, 1600.0], reactions=3, species=0, max_sa_workers=2)
     adapter._get_sa_coefficients_brute_force()
     # The full run writes to the same paths, so this run's files are read first.
@@ -2432,3 +2444,21 @@ def test_top_rop_through_the_real_process_pool():
             assert coefficient == full_coefficients[T][index]
     assert report['coefficients']['reported'] == 6
     assert report['tasks']['failed'] == 0
+
+
+@pytest.mark.parametrize('ci, outcome', [('true', pytest.fail.Exception), (None, pytest.skip.Exception)])
+def test_a_refused_pool_fails_in_a_hosted_run_and_skips_elsewhere(ci, outcome, monkeypatch):
+    """
+    A skip in a hosted run would leave the job green with the real pool never tried. Both outcomes are caught here,
+    because a skip that got past ``pytest.raises`` would skip this test instead of failing it.
+    """
+    if ci is None:
+        monkeypatch.delenv('CI', raising=False)
+    else:
+        monkeypatch.setenv('CI', ci)
+    refusal = "PermissionError(1, 'no pool on this machine')"
+    monkeypatch.setattr(sys.modules[__name__], '_real_pool_refusal', lambda: refusal)
+    with pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as raised:
+        _require_real_pool()
+    assert raised.type is outcome
+    assert refusal in str(raised.value)
