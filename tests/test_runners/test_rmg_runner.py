@@ -979,6 +979,7 @@ class TestRMGRunnerLocalResubmission(object):
                     f.write(err_text)
             return f'job{len(submissions)}'
 
+        monkeypatch.setattr(rmg_runner, 'local_t3_path', str(tmp_path / '.t3'))
         monkeypatch.setattr(rmg_runner, 'run_rmg_in_local_queue', fake_submit)
         monkeypatch.setattr(rmg_runner, 'check_running_jobs_ids', lambda cluster_soft: [])
         exception_raised = rmg_runner.rmg_runner(rmg_input_file_path=str(input_path),
