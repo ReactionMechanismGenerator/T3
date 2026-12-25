@@ -31,8 +31,9 @@ from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH,
 from t3.pdep.chebyshev import ChebyshevRangeError
 from t3.schema import RMGSpecies
 from tests.common import almost_equal, run_minimal
-from t3.simulate.cantera_idt import (CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal, WorkerResult,
-                                     calculate_arrhenius_rate_coefficient, calculate_troe_rate_coefficient,
+from t3.simulate.cantera_idt import (ADJOINT_DEPRECATION_WARNING, CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal,
+                                     WorkerResult, calculate_arrhenius_rate_coefficient,
+                                     calculate_troe_rate_coefficient,
                                      calculate_chebyshev_rate_coefficient, calculate_plog_rate_coefficient,
                                      compute_idt, compute_idt_sa, find_idt_index, get_Ea_units, get_atomic_number,
                                      get_electron_count, get_h298, get_pressure_from_cantera, get_t_and_p_lists,
@@ -1537,8 +1538,8 @@ def test_prescan_radical_fallback():
     assert radical is not None
 
 
-def test_adjoint_sa_max_radical_dt_uses_prescan():
-    """Test that adjoint SA with max_radical_dt uses a prescanned radical, not temperature."""
+def test_forward_sa_max_radical_dt_uses_prescan():
+    """Test that forward SA with max_radical_dt uses a prescanned radical, not temperature."""
     from unittest.mock import patch
     t3 = run_minimal(project_directory=TEST_DIR_IDT)
     t3.iteration = 4
@@ -1551,7 +1552,7 @@ def test_adjoint_sa_max_radical_dt_uses_prescan():
                          {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     t3.t3['sensitivity']['idt_criterion'] = 'max_radical_dt'
-    t3.t3['sensitivity']['idt_sa_method'] = 'adjoint'
+    t3.t3['sensitivity']['idt_sa_method'] = 'forward'
     t3.t3['sensitivity']['save_sa_yaml'] = False
     ct_adapter = _make_idt_adapter(t3)
     ct_adapter.simulate()
@@ -1571,12 +1572,12 @@ def test_adjoint_sa_max_radical_dt_uses_prescan():
     assert len(prescan_calls) > 0, '_prescan_radical was not called for max_radical_dt'
     assert prescan_calls[0] is not None, '_prescan_radical returned None'
     assert prescan_calls[0] != 'temperature', \
-        'Adjoint SA should use a radical species, not temperature, for max_radical_dt'
+        'Forward SA should use a radical species, not temperature, for max_radical_dt'
 
 
 def _ch4_phi1_adapter(criterion: str, temperatures: list[float], **sensitivity):
     """
-    Build an adjoint-SA adapter on the reduced CH4 model (iteration 4), 10 bar, phi = 1, one reactor per T.
+    Build a forward-SA adapter on the reduced CH4 model (iteration 4), 10 bar, phi = 1, one reactor per T.
     Extra keyword arguments are set in the ``sensitivity`` block before the adapter reads it.
     """
     t3 = run_minimal(project_directory=TEST_DIR_IDT)
@@ -1589,15 +1590,15 @@ def _ch4_phi1_adapter(criterion: str, temperatures: list[float], **sensitivity):
                          {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     t3.t3['sensitivity']['idt_criterion'] = criterion
-    t3.t3['sensitivity']['idt_sa_method'] = 'adjoint'
+    t3.t3['sensitivity']['idt_sa_method'] = 'forward'
     t3.t3['sensitivity']['save_sa_yaml'] = False
     t3.t3['sensitivity'].update(sensitivity)
     return _make_idt_adapter(t3)
 
 
-def _run_adjoint_sa_with_spy(ct_adapter):
-    """Run the real adjoint SA, recording what each real ``_simulate_idt_adjoint_sa`` call returned."""
-    original = ct_adapter._simulate_idt_adjoint_sa
+def _run_forward_sa_with_spy(ct_adapter):
+    """Run the real forward SA, recording what each real ``_simulate_idt_forward_sa`` call returned."""
+    original = ct_adapter._simulate_idt_forward_sa
     returned = dict()
 
     def spy(**kwargs):
@@ -1605,7 +1606,7 @@ def _run_adjoint_sa_with_spy(ct_adapter):
         returned[(kwargs['r'], kwargs['t'])] = result
         return result
 
-    with patch.object(ct_adapter, '_simulate_idt_adjoint_sa', side_effect=spy):
+    with patch.object(ct_adapter, '_simulate_idt_forward_sa', side_effect=spy):
         top_sa = ct_adapter.get_sa_coefficients()
     return returned, top_sa
 
@@ -1617,21 +1618,21 @@ def _sa_entries_at(sa_dict: dict, r: int, T: float) -> list:
             for P, t_data in p_data.items() if T in t_data]
 
 
-def test_adjoint_sa_skips_point_the_shared_detection_voids(caplog):
+def test_forward_sa_skips_point_the_shared_detection_voids(caplog):
     """
     At 800 K, 10 bar, phi = 1 on the reduced CH4 model, the point does not ignite within the horizon.
     Before R1, ``max_radical_dt`` selected O2(2), which never grows: the production path voided the point by the
-    growth clause, while the adjoint SA path reported the first sample time (1.1095359569543538e-11 s) with 29
+    growth clause, while the forward SA path reported the first sample time (1.1095359569543538e-11 s) with 29
     kinetic and 8 thermo coefficients. Under R1 the pick is CH3OO(26), whose d[X]/dt peaks in the last 10
-    samples, so the late-index clause voids it. Either way the adjoint path shares the production detection, so
+    samples, so the late-index clause voids it. Either way the forward path shares the production detection, so
     the point must be skipped: no crash (the call returns), no silent zero (no entry at all under 800 K, neither
     real nor zero coefficients), and one log line.
     """
     ct_adapter = _ch4_phi1_adapter('max_radical_dt', [800.0])
     with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
-        returned, top_sa = _run_adjoint_sa_with_spy(ct_adapter)
+        returned, top_sa = _run_forward_sa_with_spy(ct_adapter)
 
-    # The production path voids this point; the adjoint path must reach the same verdict.
+    # The production path voids this point; the forward path must reach the same verdict.
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][800.0] is None
     assert returned[(0, 800.0)][:3] == (None, dict(), dict())
     assert returned[(0, 800.0)][3].refusal is Refusal.LATE_INDEX
@@ -1643,26 +1644,26 @@ def test_adjoint_sa_skips_point_the_shared_detection_voids(caplog):
     assert 'T=800.0 K' in skipped[0].getMessage()
 
 
-def test_adjoint_sa_reports_coefficients_where_ignition_is_detected(caplog):
+def test_forward_sa_reports_coefficients_where_ignition_is_detected(caplog):
     """
     Control for the skip test: under ``max_dOHdt``, 800 K does not ignite within the horizon and 1600 K does.
     The same consumer must skip 800 K with one log line and write non-zero coefficients under 1600 K, so an
-    absent entry means a skip and a present entry carries real sensitivities. Production and adjoint SA must
+    absent entry means a skip and a present entry carries real sensitivities. Production and forward SA must
     agree on which of the two points ignited.
     """
     ct_adapter = _ch4_phi1_adapter('max_dOHdt', [800.0, 1600.0])
     with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
-        returned, top_sa = _run_adjoint_sa_with_spy(ct_adapter)
+        returned, top_sa = _run_forward_sa_with_spy(ct_adapter)
 
     assert ct_adapter.reactor_idt_dict[0][1.0][10.0][800.0] is None
     assert returned[(0, 800.0)][:3] == (None, dict(), dict())
     assert _sa_entries_at(top_sa, 0, 800.0) == []
 
     production_idt = ct_adapter.reactor_idt_dict[1][1.0][10.0][1600.0]
-    adjoint_idt, kinetics_sa, thermo_sa, detection = returned[(1, 1600.0)]
+    forward_idt, kinetics_sa, thermo_sa, detection = returned[(1, 1600.0)]
     assert detection.refusal is None and detection.index is not None
-    assert production_idt is not None and adjoint_idt is not None
-    assert abs(adjoint_idt - production_idt) <= 1e-3 * production_idt
+    assert production_idt is not None and forward_idt is not None
+    assert abs(forward_idt - production_idt) <= 1e-3 * production_idt
     assert len(kinetics_sa) > 0 and all(v != 0 for v in kinetics_sa.values())
     assert sorted(_sa_entries_at(top_sa, 1, 1600.0)) == [('kinetics', 1.0, 10.0), ('thermo', 1.0, 10.0)]
     assert any(v != 0 for v in top_sa['kinetics']['IDT'][1][1.0][10.0][1600.0].values())
@@ -1670,9 +1671,9 @@ def test_adjoint_sa_reports_coefficients_where_ignition_is_detected(caplog):
     assert len(skipped) == 1 and 'T=800.0 K' in skipped[0]
 
 
-def test_production_and_adjoint_sa_watch_the_same_species():
+def test_production_and_forward_sa_watch_the_same_species():
     """
-    Under ``max_radical_dt`` the production path and the forward/adjoint SA path select the watched species
+    Under ``max_radical_dt`` the production path and the forward SA path select the watched species
     through one method, so both hand the shared detection the same label at the same point.
     """
     ct_adapter = _ch4_phi1_adapter('max_radical_dt', [1600.0])
@@ -1688,10 +1689,24 @@ def test_production_and_adjoint_sa_watch_the_same_species():
 
     with patch('t3.simulate.cantera_idt.find_idt_index', side_effect=spy_find_idt_index):
         ct_adapter.simulate_idt_for_a_point(save_fig=False, **point)
-        ct_adapter._simulate_idt_adjoint_sa(**point)
+        ct_adapter._simulate_idt_forward_sa(**point)
 
     assert len(labels) == 2
     assert labels[0] is not None and labels[0] == labels[1]
+
+
+def test_forward_and_adjoint_run_the_same_method_and_only_adjoint_warns():
+    """``idt_sa_method: adjoint`` is a deprecated alias: it runs the forward method, and logs one warning per call."""
+    adapter = _ch4_phi1_adapter('max_dOHdt', [1600.0])
+    for method, n_warnings in (('forward', 0), ('adjoint', 1)):
+        adapter.idt_sa_method = method
+        with patch.object(adapter, '_get_sa_coefficients_forward', return_value={'from': method}) as forward, \
+                patch.object(adapter, '_get_sa_coefficients_brute_force') as brute_force, \
+                patch.object(adapter.logger, 'warning') as warning:
+            assert adapter.get_sa_coefficients() == {'from': method}
+        forward.assert_called_once_with()
+        brute_force.assert_not_called()
+        assert [call.args for call in warning.call_args_list] == [(ADJOINT_DEPRECATION_WARNING,)] * n_warnings
 
 
 def teardown_module():
@@ -1780,18 +1795,18 @@ class _RecordingExecutor:
 def test_sensitivity_max_idt_reaches_every_horizon():
     """
     ``sensitivity.max_idt`` reaches every live horizon. ch4_25's 800 K point ignites at 1.572 s: at the 1 s default
-    it is refused, at 2 s the production path and the adjoint SA path both report it, the prescan integrates to
+    it is refused, at 2 s the production path and the forward SA path both report it, the prescan integrates to
     2 s, every brute-force task is submitted with 2 s, and an experimental point's horizon floor is 2 s.
     """
     adapter = _ch4_phi1_adapter('max_radical_dt', [800.0], max_idt=2.0)
     assert adapter.max_idt == 2.0
     with patch.object(adapter, '_prescan_radical', wraps=adapter._prescan_radical) as prescan:
-        returned, _ = _run_adjoint_sa_with_spy(adapter)
+        returned, _ = _run_forward_sa_with_spy(adapter)
     production = adapter.reactor_idt_dict[0][1.0][10.0][800.0]
     assert production == pytest.approx(1.572, rel=1e-3)
-    adjoint_idt, kinetics_sa, _, detection = returned[(0, 800.0)]
+    forward_idt, kinetics_sa, _, detection = returned[(0, 800.0)]
     assert detection.refusal is None and len(kinetics_sa) > 0
-    assert abs(adjoint_idt - production) <= 1e-3 * production
+    assert abs(forward_idt - production) <= 1e-3 * production
     assert prescan.call_args.kwargs['max_idt'] == 2.0
 
     _RecordingExecutor.submits.clear()
@@ -2224,8 +2239,8 @@ def test_brute_force_sa_writes_its_report(caplog):
     assert len(warnings) == 1 and 'T=1600.0 K' in warnings[0]
 
 
-def _nh3_adjoint_adapter(T, P, phis) -> CanteraIDT:
-    """Build an adjoint-SA, ``max_radical_dt`` adapter on the NH3 test model (iteration 0) for one reactor."""
+def _nh3_forward_adapter(T, P, phis) -> CanteraIDT:
+    """Build a forward-SA, ``max_radical_dt`` adapter on the NH3 test model (iteration 0) for one reactor."""
     t3 = run_minimal(project_directory=TEST_DIR_IDT)
     t3.iteration = 0
     t3.set_paths()
@@ -2235,17 +2250,17 @@ def _nh3_adjoint_adapter(T, P, phis) -> CanteraIDT:
                          {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
                          {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
     t3.t3['sensitivity']['idt_criterion'] = 'max_radical_dt'
-    t3.t3['sensitivity']['idt_sa_method'] = 'adjoint'
+    t3.t3['sensitivity']['idt_sa_method'] = 'forward'
     t3.t3['sensitivity']['save_sa_yaml'] = True
     return _make_idt_adapter(t3)
 
 
-def _detection_only_adjoint_point(adapter: CanteraIDT):
+def _detection_only_forward_point(adapter: CanteraIDT):
     """
-    Return a stand-in for ``adapter._simulate_idt_adjoint_sa`` that integrates the point and runs the real
+    Return a stand-in for ``adapter._simulate_idt_forward_sa`` that integrates the point and runs the real
     detection on its trace, but registers no sensitivity parameter, so it returns no coefficient. On the NH3 model
     (1,074 parameters) the real call takes about 4 minutes per point; the reporting under test needs only the
-    detection. ``test_adjoint_sa_reports_a_non_igniting_median`` drives the real call end to end.
+    detection. ``test_forward_sa_reports_a_non_igniting_median`` drives the real call end to end.
     """
     def detection_only(r, t, p, x, phi, infile, energy='on', max_idt=None, sa_observable=None):
         time_history = adapter._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt)
@@ -2256,17 +2271,17 @@ def _detection_only_adjoint_point(adapter: CanteraIDT):
     return detection_only
 
 
-def test_adjoint_sa_reports_a_point_read_at_another_species_ignition(caplog):
+def test_forward_sa_reports_a_point_read_at_another_species_ignition(caplog):
     """
     NH3, 1500 K, 1 bar, phi in {0.5, 1.0}, ``max_radical_dt``: the median point (phi = 1.0) prescans OH(27), which
-    the adjoint SA path holds as the reactor's observable. At phi = 0.5 the point's own pick is NO(14), which
+    the forward SA path holds as the reactor's observable. At phi = 0.5 the point's own pick is NO(14), which
     outpeaks OH in the lean mixture, so that row is d ln[OH(27)]/d ln p read at NO(14)'s ignition time. Both points
     ignite (counted first); the row is kept, one info line names the point, one warning per reactor carries the
     count, and the run report records the observable and each point's ``idt_species``. The sensitivity extraction
-    is skipped (see ``_detection_only_adjoint_point``); the prescan, detection and reporting are real.
+    is skipped (see ``_detection_only_forward_point``); the prescan, detection and reporting are real.
     """
-    adapter = _nh3_adjoint_adapter(1500, 1, [0.5, 1.0])
-    with patch.object(adapter, '_simulate_idt_adjoint_sa', side_effect=_detection_only_adjoint_point(adapter)), \
+    adapter = _nh3_forward_adapter(1500, 1, [0.5, 1.0])
+    with patch.object(adapter, '_simulate_idt_forward_sa', side_effect=_detection_only_forward_point(adapter)), \
             caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
         adapter.get_sa_coefficients()
     report = read_yaml_file(adapter.paths['SA IDT report'])
@@ -2279,14 +2294,14 @@ def test_adjoint_sa_reports_a_point_read_at_another_species_ignition(caplog):
     assert sorted(phi for _, phi, _ in _sa_entries_at(adapter.idt_sa_dict, 0, 1500.0)) == [0.5, 0.5, 1.0, 1.0]
     lines = [record.getMessage() for record in caplog.records if 'ignition located by' in record.getMessage()]
     assert len(lines) == 1 and 'phi=0.5' in lines[0] and 'NO(14)' in lines[0] and 'OH(27)' in lines[0]
-    warnings = [m for m in _sa_warnings(caplog) if m.startswith('Adjoint SA, reactor 0:')]
+    warnings = [m for m in _sa_warnings(caplog) if m.startswith('Forward SA, reactor 0:')]
     assert len(warnings) == 1 and 'at 1 of 2 igniting points' in warnings[0]
 
 
-def test_adjoint_sa_reports_a_non_igniting_median(caplog):
+def test_forward_sa_reports_a_non_igniting_median(caplog):
     """
     Reduced CH4 on [790, 809.5, 830] K, ``max_radical_dt``: the median 809.5 K does not ignite, so the prescan
-    holds CH3OO(26); the only igniting point, 830 K, locates its ignition by OH(6). The real adjoint call runs
+    holds CH3OO(26); the only igniting point, 830 K, locates its ignition by OH(6). The real forward call runs
     end to end: the row is kept with real coefficients, and the info line, the warning and the report say so.
     """
     adapter = _ch4_phi1_adapter('max_radical_dt', [800.0], save_sa_yaml=True)
@@ -2302,7 +2317,7 @@ def test_adjoint_sa_reports_a_non_igniting_median(caplog):
     assert any(v != 0 for v in adapter.idt_sa_dict['kinetics']['IDT'][0][1.0][10.0][830.0].values())
     lines = [record.getMessage() for record in caplog.records if 'ignition located by' in record.getMessage()]
     assert len(lines) == 1 and 'T=830.0 K' in lines[0]
-    warnings = [m for m in _sa_warnings(caplog) if m.startswith('Adjoint SA, reactor 0:')]
+    warnings = [m for m in _sa_warnings(caplog) if m.startswith('Forward SA, reactor 0:')]
     assert len(warnings) == 1 and 'at 1 of 1 igniting points' in warnings[0]
 
 

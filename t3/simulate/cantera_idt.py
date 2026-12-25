@@ -53,6 +53,10 @@ NONSTANDARD_ELEMENT_ATOMIC_NUMBERS = {'D': 1, 'T': 1, 'Ci': 6, 'Oi': 8, 'X': 0}
 # in the Ci/Oi style would mean Z = 7. The readings differ in parity, so either guess could silently move a
 # species into or out of the odd-electron filter of max_radical_dt. No test mechanism declares 'Ni'.
 AMBIGUOUS_ELEMENT_LABELS = ('Ni',)
+# Logged once per sensitivity analysis when the input file asks for idt_sa_method: adjoint.
+ADJOINT_DEPRECATION_WARNING = ('idt_sa_method: adjoint is a deprecated alias of forward. Cantera runs forward '
+                               'sensitivity analysis here, whose cost grows with the number of reactions and species. '
+                               'Use idt_sa_method: forward.')
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 P_UNIT_CONVERSION = {'bar': 1, 'atm': 1.01325, 'Pa': 1e-5}
 
@@ -139,7 +143,7 @@ class CanteraIDT(SimulateAdapter):
     CanteraIDT is a SimulateAdapter that runs ignition-delay-time (IDT) simulations
     mimicking a shock tube experiment. It uses Cantera's ``IdealGasReactor``
     (closed, adiabatic, constant-volume) to model the post-reflected-shock state.
-    Optionally followed by a brute-force or adjoint sensitivity analysis
+    Optionally followed by a brute-force or forward sensitivity analysis
     that perturbs each species' enthalpy and each reaction's rate coefficient.
 
     Args:
@@ -209,7 +213,7 @@ class CanteraIDT(SimulateAdapter):
         self.delta_k = sensitivity.get('delta_k', DELTA_K)
         self.adaptive_perturbation = sensitivity.get('adaptive_perturbation', False)
         self.experimental_idt_path = sensitivity.get('experimental_idt_path', None)
-        # The integration horizon of every IDT trace, seconds: production, brute-force and adjoint SA, prescan.
+        # The integration horizon of every IDT trace, seconds: production, brute-force and forward SA, prescan.
         self.max_idt = sensitivity.get('max_idt', 1.0)
         # The largest share of refused working points of the nominal run that is accepted.
         self.max_idt_refusal_fraction = sensitivity.get('max_idt_refusal_fraction', 1.0)
@@ -660,7 +664,7 @@ class CanteraIDT(SimulateAdapter):
           ``time_history``, falling back to the init-time label if it selects none.
 
         The production path (:meth:`simulate_idt_for_a_point`) and the
-        forward/adjoint SA path (:meth:`_simulate_idt_adjoint_sa`) both call this,
+        forward SA path (:meth:`_simulate_idt_forward_sa`) both call this,
         so they hand the shared detection the same species.
 
         Args:
@@ -832,8 +836,9 @@ class CanteraIDT(SimulateAdapter):
 
     def get_sa_coefficients(self) -> dict | None:
         """
-        Run the IDT sensitivity analysis. Dispatches to adjoint or brute-force based on
-        ``self.idt_sa_method``. Tuning knobs (``top_SA_species``, ``top_SA_reactions``,
+        Run the IDT sensitivity analysis. Dispatches to forward or brute-force based on
+        ``self.idt_sa_method``; ``adjoint`` is a deprecated alias of ``forward`` and logs
+        :data:`ADJOINT_DEPRECATION_WARNING`. Tuning knobs (``top_SA_species``, ``top_SA_reactions``,
         ``max_sa_workers``, and whether to dump YAML) are read from
         ``self.t3['sensitivity']`` — no kwargs.
 
@@ -842,7 +847,9 @@ class CanteraIDT(SimulateAdapter):
         defaults to True) is truthy.
         """
         if self.idt_sa_method == 'adjoint':
-            return self._get_sa_coefficients_adjoint()
+            (self.logger or py_logger).warning(ADJOINT_DEPRECATION_WARNING)
+        if self.idt_sa_method in ('forward', 'adjoint'):
+            return self._get_sa_coefficients_forward()
         return self._get_sa_coefficients_brute_force()
 
     def _sa_opts(self) -> tuple[int, int, int, bool]:
@@ -1052,7 +1059,7 @@ class CanteraIDT(SimulateAdapter):
                            [{'index': i, 'name': self.model.species(i).name} for i in chosen['thermo']]})
         return {'idt_sa_top_rop_reactions': top_reactions, 'idt_sa_top_rop_species': top_species, 'points': points}
 
-    def _simulate_idt_adjoint_sa(self,
+    def _simulate_idt_forward_sa(self,
                                  r: int,
                                  t: float,
                                  p: float,
@@ -1064,7 +1071,7 @@ class CanteraIDT(SimulateAdapter):
                                  sa_observable: str | None = None,
                                  ) -> tuple[float | None, dict, dict, Detection]:
         """
-        Run a single IDT simulation with Cantera's built-in adjoint sensitivity analysis.
+        Run a single IDT simulation with Cantera's built-in forward sensitivity analysis.
 
         Args:
             sa_observable: The species or ``'temperature'`` whose sensitivity is
@@ -1105,7 +1112,7 @@ class CanteraIDT(SimulateAdapter):
         # Store sensitivity matrix at each time step
         sa_history: list[np.ndarray] = list()
 
-        obs_name = self._adjoint_observable(sa_observable)
+        obs_name = self._forward_observable(sa_observable)
 
         time_ = 0.0
         while time_ < max_idt:
@@ -1141,9 +1148,9 @@ class CanteraIDT(SimulateAdapter):
 
         return idt, kinetics_sa, thermo_sa, detection
 
-    def _adjoint_observable(self, sa_observable: str | None) -> str:
+    def _forward_observable(self, sa_observable: str | None) -> str:
         """
-        Return the observable whose sensitivities the adjoint SA path extracts: ``sa_observable`` when given,
+        Return the observable whose sensitivities the forward SA path extracts: ``sa_observable`` when given,
         else ``'temperature'`` under ``max_dTdt``, else the init-time radical label.
 
         Args:
@@ -1155,12 +1162,12 @@ class CanteraIDT(SimulateAdapter):
             return 'temperature'
         return self.radical_label or 'temperature'
 
-    def _get_sa_coefficients_adjoint(self) -> dict | None:
+    def _get_sa_coefficients_forward(self) -> dict | None:
         """
-        Run adjoint (Cantera built-in) IDT sensitivity analysis. A single simulation per
+        Run forward (Cantera built-in) IDT sensitivity analysis. A single simulation per
         condition extracts dln[observable]/dln[k_i] at t=IDT.
 
-        A working point where no ignition is detected (``_simulate_idt_adjoint_sa``
+        A working point where no ignition is detected (``_simulate_idt_forward_sa``
         returns ``None``) is skipped with one info log line: it gets no entry under its
         temperature, rather than an entry of zero coefficients. This matches the
         brute-force path, where :func:`compute_idt_sa` skips a point whose nominal IDT
@@ -1177,7 +1184,7 @@ class CanteraIDT(SimulateAdapter):
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
-            self.logger.info('Running adjoint IDT SA...')
+            self.logger.info('Running forward IDT SA...')
         if not self.reactor_idt_dict:
             self.simulate()
 
@@ -1185,7 +1192,7 @@ class CanteraIDT(SimulateAdapter):
         equivalence_ratios, concentration_combinations = self.get_concentration_combinations()
 
         idt_sa_dict: dict = {'thermo': {'IDT': dict()}, 'kinetics': {'IDT': dict()}}
-        report: dict = {'method': 'adjoint', 'max_idt': self.max_idt, 'reactors': list()}
+        report: dict = {'method': 'forward', 'max_idt': self.max_idt, 'reactors': list()}
 
         for r, reactor in enumerate(self.rmg['reactors']):
             T_list, P_list = get_t_and_p_lists(reactor)
@@ -1217,16 +1224,16 @@ class CanteraIDT(SimulateAdapter):
                 mid = len(points) // 2
                 T_mid, P_mid, X_mid, _ = points[mid]
                 sa_observable = self._prescan_radical(infile=infile, T=T_mid, P=P_mid, X=X_mid, max_idt=self.max_idt)
-                py_logger.info(f'Adjoint SA: prescan selected radical "{sa_observable}" '
+                py_logger.info(f'Forward SA: prescan selected radical "{sa_observable}" '
                                f'at T={T_mid} K, P={P_mid} bar')
-            observable = self._adjoint_observable(sa_observable)
+            observable = self._forward_observable(sa_observable)
             reactor_report = {'reactor': r, 'observable': observable, 'igniting': 0, 'mismatched': 0,
                               'points': list()}
             report['reactors'].append(reactor_report)
 
             for T, P, X, phi in points:
                 key_phi = phi if phi is not None else 0
-                idt, kin_sa, thermo_sa, detection = self._simulate_idt_adjoint_sa(
+                idt, kin_sa, thermo_sa, detection = self._simulate_idt_forward_sa(
                     r=r, t=T, p=P, x=X, phi=phi, infile=infile, max_idt=self.max_idt,
                     sa_observable=sa_observable,
                 )
@@ -1237,13 +1244,13 @@ class CanteraIDT(SimulateAdapter):
                 if idt is None:
                     horizon = (f'; the trace ended while the mixture was still heating at max_idt = {self.max_idt:g} s, '
                                f'raise sensitivity.max_idt' if detection.horizon_ended else '')
-                    py_logger.info(f'Adjoint SA: no ignition detected for reactor {r} at T={T} K, '
+                    py_logger.info(f'Forward SA: no ignition detected for reactor {r} at T={T} K, '
                                    f'P={P} bar, phi={phi} ({describe_refusal(detection)}{horizon}); point skipped')
                     continue
                 reactor_report['igniting'] += 1
                 if detection.watched is not None and detection.watched != observable:
                     reactor_report['mismatched'] += 1
-                    py_logger.info(f'Adjoint SA, reactor {r}, T={T} K, P={P} bar, phi={phi}: ignition located by '
+                    py_logger.info(f'Forward SA, reactor {r}, T={T} K, P={P} bar, phi={phi}: ignition located by '
                                    f'{detection.watched}; coefficients are for {observable} at that time.')
 
                 for token, sa_data in [('kinetics', kin_sa), ('thermo', thermo_sa)]:
@@ -1251,7 +1258,7 @@ class CanteraIDT(SimulateAdapter):
                     sa_node.setdefault(key_phi, {}).setdefault(P, {}).setdefault(T, {})
                     sa_node[key_phi][P][T].update(sa_data)
             if reactor_report['mismatched']:
-                py_logger.warning(f"Adjoint SA, reactor {r}: at {reactor_report['mismatched']} of "
+                py_logger.warning(f"Forward SA, reactor {r}: at {reactor_report['mismatched']} of "
                                   f"{reactor_report['igniting']} igniting points the ignition was located by another "
                                   f"species than the held observable {observable}; their coefficients are "
                                   f"d ln[{observable}]/d ln p at that species' ignition time (see the info lines"
@@ -1916,7 +1923,7 @@ def find_idt_index(time_history: ct.SolutionArray,
     Locate the ignition sample of a trace, or report which clause voided it.
 
     This is the single IDT detection of the module: :func:`compute_idt` (the production
-    path, whose result brute-force SA also reads) and the forward/adjoint SA path both
+    path, whose result brute-force SA also reads) and the forward SA path both
     call it, so every path applies the same guards to the same trace. It logs nothing:
     the caller reports the returned record at the caller's own frequency.
 
