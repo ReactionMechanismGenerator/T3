@@ -443,10 +443,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#create-the-rmg-conda-environment-and-compile-rmg-py" class="md-nav__link">
+  <a href="#create-the-rmg-conda-environment" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Create the RMG conda environment and compile RMG-Py
+        Create the RMG conda environment
       
     </span>
   </a>
@@ -458,6 +458,17 @@
     <span class="md-ellipsis">
       
         Set environment variables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#keep-rmg_path-unset" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keep RMG_PATH unset
       
     </span>
   </a>
@@ -986,10 +997,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#create-the-rmg-conda-environment-and-compile-rmg-py" class="md-nav__link">
+  <a href="#create-the-rmg-conda-environment" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Create the RMG conda environment and compile RMG-Py
+        Create the RMG conda environment
       
     </span>
   </a>
@@ -1001,6 +1012,17 @@
     <span class="md-ellipsis">
       
         Set environment variables
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#keep-rmg_path-unset" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Keep RMG_PATH unset
       
     </span>
   </a>
@@ -1128,11 +1150,16 @@ bash<span class="w"> </span>Miniforge3-<span class="k">$(</span>uname<span class
 </tr>
 <tr>
 <td><strong>RMG-database</strong></td>
-<td>(filesystem only)</td>
+<td><code>rmg_env</code></td>
 <td>thermo / kinetics / transport data used by both RMG and ARC</td>
 </tr>
 </tbody>
 </table>
+<p><code>rmg_env</code> is pinned in one file, <code>devtools/rmg_env.yml</code>: the <code>rmg</code> release, its
+Python, the <code>rmgdatabase</code> package of the same release, and a floor on
+<code>numdifftools</code>. Both installation options below and T3's CI build <code>rmg_env</code>
+from that file. RMG-Py and RMG-database are installed as conda packages, so
+neither repository is cloned or compiled.</p>
 <div class="admonition note">
 <p class="admonition-title">Why two conda environments?</p>
 <p>T3 itself never imports <code>rmg-py</code>; it only shells out to RMG and Arkane.
@@ -1148,18 +1175,19 @@ rebuilding RMG.  Both environments must exist for T3 to run end-to-end.</p>
 make<span class="w"> </span>install
 </code></pre></div>
 
-<p>This clones ARC, RMG-Py, and RMG-database into the parent folder if they
-are not already there, creates both <code>t3_env</code> and <code>rmg_env</code>, compiles
-RMG-Py and ARC, and installs a custom updated version of PyRDL.
-It may take a while (RMG-Py's Cython compile is the slow step).</p>
+<p>This creates <code>rmg_env</code> from <code>devtools/rmg_env.yml</code>, creates <code>t3_env</code>, clones
+ARC into the parent folder if it is not already there and compiles it, and
+installs a custom updated version of PyRDL. Last, it runs
+<code>devtools/check_rmg_env.py</code>, which stops the install with a list of failures
+if <code>rmg_env</code> does not match <code>devtools/rmg_env.yml</code> (see
+<a href="#keep-rmg_path-unset">Keep <code>RMG_PATH</code> unset</a>).</p>
 <h3 id="option-2-manual-installation">Option 2: Manual installation<a class="headerlink" href="#option-2-manual-installation" title="Permanent link">&para;</a></h3>
 <h4 id="clone-repositories">Clone repositories<a class="headerlink" href="#clone-repositories" title="Permanent link">&para;</a></h4>
-<p>Clone all four repositories (e.g., under <code>~/Code/</code>):</p>
+<p>Clone T3 and ARC (e.g., under <code>~/Code/</code>). RMG-Py and RMG-database come as
+conda packages in <code>rmg_env</code>, so do not clone them:</p>
 <div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code
 git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ReactionMechanismGenerator/T3.git
 git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ReactionMechanismGenerator/ARC.git
-git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ReactionMechanismGenerator/RMG-Py.git
-git<span class="w"> </span>clone<span class="w"> </span>https://github.com/ReactionMechanismGenerator/RMG-database.git
 </code></pre></div>
 
 <h4 id="create-the-t3-conda-environment">Create the T3 conda environment<a class="headerlink" href="#create-the-t3-conda-environment" title="Permanent link">&para;</a></h4>
@@ -1178,26 +1206,61 @@ bash<span class="w"> </span>devtools/install_pyrdl.sh<span class="w"> </span>t3_
 make<span class="w"> </span>compile
 </code></pre></div>
 
-<h4 id="create-the-rmg-conda-environment-and-compile-rmg-py">Create the RMG conda environment and compile RMG-Py<a class="headerlink" href="#create-the-rmg-conda-environment-and-compile-rmg-py" title="Permanent link">&para;</a></h4>
+<h4 id="create-the-rmg-conda-environment">Create the RMG conda environment<a class="headerlink" href="#create-the-rmg-conda-environment" title="Permanent link">&para;</a></h4>
 <p>T3 spawns RMG and Arkane as subprocesses inside <code>rmg_env</code>, so this step is
-<strong>required</strong> even though T3 itself never imports <code>rmg-py</code>.</p>
-<div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/RMG-Py
-mamba<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-f<span class="w"> </span>environment.yml
-conda<span class="w"> </span>activate<span class="w"> </span>rmg_env
-make
-conda<span class="w"> </span>deactivate
+<strong>required</strong> even though T3 itself never imports <code>rmg-py</code>. Create it from T3's
+spec file, and add no other package to it:</p>
+<div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/T3
+mamba<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-f<span class="w"> </span>devtools/rmg_env.yml
 </code></pre></div>
 
+<div class="admonition warning">
+<p class="admonition-title"><code>rmg_env</code> needs <code>numdifftools&gt;=0.9.41</code> from conda-forge</p>
+<p>Arkane imports <code>numdifftools</code>. Version 0.9.39, the one on the <code>rmg</code>
+channel, calls <code>np.finfo().machar</code>, which the numpy that RMG uses no
+longer has, so with it <code>import arkane</code> fails. <code>devtools/rmg_env.yml</code>
+already asks for the conda-forge version. If you built <code>rmg_env</code> another
+way and see an Arkane import error that mentions <code>machar</code>, install the
+newer version into <code>rmg_env</code>:</p>
+<p><code>bash
+mamba install -n rmg_env "conda-forge::numdifftools&gt;=0.9.41"</code></p>
+</div>
 <h4 id="set-environment-variables">Set environment variables<a class="headerlink" href="#set-environment-variables" title="Permanent link">&para;</a></h4>
 <p>Add the following to your <code>~/.bashrc</code> (or <code>~/.zshrc</code> on macOS):</p>
-<div class="codehilite"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">PYTHONPATH</span><span class="o">=</span><span class="nv">$PYTHONPATH</span>:~/Code/T3:~/Code/ARC:~/Code/RMG-Py
-<span class="nb">export</span><span class="w"> </span><span class="nv">RMG_DB_PATH</span><span class="o">=</span>~/Code/RMG-database
+<div class="codehilite"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">PYTHONPATH</span><span class="o">=</span><span class="nv">$PYTHONPATH</span>:~/Code/T3:~/Code/ARC
 </code></pre></div>
 
 <p>Then reload your shell:</p>
 <div class="codehilite"><pre><span></span><code><span class="nb">source</span><span class="w"> </span>~/.bashrc
 </code></pre></div>
 
+<p>Do not set <code>RMG_DB_PATH</code>: ARC finds the database that the <code>rmgdatabase</code>
+package installed in <code>rmg_env</code>, which is the one RMG itself reads.</p>
+<h4 id="keep-rmg_path-unset">Keep <code>RMG_PATH</code> unset<a class="headerlink" href="#keep-rmg_path-unset" title="Permanent link">&para;</a></h4>
+<p>ARC runs RMG and Arkane in <code>rmg_env</code>. If ARC's <code>RMG_PATH</code> setting names an
+RMG-Py source tree, ARC puts that tree on the child's <code>PYTHONPATH</code>, and it
+replaces the pinned <code>rmgpy</code> package. ARC sets <code>RMG_PATH</code> by itself when it
+finds any of these:</p>
+<ul>
+<li>an exported <code>RMG_PATH</code> variable;</li>
+<li>a <code>PYTHONPATH</code> entry that contains <code>RMG-Py</code>;</li>
+<li>a folder <code>~/Code/RMG-Py</code> (or <code>$GITHUB_WORKSPACE/RMG-Py</code>).</li>
+</ul>
+<p>So do not export <code>RMG_PATH</code>, and remove RMG-Py from <code>PYTHONPATH</code>. If you keep
+an RMG-Py clone at <code>~/Code/RMG-Py</code> for other work, add this line to
+<code>~/.arc/settings.py</code> (create the file if it does not exist):</p>
+<div class="codehilite"><pre><span></span><code><span class="n">RMG_PATH</span> <span class="o">=</span> <span class="kc">None</span>
+</code></pre></div>
+
+<p>To confirm that <code>rmg_env</code> is the pinned environment and that ARC reaches it in
+package mode, run the same check that <code>make install</code> and CI run:</p>
+<div class="codehilite"><pre><span></span><code>conda<span class="w"> </span>activate<span class="w"> </span>t3_env
+<span class="nb">cd</span><span class="w"> </span>~/Code/T3
+python<span class="w"> </span>devtools/check_rmg_env.py
+</code></pre></div>
+
+<p>It ends with <code>rmg_env matches .../devtools/rmg_env.yml (package mode).</code>, or
+lists each failure and exits 1.</p>
 <h2 id="verify-the-installation">Verify the installation<a class="headerlink" href="#verify-the-installation" title="Permanent link">&para;</a></h2>
 <p>Activate the environment and run the test suite:</p>
 <div class="codehilite"><pre><span></span><code>conda<span class="w"> </span>activate<span class="w"> </span>t3_env
@@ -1206,7 +1269,7 @@ pytest<span class="w"> </span>tests/<span class="w"> </span>-x<span class="w"> <
 </code></pre></div>
 
 <p>All tests should pass. If you encounter import errors, verify that
-<code>PYTHONPATH</code> and <code>RMG_DB_PATH</code> are set correctly.</p>
+<code>PYTHONPATH</code> is set correctly and run <code>python devtools/check_rmg_env.py</code>.</p>
 <h2 id="optional-convenient-aliases">Optional: convenient aliases<a class="headerlink" href="#optional-convenient-aliases" title="Permanent link">&para;</a></h2>
 <p>Add these to your <code>~/.bashrc</code> (adjust paths accordingly):</p>
 <div class="codehilite"><pre><span></span><code><span class="nb">export</span><span class="w"> </span><span class="nv">t3_path</span><span class="o">=</span><span class="nv">$HOME</span><span class="s1">'/Code/T3'</span>
@@ -1227,20 +1290,15 @@ pytest<span class="w"> </span>tests/<span class="w"> </span>-x<span class="w"> <
 git<span class="w"> </span>pull<span class="w"> </span>origin<span class="w"> </span>main
 </code></pre></div>
 
-<p>You may also want to update ARC, RMG-Py, and RMG-database:</p>
+<p>You may also want to update ARC, and recompile it:</p>
 <div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/ARC<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>pull<span class="w"> </span>origin<span class="w"> </span>main
-<span class="nb">cd</span><span class="w"> </span>~/Code/RMG-Py<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>pull<span class="w"> </span>origin<span class="w"> </span>main
-<span class="nb">cd</span><span class="w"> </span>~/Code/RMG-database<span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span>git<span class="w"> </span>pull<span class="w"> </span>origin<span class="w"> </span>main
+make<span class="w"> </span>compile
 </code></pre></div>
 
-<p>Recompile ARC and RMG-Py with the latest changes:</p>
-<div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/ARC
-make<span class="w"> </span>compile
-
-<span class="nb">cd</span><span class="w"> </span>~/Code/RMG-Py
-conda<span class="w"> </span>activate<span class="w"> </span>rmg_env
-make
-conda<span class="w"> </span>deactivate
+<p>When <code>devtools/rmg_env.yml</code> changes, rebuild <code>rmg_env</code> from it:</p>
+<div class="codehilite"><pre><span></span><code><span class="nb">cd</span><span class="w"> </span>~/Code/T3
+conda<span class="w"> </span>env<span class="w"> </span>remove<span class="w"> </span>-n<span class="w"> </span>rmg_env
+mamba<span class="w"> </span>env<span class="w"> </span>create<span class="w"> </span>-f<span class="w"> </span>devtools/rmg_env.yml
 </code></pre></div>
 
 
