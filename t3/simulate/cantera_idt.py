@@ -192,6 +192,8 @@ class CanteraIDT(SimulateAdapter):
         self.experimental_smiles_advice: dict[str, str] = dict()  # What to do about a SMILES that is not mapped.
         # The detection of every point of the nominal run (simulate()), keyed by (r, φ, P, T).
         self.detections: dict[tuple, Detection] = dict()
+        # What simulate() logged on the refused points of the nominal run, None when no point was refused.
+        self.refusal_summary: str | None = None
         # The parameters brute-force SA perturbs at each point that ignited in the nominal run, by descending rate of
         # progress: sa_selection[(r, φ, P, T)][token] = [index, ...]. None when neither idt_sa_top_rop key is set,
         # and until simulate() has run.
@@ -208,6 +210,8 @@ class CanteraIDT(SimulateAdapter):
         self.experimental_idt_path = sensitivity.get('experimental_idt_path', None)
         # The integration horizon of every IDT trace, seconds: production, brute-force and adjoint SA, prescan.
         self.max_idt = sensitivity.get('max_idt', 1.0)
+        # The largest share of refused working points of the nominal run that is accepted.
+        self.max_idt_refusal_fraction = sensitivity.get('max_idt_refusal_fraction', 1.0)
 
         self.set_up()
         self.radical_label = self.determine_radical_label()
@@ -237,6 +241,7 @@ class CanteraIDT(SimulateAdapter):
     def simulate(self):
         """
         Simulate the mechanism and compute ignition delay times for every working point.
+        If points were refused, one warning gives their number and the file that lists them (:attr:`refusal_summary`).
         """
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
@@ -246,6 +251,30 @@ class CanteraIDT(SimulateAdapter):
                                                                    detections=detections, selection=selection)
         self.detections = detections
         self.sa_selection = selection
+        self.refusal_summary = self._summarize_refused_points()
+        if self.refusal_summary is not None:
+            # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
+            (self.logger or py_logger).warning(self.refusal_summary)
+
+    @property
+    def refused_points_path(self) -> str:
+        """The path of the file that lists the refused points."""
+        return os.path.join(self.paths['figs'], 'idt_refused_points.yaml')
+
+    def _summarize_refused_points(self) -> str | None:
+        """
+        Return one line on the refused points of the nominal run: their number and the file that lists them.
+        ``None`` when no point was refused.
+        """
+        points = len(self.detections)
+        refused = sum(detection.refusal is not None for detection in self.detections.values())
+        if not refused:
+            return None
+        if refused == points:
+            return (f'No IDT point was computed: no ignition was detected at any of the {points} IDT working points. '
+                    f'They are listed in {self.refused_points_path}.')
+        return (f'No ignition was detected at {refused} of {points} IDT working points; they have no IDT. '
+                f'They are listed in {self.refused_points_path}.')
 
     def simulate_idt_for_all_reactors(self,
                                       save_yaml: bool = True,
@@ -269,7 +298,8 @@ class CanteraIDT(SimulateAdapter):
           share the same length.
 
         Args:
-            save_yaml (bool): Whether to dump the resulting dict to ``figs/idt_dict.yaml``.
+            save_yaml (bool): Whether to dump the resulting dict to ``figs/idt_dict.yaml``, and the refused points
+                to ``figs/idt_refused_points.yaml`` (written with an empty list when there are none).
             save_fig (bool): Whether to draw IDT(1000/T) plots.
             energy (str): Cantera reactor energy mode (``'on' / 'off' / 'off after ignition'``).
             max_idt (float, optional): Hard upper bound on simulation time, seconds; ``sensitivity.max_idt``
@@ -281,6 +311,10 @@ class CanteraIDT(SimulateAdapter):
 
         Returns:
             dict: ``reactor_idt_dict[r][φ][P][T] = idt_seconds`` (or ``None`` on failure).
+
+        Raises:
+            RuntimeError: If the share of refused points is above ``sensitivity.max_idt_refusal_fraction``. The
+                files are written first.
         """
         max_idt = self._horizon(max_idt)
         reactor_idt_dict, point_detections = self.detect_idt_for_all_reactors(save_fig=save_fig, energy=energy,
@@ -289,10 +323,47 @@ class CanteraIDT(SimulateAdapter):
             report_detection(detection, point=f'reactor {r}, T={T} K, P={P} bar, phi={phi}', max_idt=max_idt)
         if detections is not None:
             detections.update(point_detections)
+        refused_points_path = None
         if save_yaml:
             os.makedirs(self.paths['figs'], exist_ok=True)
             save_yaml_file(os.path.join(self.paths['figs'], 'idt_dict.yaml'), reactor_idt_dict)
+            refused_points_path = self.refused_points_path
+            save_yaml_file(refused_points_path, self._describe_refused_points(point_detections))
+        self._check_refused_share(point_detections, refused_points_path)
         return reactor_idt_dict
+
+    def _describe_refused_points(self, detections: dict[tuple, Detection]) -> dict:
+        """
+        Return the content of ``idt_refused_points.yaml``: the number of points, of refused points, the limit in
+        use, and per refused point its condition (T in K, P in bar, φ keyed as in the IDT dict) and its reason.
+
+        Args:
+            detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
+        """
+        refused_points = [{'reactor': r, 'T': T, 'P': P, 'phi': phi,
+                           'refusal_name': detection.refusal.name,
+                           'refusal': detection.refusal.value,
+                           'horizon_ended': detection.horizon_ended}
+                          for (r, phi, P, T), detection in detections.items() if detection.refusal is not None]
+        return {'points': len(detections), 'refused': len(refused_points),
+                'max_idt_refusal_fraction': self.max_idt_refusal_fraction, 'refused_points': refused_points}
+
+    def _check_refused_share(self, detections: dict[tuple, Detection], refused_points_path: str | None) -> None:
+        """
+        Fail the simulation when the share of refused points is above :attr:`max_idt_refusal_fraction`.
+
+        Args:
+            detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
+            refused_points_path (str | None): The file that lists the refused points, ``None`` if none was written.
+        """
+        refused = sum(detection.refusal is not None for detection in detections.values())
+        if refused and refused / len(detections) > self.max_idt_refusal_fraction:
+            listed = f' The refused points are listed in {refused_points_path}.' if refused_points_path else ''
+            message = (f'No ignition was detected at {refused} of {len(detections)} IDT working points, above the limit '
+                       f'of {self.max_idt_refusal_fraction} set by sensitivity.max_idt_refusal_fraction.{listed}')
+            # The error stops T3, so t3.log has to say why before it is raised.
+            (self.logger or py_logger).error(message)
+            raise RuntimeError(message)
 
     def detect_idt_for_all_reactors(self,
                                     save_fig: bool = True,

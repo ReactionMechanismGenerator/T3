@@ -260,6 +260,16 @@ def test_t3_sensitivity_schema():
         T3Sensitivity(top_SA_reactions=-1)
 
 
+def test_max_idt_refusal_fraction():
+    """The largest share of refused IDT working points: 1 (never fails) by default, any finite number from 0 to 1."""
+    assert T3Sensitivity().max_idt_refusal_fraction == 1
+    for fraction in (0, 0.35, 1):
+        assert T3Sensitivity(max_idt_refusal_fraction=fraction).max_idt_refusal_fraction == fraction
+    for bad_fraction in (-0.01, 1.01, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(max_idt_refusal_fraction=bad_fraction)
+
+
 def test_idt_criterion_enum():
     """Test IDTCriterionEnum values, defaults, and validation."""
     assert IDTCriterionEnum.max_dOHdt.value == 'max_dOHdt'

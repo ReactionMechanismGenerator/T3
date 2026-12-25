@@ -1832,6 +1832,229 @@ def test_sensitivity_max_idt_defaults_to_one_second():
     assert detections[(0, 1.0, 10.0, 800.0)].horizon_ended is True
 
 
+def _refusal_limit_adapter(temperatures: list[float], limit: float) -> tuple[CanteraIDT, str]:
+    """
+    Return a ``max_dOHdt`` adapter on the reduced CH4 model with the given limit on the refused share, and the path of
+    its list of refused points. A list that an earlier test left there is removed.
+    """
+    adapter = _ch4_phi1_adapter('max_dOHdt', temperatures, max_idt_refusal_fraction=limit)
+    path = os.path.join(adapter.paths['figs'], 'idt_refused_points.yaml')
+    if os.path.isfile(path):
+        os.remove(path)
+    return adapter, path
+
+
+# Two refused points of five: 780 K and 800 K ignite after the 1 s horizon. One reactor per temperature.
+REFUSAL_LIMIT_GRID = [780.0, 800.0, 1200.0, 1400.0, 1600.0]
+REFUSAL_LIMIT_LIST = [{'reactor': 0, 'T': 780.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'BELOW_RADICAL_FLOOR',
+                       'refusal': 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION', 'horizon_ended': True},
+                      {'reactor': 1, 'T': 800.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'LATE_INDEX',
+                       'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}]
+
+
+def test_refusal_limit_above_the_share_passes_and_lists_the_refused_points():
+    """Two of five points refused under a limit of 0.5: the run passes, and the file lists exactly these two."""
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.5)
+    adapter.simulate()
+    idts = [adapter.reactor_idt_dict[r][1.0][10.0][T] for r, T in enumerate(REFUSAL_LIMIT_GRID)]
+    assert [idt is None for idt in idts] == [True, True, False, False, False]
+    assert read_yaml_file(path) == {'points': 5, 'refused': 2, 'max_idt_refusal_fraction': 0.5,
+                                    'refused_points': REFUSAL_LIMIT_LIST}
+
+
+def test_refusal_limit_below_the_share_fails_after_the_list_is_written():
+    """
+    Two of five points refused over a limit of 0.3: the run fails with one line that holds both counts, the limit,
+    the key that sets it and the path of the list, which is there. Without output files the run fails as well.
+    """
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.3)
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate()
+    message = str(error.value)
+    assert '2 of 5' in message and '0.3' in message and '\n' not in message
+    assert 'sensitivity.max_idt_refusal_fraction' in message and path in message
+    report = read_yaml_file(path)
+    assert (report['points'], report['refused'], report['max_idt_refusal_fraction']) == (5, 2, 0.3)
+    assert report['refused_points'] == REFUSAL_LIMIT_LIST
+
+    os.remove(path)
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False)
+    assert '2 of 5' in str(error.value) and path not in str(error.value)
+    assert not os.path.exists(path)
+
+
+def test_a_run_stopped_by_the_refusal_limit_says_so_in_the_log():
+    """The error that stops the run is in ``t3.log`` too, once: both counts and the path of the list."""
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.3)
+    adapter.logger.verbose = 20
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value}']
+    assert '2 of 5' in errors[0] and path in errors[0]
+
+
+def test_refusal_limit_equal_to_the_share_passes():
+    """The limit is the largest share that is accepted: one refused point of two at a limit of 0.5 does not fail."""
+    adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0.5)
+    adapter.simulate()
+    report = read_yaml_file(path)
+    assert report['refused'] / report['points'] == report['max_idt_refusal_fraction'] == 0.5
+
+
+def test_refusal_limit_with_no_refused_point():
+    """With no refused point the file is there with an empty list; a run with no point at all does not fail either."""
+    adapter, path = _refusal_limit_adapter([1600.0], limit=0)
+    adapter.simulate()
+    assert read_yaml_file(path) == {'points': 1, 'refused': 0, 'max_idt_refusal_fraction': 0, 'refused_points': []}
+    with patch.object(adapter, 'detect_idt_for_all_reactors', return_value=(dict(), dict())):
+        assert adapter.simulate_idt_for_all_reactors() == dict()
+    assert read_yaml_file(path)['points'] == 0
+
+
+def test_refusal_limit_does_not_count_perturbed_runs():
+    """At a limit of 0, ``worker`` still returns the refusal of its perturbed run as data and raises nothing."""
+    adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0)
+    os.makedirs(adapter.paths['SA'], exist_ok=True)
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+                    adapter.paths, adapter.rmg, adapter.logger, atol=adapter.atol, rtol=adapter.rtol)
+    assert result.perturbed is True
+    assert result.refusals == {(0, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}
+    assert result.idt[1][1.0][10.0][1600.0] is not None
+    assert not os.path.exists(path)
+
+
+@pytest.mark.parametrize('sa_method', ['adjoint', 'brute_force'])
+def test_a_run_goes_on_when_every_point_is_refused(sa_method, tmp_path):
+    """
+    T3's main loop on the reduced CH4 model at 780 and 800 K, where no point ignites within the 1 s horizon. RMG, the
+    flux diagrams and, for brute force, the pool and ``worker`` are stand-ins; the simulation, the sensitivity method,
+    the comparison with an experiment and the choice of parameters are real. None of them may raise. ``t3.log`` says
+    twice that no IDT point was computed: at the simulation, and between the reaction summary and the footer.
+    """
+    exp_path = tmp_path / 'experiment.yaml'
+    exp_path.write_text(yaml.safe_dump({'citation': 'One point',
+                                        'data': [{'T': 800, 'P': 10, 'phi': 1.0, 'idt': 1.5}]}))
+    adapter = _ch4_phi1_adapter('max_dOHdt', [780.0, 800.0], idt_sa_method=sa_method, save_sa_yaml=True, adapter=None,
+                                global_observables=['IDT'], experimental_idt_path=str(exp_path))
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.t3, t3.rmg = adapter.t3, adapter.rmg
+    # The main loop reads keys that the input schema fills in.
+    t3.rmg['species'] = [RMGSpecies(**species).model_dump() for species in t3.rmg['species']]
+    t3.t3['options']['max_T3_iterations'] = 4
+    t3.logger.verbose = 20
+    chosen = list()
+
+    def choose_parameters():
+        chosen.append(t3.determine_params_based_on_sa_idt())
+        assert chosen[-1] == (list(), list())
+        return False
+
+    def refused_worker(task, *args, **kwargs):
+        return WorkerResult(idt={0: {1.0: {10.0: {780.0: None}}}, 1: {1.0: {10.0: {800.0: None}}}},
+                            refusals={(0, 1.0, 10.0, 780.0): (Refusal.BELOW_RADICAL_FLOOR, True),
+                                      (1, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}, perturbed=True)
+
+    t3.restart = lambda: (4, False, False)  # (iteration_start, run_rmg_at_start, restart_rmg)
+    t3._generate_flux_diagrams = lambda: None
+    t3.determine_species_and_reactions_to_calculate = choose_parameters
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
+            patch('t3.simulate.cantera_idt.worker', refused_worker):
+        t3.execute()
+    assert len(chosen) == 1
+    comparison = read_yaml_file(os.path.join(t3.paths['SA'], 'idt_comparison.yaml'))
+    assert (comparison['n_points'], comparison['n_matched']) == (1, 0)
+    refused_points_path = os.path.join(t3.paths['figs'], 'idt_refused_points.yaml')
+    refused_points = read_yaml_file(refused_points_path)
+    assert (refused_points['points'], refused_points['refused']) == (2, 2)
+    with open(t3.logger.log_file) as f:
+        log = f.read()
+    text = 'No IDT point was computed'
+    assert log.count(text) == 2
+    assert log.index('Running a simulation using CanteraIDT') < log.index(text) < log.index(' IDT SA')
+    assert log.index('Reactions Summary:') < log.rindex(text) < log.index('Total T3 execution time')
+    lines = [line for line in log.splitlines() if text in line]
+    assert all('any of the 2 IDT working points' in line and refused_points_path in line for line in lines)
+
+
+def test_refused_points_are_summarized_once_in_the_log(caplog):
+    """
+    Two of five points refused at the default limit: one warning in ``t3.log`` with the counts and the list's path.
+    An adapter without a T3 logger gives the same warning through Python's logging.
+    """
+    def simulate_and_read_warnings(temperatures: list[float]) -> tuple[CanteraIDT, list[str]]:
+        adapter = _ch4_phi1_adapter('max_dOHdt', temperatures)
+        adapter.logger.verbose = 20
+        adapter.simulate()
+        with open(adapter.logger.log_file) as f:
+            return adapter, [line for line in f.read().splitlines() if line.startswith('WARNING:') and 'IDT' in line]
+
+    adapter, warnings = simulate_and_read_warnings(REFUSAL_LIMIT_GRID)
+    assert len(warnings) == 1
+    assert '2 of 5' in warnings[0]
+    assert os.path.join(adapter.paths['figs'], 'idt_refused_points.yaml') in warnings[0]
+    adapter.logger = None
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        adapter.simulate()
+    assert len([message for message in _sa_warnings(caplog) if '2 of 5' in message]) == 1
+    _, warnings = simulate_and_read_warnings([1600.0])
+    assert warnings == list()
+
+
+def test_a_cold_grid_does_not_stop_the_run_by_default():
+    """
+    Stoichiometric n-heptane at 0.5 bar does not ignite within 1 s at the three lowest of these temperatures. That is a
+    right answer, so without the key the run goes on, also when the ``sensitivity`` block did not pass the schema.
+    """
+    adapter = _idt_grid_adapter(3, ('n-heptane', 'CCCCCCC'), [727.4611, 1390.0990])
+    adapter.rmg['reactors'][0].update({'T': [727.4611, 798.8620, 854.7945, 1187.3150, 1390.0990], 'P': 0.5})
+    adapter.simulate()
+    assert [detection.refusal is not None for detection in adapter.detections.values()] == [True] * 3 + [False] * 2
+
+    adapter.t3['sensitivity'].pop('max_idt_refusal_fraction')
+    without_key = CanteraIDT(t3=adapter.t3, rmg=adapter.rmg, paths=adapter.paths, logger=adapter.logger)
+    assert without_key.max_idt_refusal_fraction == 1
+
+
+def _heptane_half_bar_trace(t: float) -> tuple[float | None, ct.SolutionArray]:
+    """Return the production IDT and the trace of stoichiometric n-heptane/air at 0.5 bar and ``t`` K."""
+    adapter = _idt_grid_adapter(3, ('n-heptane', 'CCCCCCC'), [t, t])
+    phis, (x,) = adapter.get_concentration_combinations()
+    point = dict(r=0, t=t, p=0.5, x=x, phi=phis[0], infile=adapter.paths['cantera annotated'], save_fig=False)
+    idt = adapter.simulate_idt_for_a_point(**point)
+    return idt, adapter.simulate_idt_for_a_point(return_time_history=True, **point)
+
+
+def test_two_stage_trace_reports_the_main_ignition():
+    """
+    n-Heptane at 1474 K and 0.5 bar heats in two steps: dT/dt falls to a third of its first peak near 0.16 ms, 90 K up,
+    before the main rise, which passes +400 K at 0.315 ms. The IDT, 0.321 ms, must be that of the main rise.
+    """
+    idt, trace = _heptane_half_bar_trace(1474.0157)
+    rise = trace.T - trace.T[0]
+    window = slice(int(np.argmax(rise >= 2)), int(np.argmax(rise >= 400)))
+    rate = (np.diff(trace.T) / np.diff(trace.t))[window]
+    share_of_peak = rate / np.maximum.accumulate(rate)
+    assert share_of_peak[rise[window] >= 20].min() < 0.5
+    assert 2.9e-4 < idt < 3.5e-4
+
+
+def test_early_radical_burst_is_not_the_ignition():
+    """
+    n-Heptane at 1315 K and 0.5 bar: OH peaks at 0.035 ms while the mixture cools, falls to a tenth of that, and
+    peaks again in the ignition, which passes +400 K at 3.74 ms. The IDT, 3.75 ms, must not be that of the burst.
+    """
+    idt, trace = _heptane_half_bar_trace(1315.2225)
+    oh = np.asarray(trace.X[:, trace.species_index('OH(6)')])
+    burst = int(np.argmax(np.where(trace.t < 1e-4, oh, 0)))
+    ignition = int(np.argmax(trace.T >= trace.T[0] + 400))
+    assert trace.T[burst] < trace.T[0]
+    assert oh[burst:ignition].min() < 0.2 * oh[burst]
+    assert 3.4e-3 < idt < 4.1e-3
+
+
 def _idt_adapter_classes(base: type = CanteraIDT) -> list[type]:
     """Return ``base`` and every subclass of it, at any depth, that importing ``t3.simulate`` defines."""
     importlib.import_module('t3.simulate')

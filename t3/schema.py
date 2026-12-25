@@ -469,6 +469,9 @@ class T3Sensitivity(BaseModel):
     # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
     # A horizon ending between two heat-release stages is not detected; set it well above the longest expected IDT.
     max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+    # An IDT simulation fails when more than this fraction of its working points is refused; 1 never fails. It is the
+    # default because points that do not ignite are the right answer on a cold or low-pressure grid.
+    max_idt_refusal_fraction: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 1.0
     delta_h: Annotated[float, Field(gt=0)] = 0.1
     delta_k: Annotated[float, Field(gt=0, lt=1)] = 0.05
     adaptive_perturbation: bool = False
