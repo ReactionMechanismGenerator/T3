@@ -32,7 +32,8 @@ from t3.pdep.chebyshev import ChebyshevRangeError
 from t3.schema import RMGSpecies
 from tests.common import almost_equal, run_minimal
 from t3.simulate.cantera_idt import (ADJOINT_DEPRECATION_WARNING, CanteraIDT, DELTA_H, DELTA_K, Detection, Refusal,
-                                     WorkerResult, calculate_arrhenius_rate_coefficient,
+                                     SteepestRiseRows, WorkerResult, _steepest_rise_index,
+                                     calculate_arrhenius_rate_coefficient,
                                      calculate_troe_rate_coefficient,
                                      calculate_chebyshev_rate_coefficient, calculate_plog_rate_coefficient,
                                      compute_idt, compute_idt_sa, find_idt_index, get_Ea_units, get_atomic_number,
@@ -1724,6 +1725,79 @@ def test_forward_sa_raises_when_a_coefficient_cannot_be_read(error):
     with patch('t3.simulate.cantera_idt.ct.ReactorNet', Net), \
             pytest.raises(RuntimeError, match=r'sensitivity of OH\(6\) to parameter 3 at step 0, t = .* s: '):
         adapter.get_sa_coefficients()
+
+
+def test_steepest_rise_rows_keeps_the_row_that_the_detection_selects():
+    """Each kept index is the one ``_steepest_rise_index`` returns, with one row per series at most."""
+    times = [0.0, 1.0, 1.0, 2.5, 3.0]  # one zero time step
+    series = [[1.0, 2.0, 2.0, 5.0, 5.5],  # the steepest rise in the middle
+              [0.0, 3.0, 3.0, 4.0, 4.2],  # at the first sample
+              [0.0, 1.0, 1.0, 2.5, 2.5],  # slope 1 at samples 0 and 2: the first one wins
+              [0.0, 1.0, 2.0, 5.0, 9.0],  # at the zero time step
+              [0.0, 1.0, math.nan, 5.0, 9.0],  # the first NaN wins
+              [5.0, 4.0, 4.0, 2.5, 2.4]]  # no rise at all
+    rows = SteepestRiseRows(n_series=len(series))
+    for k, time_ in enumerate(times):
+        rows.update(time_, np.array([values[k] for values in series]), np.array([10.0 * k]))
+    expected = [_steepest_rise_index(np.array(times), np.array(values)) for values in series]
+    assert expected == [2, 0, 0, 1, 1, 1]
+    assert rows.indices.tolist() == expected
+    assert sorted(rows.rows) == [0, 1, 2]
+    assert [rows.row(index)[0] for index in expected] == [20.0, 0.0, 0.0, 10.0, 10.0, 10.0]
+    with pytest.raises(RuntimeError, match='No row was kept for sample 3'):
+        rows.row(3)
+
+
+@pytest.mark.parametrize('criterion, n_series', [('max_dTdt', 1), ('max_dOHdt', 1), ('max_radical_dt', None)])
+def test_forward_sa_reports_the_row_of_the_ignition_sample(criterion, n_series):
+    """
+    On a real point, 1600 K, the coefficients reported are those read at the detection's own sample, and each series'
+    kept index is the steepest rise of the stored trace. A recorder keeps every row, which the product does not.
+    """
+    adapter = _ch4_phi1_adapter(criterion, [1600.0])
+    adapter.simulate()
+    recorded = list()
+
+    class Recorder(SteepestRiseRows):
+        def __init__(self, n_series):
+            super().__init__(n_series)
+            self.every_row, self.n_series, self.most_rows = list(), n_series, 0
+            recorded.append(self)
+
+        def update(self, time, values, row):
+            self.every_row.append(row.copy())
+            super().update(time, values, row)
+            self.most_rows = max(self.most_rows, len(self.rows))
+
+    traces = list()
+    select = adapter._select_idt_radical
+    with patch('t3.simulate.cantera_idt.SteepestRiseRows', Recorder), \
+            patch.object(adapter, '_select_idt_radical', side_effect=lambda h: traces.append(h) or select(h)):
+        returned, _ = _run_forward_sa_with_spy(adapter)
+    (_, kinetics_sa, thermo_sa, detection), = returned.values()
+    (rows,), (trace,) = recorded, traces
+    row = rows.every_row[detection.index]
+    n_reactions = adapter.num_ct_reactions
+    assert kinetics_sa == {i: v for i, v in enumerate(row[:n_reactions]) if abs(v) > 1e-20}
+    assert thermo_sa == {i: v for i, v in enumerate(row[n_reactions:]) if abs(v) > 1e-20}
+    assert len(kinetics_sa) > 0 and len(thermo_sa) > 0
+
+    labels = adapter._watchable_species()
+    values = [trace.T] if criterion == 'max_dTdt' else [trace.X[:, trace.species_index(label)] for label in labels]
+    assert rows.indices.tolist() == [_steepest_rise_index(trace.t, v) for v in values]
+    assert rows.n_series == (n_series or len(labels)) and rows.most_rows <= rows.n_series
+    assert len(rows.every_row) == len(trace.t) > 10 * rows.n_series
+
+
+def test_watchable_species_are_those_the_criterion_can_select():
+    """The series kept per criterion: none but T, the init-time radical, or the odd-electron candidates."""
+    assert _ch4_phi1_adapter('max_dTdt', [1600.0])._watchable_species() == []
+    assert _ch4_phi1_adapter('max_dOHdt', [1600.0])._watchable_species() == ['OH(6)']
+    adapter = _ch4_phi1_adapter('max_radical_dt', [1600.0])
+    labels = adapter._watchable_species()
+    assert 'OH(6)' in labels and 'CH3OO(26)' in labels and len(labels) == len(set(labels))
+    assert 'O2(2)' not in labels and 'N2' not in labels
+    assert all(get_electron_count(adapter.model.species(label)) % 2 == 1 for label in labels)
 
 
 def teardown_module():

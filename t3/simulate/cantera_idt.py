@@ -712,6 +712,22 @@ class CanteraIDT(SimulateAdapter):
         """
         best_label, best_peak = None, 0.0
         mole_fractions = time_history.X  # Read once: each X access copies the whole history.
+        for label in self._radical_candidates():
+            conc = np.asarray(mole_fractions[:, time_history.species_index(label)], dtype=np.float64)
+            peak = float(np.max(conc))
+            if peak > best_peak:
+                best_peak = peak
+                best_label = label
+        if best_label is not None:
+            py_logger.info(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
+        return best_label
+
+    def _radical_candidates(self) -> list[str]:
+        """
+        Return the species that rule R1 of :meth:`_find_best_radical` ranks, in the model's order: non-inert, at most
+        3 heavy atoms, an odd electron count.
+        """
+        candidates = list()
         for i, spc in enumerate(self.model.species()):
             if i in self.inert_index_list:
                 continue
@@ -720,14 +736,20 @@ class CanteraIDT(SimulateAdapter):
                 continue
             if get_electron_count(spc) % 2 == 0:
                 continue
-            conc = np.asarray(mole_fractions[:, time_history.species_index(spc.name)], dtype=np.float64)
-            peak = float(np.max(conc))
-            if peak > best_peak:
-                best_peak = peak
-                best_label = spc.name
-        if best_label is not None:
-            py_logger.info(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
-        return best_label
+            candidates.append(spc.name)
+        return candidates
+
+    def _watchable_species(self) -> list[str]:
+        """
+        Return every species that :meth:`_select_idt_radical` can return, whatever the trace: none under ``max_dTdt``,
+        the init-time label under ``max_dOHdt``, and the candidates of R1 with that label under ``max_radical_dt``.
+        """
+        if self.idt_criterion == 'max_dTdt':
+            return list()
+        labels = self._radical_candidates() if self.idt_criterion == 'max_radical_dt' else list()
+        if self.radical_label is not None and self.radical_label not in labels:
+            labels.append(self.radical_label)
+        return labels
 
     def _prescan_radical(self,
                          infile: str,
@@ -1082,7 +1104,9 @@ class CanteraIDT(SimulateAdapter):
 
         The ignition sample is located by :func:`find_idt_index`, the same detection
         (with the same guards) that :func:`compute_idt` applies on the production path,
-        so this path cannot report an ignition that the production path voids.
+        so this path cannot report an ignition that the production path voids. Until the trace
+        is complete, only the coefficients at the samples it can still select are kept, one row
+        per watchable series (:class:`SteepestRiseRows`).
 
         Returns:
             (idt, kinetics_sa, thermo_sa, detection) where kinetics_sa and thermo_sa are dicts
@@ -1113,8 +1137,9 @@ class CanteraIDT(SimulateAdapter):
             reactor.add_sensitivity_species_enthalpy(i)
 
         time_history = ct.SolutionArray(model, extra='t')
-        # Store sensitivity matrix at each time step
-        sa_history: list[np.ndarray] = list()
+        watches_temperature = self.idt_criterion == 'max_dTdt'
+        watched_indices = [model.species_index(label) for label in self._watchable_species()]
+        rows = SteepestRiseRows(n_series=1 if watches_temperature else len(watched_indices))
 
         obs_name = self._forward_observable(sa_observable)
 
@@ -1131,7 +1156,8 @@ class CanteraIDT(SimulateAdapter):
                 except (ct.CanteraError, IndexError) as e:
                     raise RuntimeError(f'Could not read the sensitivity of {obs_name} to parameter {j} at step {step}, '
                                        f't = {time_:g} s: {e}') from e
-            sa_history.append(sa_row)
+            values = np.array([reactor.thermo.T]) if watches_temperature else reactor.thermo.X[watched_indices]
+            rows.update(time_, values, sa_row)
             step += 1
 
         radical = self._select_idt_radical(time_history)
@@ -1141,7 +1167,7 @@ class CanteraIDT(SimulateAdapter):
 
         idt_idx = detection.index
         idt = float(time_history.t[idt_idx])
-        sa_at_idt = sa_history[idt_idx]
+        sa_at_idt = rows.row(idt_idx)
 
         kinetics_sa: dict[int, float] = dict()
         thermo_sa: dict[int, float] = dict()
@@ -1881,6 +1907,71 @@ def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int:
     dt = np.diff(times)
     dt = np.where(dt == 0, np.finfo(float).tiny, dt)
     return int(np.argmax(np.diff(values) / dt))
+
+
+class SteepestRiseRows:
+    """
+    Follows several series sample by sample and keeps, for each, the coefficients read at its steepest rise so far, so
+    that the coefficients of every other sample can go.
+
+    The steepest rise is the one of :func:`_steepest_rise_index`: the slope between samples ``i`` and ``i + 1`` belongs
+    to ``i``, the first maximum wins, a NaN wins over any number, and a zero time step counts as the smallest positive
+    float. There is no slope before the second sample; until then ``indices`` is 0 and ``rows`` is empty.
+
+    Args:
+        n_series (int): The number of series; with 0, nothing is kept.
+
+    Attributes:
+        indices (np.ndarray): For each series, the sample of its steepest rise so far.
+        rows (dict[int, np.ndarray]): The coefficients at the samples in ``indices``, and at no other.
+    """
+
+    def __init__(self, n_series: int):
+        self.indices: np.ndarray = np.zeros(n_series, dtype=int)
+        self.rows: dict[int, np.ndarray] = dict()
+        self._slopes: np.ndarray | None = None  # The steepest slope of each series so far.
+        # The last sample: its index, time, values and row.
+        self._last: tuple[int, float, np.ndarray, np.ndarray] | None = None
+
+    def update(self, time: float, values: np.ndarray, row: np.ndarray) -> None:
+        """
+        Add one sample. The arrays are kept as they are, not copied, so the caller must not change them afterwards.
+
+        Args:
+            time (float): The time of the sample.
+            values (np.ndarray): The value of each series.
+            row (np.ndarray): The coefficients read at the sample.
+        """
+        if self._last is None:
+            self._last = (0, time, values, row)
+            return
+        last_index, last_time, last_values, last_row = self._last
+        self._last = (last_index + 1, time, values, row)
+        slopes = (values - last_values) / ((time - last_time) or np.finfo(float).tiny)
+        if self._slopes is None:
+            self._slopes = slopes
+            steeper = np.ones(len(slopes), dtype=bool)
+        else:
+            steeper = (slopes > self._slopes) | (np.isnan(slopes) & ~np.isnan(self._slopes))
+        if steeper.any():
+            self._slopes = np.where(steeper, slopes, self._slopes)
+            self.indices[steeper] = last_index
+            self.rows[last_index] = last_row
+            self.rows = {index: self.rows[index] for index in set(self.indices.tolist())}
+
+    def row(self, index: int) -> np.ndarray:
+        """
+        Return the coefficients kept for a sample.
+
+        Args:
+            index (int): The sample.
+
+        Raises:
+            RuntimeError: If no series has its steepest rise there.
+        """
+        if index not in self.rows:
+            raise RuntimeError(f'No row was kept for sample {index}; the kept samples are {sorted(self.rows)}.')
+        return self.rows[index]
 
 
 def _is_late_index(index: int, n_samples: int) -> bool:
