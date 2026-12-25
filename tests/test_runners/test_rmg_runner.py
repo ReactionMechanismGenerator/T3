@@ -59,7 +59,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n 16 input.pyNone
+rmg.py -n 16 input.pyNone
 
 touch final_time
 
@@ -96,7 +96,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n 16 input.pyNone
+rmg.py -n 16 input.pyNone
 
 touch final_time
 
@@ -140,7 +140,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n 8 input.py-m 100
+rmg.py -n 8 input.py-m 100
 
 touch final_time
 
@@ -215,6 +215,45 @@ class TestRMGJobConvergedNewestRun(object):
         """The banner counts anywhere in the newest run; a log with no "initiated" line is one run."""
         (tmp_path / 'RMG.log').write_text(content)
         assert rmg_job_converged(project_directory=str(tmp_path)) == (True, None)
+
+
+class TestQueueTemplateStartsInstalledRMG(object):
+    """Test that the queue template starts RMG by the command the ``rmg`` conda package installs."""
+
+    @staticmethod
+    def _render(project_directory):
+        """Write the submit script as a queued run does; return its content and its one RMG line."""
+        write_submit_script(project_directory, cpus=8, max_iterations=' -m 100', t3_project_name='T3_test_name')
+        with open(os.path.join(project_directory, rmg_runner.SUBMIT_FILENAME)) as f:
+            content = f.read()
+        rmg_lines = [line for line in content.splitlines() if ' input.py' in line]
+        assert len(rmg_lines) == 1, f'expected one RMG line, got {rmg_lines}'
+        return content, rmg_lines[0]
+
+    def test_template_uses_the_package_command(self, tmp_path):
+        """The RMG line is the package's command, and no source checkout is named."""
+        content, rmg_line = self._render(str(tmp_path))
+        assert 'rmgpy_path' not in content
+        assert 'RMG-Py' not in content
+        assert '/rmg.py' not in content
+        assert rmg_line == 'rmg.py -n 8 input.py -m 100'
+
+    def test_template_command_exists_in_rmg_env(self, tmp_path):
+        """The command the template starts is an executable in the ``bin`` folder of rmg_env."""
+        env_name = 'rmg_env'
+        # T3's in-core launcher finds the environment, by name.
+        launcher = rmg_runner._rmg_env_shell_script(str(tmp_path), 'printenv CONDA_PREFIX')
+        process = subprocess.run(launcher.replace('run -n rmg_env ', f'run -n {env_name} '), shell=True,
+                                 executable='/bin/bash', capture_output=True, text=True, timeout=300)
+        prefix = process.stdout.strip().splitlines()[-1] if process.stdout.strip() else ''
+        if process.returncode != 0 or not os.path.isdir(prefix):
+            pytest.skip(f'the conda environment {env_name} was not found')
+        content, rmg_line = self._render(str(tmp_path))
+        assert f'conda activate {env_name}\n' in content
+        command = rmg_line.split(' -n ')[0]
+        command_path = os.path.join(prefix, 'bin', command)
+        assert os.path.isfile(command_path) and os.access(command_path, os.X_OK), \
+            f'{command!r} is not an executable in {os.path.join(prefix, "bin")}'
 
 
 class TestRunArkaneJob(object):
@@ -906,6 +945,83 @@ The current model edge has 58151 species and 152674 reactions
 """
 
 
+_RMG_LOG_ENLARGEMENT = """After model enlargement:
+    The model core has {species} species and {reactions} reactions
+    The model edge has 56 species and 78 reactions
+"""
+
+_RMG_LOG_SAVE = """Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:00:10:00
+"""
+
+
+@pytest.mark.parametrize('log, expected', [
+    ('', (None, None)),
+    (_RMG_LOG_HEAD, (None, None)),
+    (_RMG_LOG_HEAD + _RMG_LOG_ENLARGEMENT.format(species=5, reactions=6), (None, None)),
+    (_RMG_LOG_HEAD + _RMG_LOG_ENLARGEMENT.format(species=5, reactions=6) + _RMG_LOG_SAVE
+     + _RMG_LOG_ENLARGEMENT.format(species=7, reactions=8), (5, 6)),
+    (_RMG_LOG_HEAD + _RMG_LOG_ENLARGEMENT.format(species=5, reactions=6)
+     + _RMG_LOG_ENLARGEMENT.format(species=7, reactions=8) + _RMG_LOG_SAVE, (7, 8)),
+    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK, (616, 27494)),
+    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK + _RMG_LOG_SAVE, (616, 27494)),
+    (_RMG_LOG_HEAD + _RMG_LOG_WALLTIME_BLOCK + _RMG_LOG_HEAD, (None, None)),
+], ids=['empty', 'no size', 'not saved', 'saved, then enlarged', 'last of two before a save', 'own stop',
+        'own stop, then the final save', 'only in an earlier run'])
+def test_core_size_of_the_last_save(tmp_path, log, expected):
+    """The core size is that of the last finished save of the newest run."""
+    log_path = tmp_path / 'RMG.log'
+    log_path.write_text(log)
+    summary = rmg_runner.read_newest_rmg_run(str(log_path))
+    assert (summary.core_species, summary.core_reactions) == expected
+    assert summary.walltime_stop == rmg_runner.find_rmg_walltime_stop(str(log_path))
+
+
+@pytest.mark.parametrize('command, stopped_by_t3', [('sleep 600', True), ('exit 1', False), ('true', False)])
+def test_rmg_runner_tells_its_timeout_from_a_crash(tmp_path, monkeypatch, command, stopped_by_t3):
+    """The bool is the same for a timeout and a crash; only a timeout fills the record."""
+    real_popen = subprocess.Popen
+    monkeypatch.setattr(rmg_runner, 'local_t3_path', str(tmp_path / '.t3'))
+    monkeypatch.setattr(subprocess, 'Popen', lambda cmd, **kwargs: real_popen(command, **kwargs))
+    record = rmg_runner.RMGTimeoutRecord()
+    exception_raised = rmg_runner.rmg_runner(rmg_input_file_path=str(tmp_path / 'input.py'),
+                                             job_log_path=str(tmp_path / 'job.log'),
+                                             logger=logging.getLogger('test_rmg_runner'),
+                                             rmg_execution_type='incore',
+                                             walltime='00:00:00:01',
+                                             timeout_record=record,
+                                             )
+    assert exception_raised is (command != 'true')
+    assert (record.timeout_s is not None) is stopped_by_t3
+
+
+@pytest.mark.parametrize('walltime', [None, '00:00:00:00'])
+def test_run_rmg_incore_without_a_limit_sets_no_timer(tmp_path, monkeypatch, walltime):
+    """No value and '00:00:00:00' both mean no limit: no hidden number takes their place."""
+    timeouts = []
+
+    class FakeProcess(object):
+        returncode = 0
+
+        def communicate(self, timeout):
+            timeouts.append(timeout)
+            return '', ''
+
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: FakeProcess())
+    assert run_rmg_incore(rmg_input_file_path=str(tmp_path / 'input.py'), walltime=walltime) is False
+    assert timeouts == [None]
+
+
+@pytest.mark.parametrize('walltime', ['', '5', '02:00:00', '00:02:00:0x', '-1:02:00:00'])
+def test_run_rmg_incore_refuses_a_walltime_it_cannot_read(tmp_path, monkeypatch, walltime):
+    """An unreadable text does not become "no limit" in silence, and RMG is not started."""
+    started = []
+    monkeypatch.setattr(subprocess, 'Popen', lambda *args, **kwargs: started.append(args))
+    with pytest.raises(ValueError, match=f"got: '{walltime}'"):
+        run_rmg_incore(rmg_input_file_path=str(tmp_path / 'input.py'), walltime=walltime)
+    assert started == []
+
+
 class TestRMGRunnerLocalResubmission(object):
     """
     Test the local-queue re-submit loop of ``rmg_runner()`` against synthetic ``RMG.log``/``err.txt`` fixtures.
@@ -940,6 +1056,7 @@ class TestRMGRunnerLocalResubmission(object):
                     f.write(err_text)
             return f'job{len(submissions)}'
 
+        monkeypatch.setattr(rmg_runner, 'local_t3_path', str(tmp_path / '.t3'))
         monkeypatch.setattr(rmg_runner, 'run_rmg_in_local_queue', fake_submit)
         monkeypatch.setattr(rmg_runner, 'check_running_jobs_ids', lambda cluster_soft: [])
         exception_raised = rmg_runner.rmg_runner(rmg_input_file_path=str(input_path),

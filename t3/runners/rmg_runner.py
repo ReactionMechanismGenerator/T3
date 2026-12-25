@@ -8,6 +8,7 @@ import datetime
 import logging
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -17,6 +18,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
+from arc.imports import settings as arc_settings
+from arc.job.env_run import _pythonpath_lines
 from arc.job.local import (_determine_job_id,
                            change_mode,
                            execute_command,
@@ -37,6 +40,8 @@ RMG_LOG_INITIATED_PREFIX = 'RMG execution initiated at '
 RMG_LOG_TERMINATED_PREFIX = 'RMG execution terminated at '
 RMG_LOG_EXECUTION_TIME_PREFIX = 'Execution time (DD:HH:MM:SS): '
 RMG_LOG_WALLTIME_STOP_LINE = 'There is not enough time to complete the next iteration before the wall time is reached.'
+RMG_LOG_CORE_SIZE_PATTERN = re.compile(r'The (?P<current>current )?model core has (?P<species>\d+) species '
+                                       r'and (?P<reactions>\d+) reactions')
 RMG_LOG_ASCTIME_FORMAT = '%a %b %d %H:%M:%S %Y'
 
 RMG_EXECUTION_TYPE = settings['execution_type']['rmg']
@@ -242,14 +247,37 @@ class RMGWalltimeStop(NamedTuple):
     source: str
 
 
+class RMGLogSummary(NamedTuple):
+    """
+    What the newest run recorded in an ``RMG.log`` says about its end.
+
+    Attributes:
+        walltime_stop (Optional[RMGWalltimeStop]): RMG's own wall-time stop, ``None`` if there was none.
+        core_species (Optional[int]): The number of core species at RMG's last finished save, ``None`` if not logged.
+        core_reactions (Optional[int]): The number of core reactions at that save, ``None`` if not logged.
+    """
+    walltime_stop: RMGWalltimeStop | None = None
+    core_species: int | None = None
+    core_reactions: int | None = None
+
+
+@dataclass
+class RMGTimeoutRecord:
+    """
+    Tells a caller of the RMG runners that T3's own timeout ended the run.
+
+    The runners return ``True`` for a timeout and for a crash alike. A caller that must tell them apart
+    passes an instance, and the runner fills it.
+
+    Attributes:
+        timeout_s (Optional[int]): The seconds after which T3 stopped RMG, ``None`` if T3 did not stop it.
+    """
+    timeout_s: int | None = None
+
+
 def find_rmg_walltime_stop(path: str) -> RMGWalltimeStop | None:
     """
     Find RMG's own wall-time stop in the latest run recorded in an ``RMG.log``.
-
-    The log is streamed once. Each ``RMG execution initiated at`` line starts a new run, so a stop
-    recorded by an earlier run in an appended log does not count. The stop time is RMG's
-    ``RMG execution terminated at`` line after the stop if present; otherwise the run start plus the
-    last ``Execution time`` RMG logged at a save; otherwise the log's modification time.
 
     Args:
         path (str): The path to ``RMG.log`` (assumed to exist).
@@ -257,7 +285,30 @@ def find_rmg_walltime_stop(path: str) -> RMGWalltimeStop | None:
     Returns:
         Optional[RMGWalltimeStop]: The wall-time stop, or ``None`` if the latest run did not stop at its wall time.
     """
+    return read_newest_rmg_run(path).walltime_stop
+
+
+def read_newest_rmg_run(path: str) -> RMGLogSummary:
+    """
+    Read the wall-time stop and the core size of the last save from the latest run recorded in an ``RMG.log``.
+
+    The log is streamed once. Each ``RMG execution initiated at`` line starts a new run, so what an
+    earlier run recorded in an appended log does not count. The stop time is RMG's
+    ``RMG execution terminated at`` line after the stop if present; otherwise the run start plus the
+    last ``Execution time`` RMG logged at a save; otherwise the log's modification time.
+
+    RMG logs ``The model core has`` after each enlargement, before it saves, and ``Execution time`` as
+    the last act of a save. So a size counts only once an ``Execution time`` follows it.
+    ``The current model core has`` is logged when RMG stops itself, after its last save, and counts as it stands.
+
+    Args:
+        path (str): The path to ``RMG.log`` (assumed to exist).
+
+    Returns:
+        RMGLogSummary: The wall-time stop and the core size, each ``None`` if the latest run has none.
+    """
     initiated_at = terminated_at = last_execution_time = None
+    enlarged_core = saved_core = (None, None)
     stopped = False
     with open(path, errors='replace') as f:
         for raw_line in f:
@@ -265,20 +316,29 @@ def find_rmg_walltime_stop(path: str) -> RMGWalltimeStop | None:
             if line.startswith(RMG_LOG_INITIATED_PREFIX):
                 initiated_at = _parse_rmg_asctime(line[len(RMG_LOG_INITIATED_PREFIX):])
                 terminated_at = last_execution_time = None
+                enlarged_core = saved_core = (None, None)
                 stopped = False
             elif line == RMG_LOG_WALLTIME_STOP_LINE:
                 stopped = True
-            elif line.startswith(RMG_LOG_EXECUTION_TIME_PREFIX) and not stopped:
-                last_execution_time = _parse_dd_hh_mm_ss(line[len(RMG_LOG_EXECUTION_TIME_PREFIX):])
+            elif line.startswith(RMG_LOG_EXECUTION_TIME_PREFIX):
+                saved_core = enlarged_core
+                if not stopped:
+                    last_execution_time = _parse_dd_hh_mm_ss(line[len(RMG_LOG_EXECUTION_TIME_PREFIX):])
             elif line.startswith(RMG_LOG_TERMINATED_PREFIX) and stopped:
                 terminated_at = _parse_rmg_asctime(line[len(RMG_LOG_TERMINATED_PREFIX):])
+            elif match := RMG_LOG_CORE_SIZE_PATTERN.fullmatch(line):
+                enlarged_core = int(match['species']), int(match['reactions'])
+                if match['current']:
+                    saved_core = enlarged_core
     if not stopped:
-        return None
-    if terminated_at is not None:
-        return RMGWalltimeStop(terminated_at, 'terminated-line')
-    if initiated_at is not None and last_execution_time is not None:
-        return RMGWalltimeStop(initiated_at + last_execution_time, 'execution-time')
-    return RMGWalltimeStop(datetime.datetime.fromtimestamp(os.path.getmtime(path)), 'log-mtime')
+        walltime_stop = None
+    elif terminated_at is not None:
+        walltime_stop = RMGWalltimeStop(terminated_at, 'terminated-line')
+    elif initiated_at is not None and last_execution_time is not None:
+        walltime_stop = RMGWalltimeStop(initiated_at + last_execution_time, 'execution-time')
+    else:
+        walltime_stop = RMGWalltimeStop(datetime.datetime.fromtimestamp(os.path.getmtime(path)), 'log-mtime')
+    return RMGLogSummary(walltime_stop, *saved_core)
 
 
 def _parse_rmg_asctime(text: str) -> datetime.datetime | None:
@@ -314,7 +374,14 @@ def _parse_dd_hh_mm_ss(text: str) -> datetime.timedelta | None:
     return datetime.timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
 
 
-_DEFAULT_RMG_TIMEOUT_S = 6 * 3600  # 6 hours
+# ``max_RMG_walltime`` is one budget with two limits. RMG stops itself a margin before the budget ends and
+# then writes its model. T3 kills RMG, and loses the model, a grace time after the budget ends.
+RMG_MARGIN_PERCENT = 5  # of the budget: the final save grows with the model, and so with the run time
+RMG_MARGIN_FLOOR_S = 600  # RMG looks at the time only between its iterations, and one takes minutes
+RMG_MARGIN_CAP_PERCENT = 20  # of the budget: in a short run the floor must not take most of the time
+T3_KILL_GRACE_S = 900  # for an RMG run that is late with its last iteration or save; at most the budget itself
+RMG_NO_WALLTIME = '00:00:00:00'  # no limit, for T3 and for RMG alike
+
 _KILL_GRACE_PERIOD_S = 10  # seconds to wait after SIGTERM before sending SIGKILL
 
 logger = logging.getLogger(__name__)
@@ -382,45 +449,43 @@ def _process_group_is_alive(pgid: int) -> bool:
 
 
 def _parse_walltime_to_seconds(walltime: str) -> int:
-    """Parse a 'DD:HH:MM:SS' walltime string to total seconds. Returns 0 for '00:00:00:00'."""
-    parts = walltime.split(':')
-    if len(parts) != 4:
-        return 0
-    try:
-        days, hours, minutes, seconds = (int(p) for p in parts)
-    except ValueError:
-        return 0
+    """
+    Parse a 'DD:HH:MM:SS' walltime string to total seconds. Returns 0 for '00:00:00:00'.
+
+    Raises:
+        ValueError: If the text is not of this form. As 0 means no limit, it must not stand for an error.
+    """
+    match = re.fullmatch(r'(\d+):(\d+):(\d+):(\d+)', walltime)
+    if match is None:
+        raise ValueError(f"The RMG walltime must be of the form 'DD:HH:MM:SS', got: '{walltime}'")
+    days, hours, minutes, seconds = (int(part) for part in match.groups())
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
-def run_rmg_incore(rmg_input_file_path: str,
-                   verbose: int | None = None,
-                   max_iterations: int | None = None,
-                   walltime: str | None = None,
-                   ) -> bool:
+def _rmg_env_shell_script(project_directory: str, inner_cmd: str) -> str:
     """
-    Run RMG incore under the rmg_env.
+    Build the shell script that runs ``inner_cmd`` inside rmg_env from ``project_directory``.
+
+    ``PYTHONPATH`` is set by ARC's own policy (``_pythonpath_lines``), the one ``rmg_env_command``
+    applies: unset when ARC's ``RMG_PATH`` is unset (package mode), else that source tree.
 
     Args:
-        rmg_input_file_path (str): The path to the RMG input file.
-        max_iterations (int, optional): Max RMG iterations.
-        verbose (int, optional): Level of verbosity.
-        walltime (str, optional): Max walltime in 'DD:HH:MM:SS' format. Defaults to 6 hours.
+        project_directory (str): The directory to run in.
+        inner_cmd (str): The command to run under rmg_env; it is placed inside double quotes.
 
     Returns:
-        bool: Whether an exception was raised.
+        str: A ``bash -lc`` command line.
+
+    Raises:
+        ValueError: If ARC's ``RMG_PATH`` needs shell quoting; the script is already single-quoted.
     """
-    timeout_s = _parse_walltime_to_seconds(walltime) if walltime else 0
-    if timeout_s <= 0:
-        timeout_s = _DEFAULT_RMG_TIMEOUT_S
-    project_directory = os.path.abspath(os.path.dirname(rmg_input_file_path))
-    verbose = f' -v {verbose}' if verbose is not None else ''
-    max_iterations = f' -m {max_iterations}' if max_iterations is not None else ''
-    script_path = os.path.join(os.path.abspath(os.path.dirname(__file__)), 'rmg_incore_script.py')
-    inner_cmd = (f'python {script_path} {rmg_input_file_path}{verbose}{max_iterations} '
-                 f'> >(tee -a out.txt) 2> >(tee -a err.txt >&2)')
-    shell_script = rf'''bash -lc 'set -uo pipefail
+    rmg_path = arc_settings.get('RMG_PATH')
+    if rmg_path and shlex.quote(rmg_path) != rmg_path:
+        raise ValueError(f"ARC's RMG_PATH {rmg_path!r} needs shell quoting; it cannot be passed to rmg_env.")
+    pythonpath_line = '\n'.join(_pythonpath_lines(rmg_path))
+    return rf'''bash -lc 'set -uo pipefail
 cd "{project_directory}"
+{pythonpath_line}
 if command -v micromamba >/dev/null 2>&1; then
     micromamba run -n rmg_env bash -c "{inner_cmd}"
 elif command -v conda >/dev/null 2>&1 || command -v mamba >/dev/null 2>&1; then
@@ -429,6 +494,87 @@ else
     echo "Micromamba/Mamba/Conda required" >&2
     exit 1
 fi' '''
+
+
+class RMGTimeLimits(NamedTuple):
+    """
+    The two limits of an RMG run that follow from its time budget.
+
+    Attributes:
+        rmg_walltime (str): The wall time at which RMG stops itself, 'DD:HH:MM:SS'. '00:00:00:00' is no limit.
+        kill_timeout_s (Optional[int]): The seconds after which T3 kills an ``incore`` run, ``None`` for no limit.
+    """
+    rmg_walltime: str
+    kill_timeout_s: int | None
+
+
+def get_rmg_time_limits(walltime: str | None) -> RMGTimeLimits:
+    """
+    Get RMG's own limit and T3's kill time from the time budget of an RMG run.
+
+    Args:
+        walltime (Optional[str]): The budget, 'DD:HH:MM:SS'. ``None`` and '00:00:00:00' mean no limit.
+
+    Returns:
+        RMGTimeLimits: The two limits.
+
+    Raises:
+        ValueError: If the budget cannot be read.
+    """
+    budget = 0 if walltime is None else _parse_walltime_to_seconds(walltime)
+    if budget == 0:
+        return RMGTimeLimits(rmg_walltime=RMG_NO_WALLTIME, kill_timeout_s=None)
+    # In hundredths of a second, so that the percentages are exact.
+    margin = min(max(100 * RMG_MARGIN_FLOOR_S, RMG_MARGIN_PERCENT * budget), RMG_MARGIN_CAP_PERCENT * budget)
+    rmg_limit = max((100 * budget - margin) // 100, 1)  # 0 would mean no limit to RMG
+    minutes, seconds = divmod(rmg_limit, 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    return RMGTimeLimits(rmg_walltime=f'{days:02}:{hours:02}:{minutes:02}:{seconds:02}',
+                         kill_timeout_s=budget + min(T3_KILL_GRACE_S, budget))
+
+
+def get_rmg_execution_type(rmg_execution_type: str | None) -> str:
+    """
+    Get the execution type that an RMG run uses.
+
+    Args:
+        rmg_execution_type (Optional[str]): The execution type asked for, ``None`` for the one in the settings.
+
+    Returns:
+        str: The execution type, e.g. ``'incore'`` or ``'local'``.
+    """
+    return rmg_execution_type or RMG_EXECUTION_TYPE
+
+
+def run_rmg_incore(rmg_input_file_path: str,
+                   verbose: int | None = None,
+                   max_iterations: int | None = None,
+                   walltime: str | None = None,
+                   timeout_record: RMGTimeoutRecord | None = None,
+                   ) -> bool:
+    """
+    Run RMG incore under the rmg_env.
+
+    Args:
+        rmg_input_file_path (str): The path to the RMG input file.
+        max_iterations (int, optional): Max RMG iterations.
+        verbose (int, optional): Level of verbosity.
+        walltime (str, optional): The time budget in 'DD:HH:MM:SS' format. T3 kills RMG a grace time after it
+                                  (see ``get_rmg_time_limits``). ``None`` and '00:00:00:00' mean no limit.
+        timeout_record (RMGTimeoutRecord, optional): Filled if T3's timeout ends the run.
+
+    Returns:
+        bool: Whether an exception was raised.
+    """
+    timeout_s = get_rmg_time_limits(walltime).kill_timeout_s
+    project_directory = os.path.abspath(os.path.dirname(rmg_input_file_path))
+    verbose = f' -v {verbose}' if verbose is not None else ''
+    max_iterations = f' -m {max_iterations}' if max_iterations is not None else ''
+    script_path = os.path.join(os.path.abspath(os.path.dirname(__file__)), 'rmg_incore_script.py')
+    inner_cmd = (f'python {script_path} {rmg_input_file_path}{verbose}{max_iterations} '
+                 f'> >(tee -a out.txt) 2> >(tee -a err.txt >&2)')
+    shell_script = _rmg_env_shell_script(project_directory, inner_cmd)
     process = subprocess.Popen(shell_script, shell=True, executable='/bin/bash',
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                start_new_session=True)
@@ -440,6 +586,8 @@ fi' '''
         with contextlib.suppress(Exception):
             process.communicate(timeout=_KILL_GRACE_PERIOD_S)
         logger.error(f'RMG incore timed out after {timeout_s}s')
+        if timeout_record is not None:
+            timeout_record.timeout_s = timeout_s
         return True
     if process.returncode != 0:
         logger.error(f'RMG incore exited with code {process.returncode}')
@@ -523,6 +671,7 @@ def rmg_runner(rmg_input_file_path: str,
                restart_rmg: bool = False,
                walltime: str | None = None,
                fix_cantera_model: bool = True,
+               timeout_record: RMGTimeoutRecord | None = None,
                ) -> bool:
     """
     Run an RMG job as a subprocess under the rmg_env.
@@ -542,8 +691,10 @@ def rmg_runner(rmg_input_file_path: str,
         t3_project_name (str, optional): The T3 project name, used for setting a job name on the server for the RMG run.
         rmg_execution_type (str, optional): The RMG execution type (incore or local). Also set via settings.py.
         restart_rmg (bool, optional): Whether to restart RMG from seed.
-        walltime (str, optional): Max walltime in 'DD:HH:MM:SS' format. Defaults to 6 hours.
+        walltime (str, optional): The time budget of an ``incore`` run in 'DD:HH:MM:SS' format, see
+                                  ``run_rmg_incore``. In ``local`` mode T3 sets no timer.
         fix_cantera_model (bool, optional): Whether to fix the Cantera model file after the RMG run completes.
+        timeout_record (RMGTimeoutRecord, optional): Filled if T3's timeout ends an ``incore`` run.
 
     Returns:
         bool: Whether an exception was raised.
@@ -552,12 +703,13 @@ def rmg_runner(rmg_input_file_path: str,
         os.makedirs(local_t3_path)
     new_memory = memory
 
-    rmg_execution_type = rmg_execution_type or RMG_EXECUTION_TYPE
+    rmg_execution_type = get_rmg_execution_type(rmg_execution_type)
     if rmg_execution_type == 'incore':
         rmg_exception_encountered = run_rmg_incore(rmg_input_file_path=rmg_input_file_path,
                                                    verbose=verbose,
                                                    max_iterations=max_iterations,
                                                    walltime=walltime,
+                                                   timeout_record=timeout_record,
                                                    )
         if fix_cantera_model:
             fix_cantera_model_files(rmg_path=os.path.dirname(rmg_input_file_path))
@@ -934,16 +1086,7 @@ def run_rmg_sa_incore(rmg_input_file_path: str,
                  f'-t {threshold} '
                  f'{obs_str} '
                  f'> >(tee -a sa_out.txt) 2> >(tee -a sa_err.txt >&2)')
-    shell_script = rf'''bash -lc 'set -uo pipefail
-cd "{project_directory}"
-if command -v micromamba >/dev/null 2>&1; then
-    micromamba run -n rmg_env bash -c "{inner_cmd}"
-elif command -v conda >/dev/null 2>&1 || command -v mamba >/dev/null 2>&1; then
-    conda run -n rmg_env bash -c "{inner_cmd}"
-else
-    echo "Micromamba/Mamba/Conda required" >&2
-    exit 1
-fi' '''
+    shell_script = _rmg_env_shell_script(project_directory, inner_cmd)
 
     execute_command(shell_script, shell=True, no_fail=True, executable='/bin/bash')
 

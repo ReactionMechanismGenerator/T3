@@ -107,6 +107,20 @@ def test_t3_options_schema():
         T3Options(shared_library_name='lib@name')
 
 
+def test_max_rmg_walltime_default():
+    """The default of the RMG time budget is a visible 6 hours; no limit has to be asked for."""
+    assert T3Options().max_RMG_walltime == '00:06:00:00'
+    assert T3Options(max_RMG_walltime='00:00:00:00').max_RMG_walltime == '00:00:00:00'
+
+
+@pytest.mark.parametrize('text', ['', '5', '02:00:00', 'x00:02:00:00', '00:02:00:00x', '1:00:02:00:00',
+                                  '-1:02:00:00', '00:02:00:00\n'])
+def test_max_rmg_walltime_refuses_a_text_that_is_not_a_time(text):
+    """The whole text has to be 'DD:HH:MM:SS', not only a part of it."""
+    with pytest.raises(ValidationError):
+        T3Options(max_RMG_walltime=text)
+
+
 def test_t3options_flux_diagram_defaults():
     from t3.schema import T3Options
     opts = T3Options()

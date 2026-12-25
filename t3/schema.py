@@ -50,7 +50,7 @@ class T3Options(BaseModel):
     fit_missing_GAV: bool = False
     max_T3_iterations: Annotated[int, Field(gt=0)] = 10
     max_RMG_exceptions_allowed: Annotated[int, Field(ge=0)] | None = 10
-    max_RMG_walltime: Annotated[str, Field(pattern=r'\d+:\d\d:\d\d:\d\d')] = '00:00:00:00'
+    max_RMG_walltime: Annotated[str, Field(pattern=r'^\d+:\d\d:\d\d:\d\d$')] = '00:06:00:00'  # zeros mean no limit
     max_T3_walltime: Annotated[str, Field(pattern=r'\d+:\d\d:\d\d:\d\d')] | None = None
     max_rmg_processes: Annotated[int, Field(ge=1)] | None = None
     max_rmg_iterations: Annotated[int, Field(ge=1)] | None = None
