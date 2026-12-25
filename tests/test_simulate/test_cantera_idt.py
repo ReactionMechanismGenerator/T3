@@ -1709,6 +1709,23 @@ def test_forward_and_adjoint_run_the_same_method_and_only_adjoint_warns():
         assert [call.args for call in warning.call_args_list] == [(ADJOINT_DEPRECATION_WARNING,)] * n_warnings
 
 
+@pytest.mark.parametrize('error', [ct.CanteraError('no such parameter'), IndexError('out of range')])
+def test_forward_sa_raises_when_a_coefficient_cannot_be_read(error):
+    """A failed read raises and names the observable, the parameter and the step; it is not reported as zero."""
+    adapter = _ch4_phi1_adapter('max_dOHdt', [1600.0])
+    adapter.simulate()
+
+    class Net(ct.ReactorNet):
+        def sensitivity(self, component, p, r=0):
+            if p == 3:
+                raise error
+            return super().sensitivity(component, p, r)
+
+    with patch('t3.simulate.cantera_idt.ct.ReactorNet', Net), \
+            pytest.raises(RuntimeError, match=r'sensitivity of OH\(6\) to parameter 3 at step 0, t = .* s: '):
+        adapter.get_sa_coefficients()
+
+
 def teardown_module():
     """
     A method that is run after all unit tests in this module, once per xdist worker.

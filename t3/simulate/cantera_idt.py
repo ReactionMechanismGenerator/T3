@@ -1090,6 +1090,10 @@ class CanteraIDT(SimulateAdapter):
             :class:`Detection` of the point's trace. When any guard of :func:`find_idt_index`
             voids the point, returns ``(None, {}, {}, detection)``: no coefficient is reported,
             neither a real one nor a zero. The caller skips such a point and reports why.
+
+        Raises:
+            RuntimeError: If Cantera cannot give a coefficient. Parameters count from 0, the reactions first and
+                then the species; steps count from 0.
         """
         max_idt = self._horizon(max_idt)
         model = ct.Solution(infile=infile)
@@ -1114,7 +1118,7 @@ class CanteraIDT(SimulateAdapter):
 
         obs_name = self._forward_observable(sa_observable)
 
-        time_ = 0.0
+        time_, step = 0.0, 0
         while time_ < max_idt:
             time_ = net.step()
             time_history.append(reactor.thermo.state, t=time_)
@@ -1124,9 +1128,11 @@ class CanteraIDT(SimulateAdapter):
             for j in range(n_params):
                 try:
                     sa_row[j] = net.sensitivity(obs_name, j)
-                except (ct.CanteraError, IndexError):
-                    sa_row[j] = 0.0
+                except (ct.CanteraError, IndexError) as e:
+                    raise RuntimeError(f'Could not read the sensitivity of {obs_name} to parameter {j} at step {step}, '
+                                       f't = {time_:g} s: {e}') from e
             sa_history.append(sa_row)
+            step += 1
 
         radical = self._select_idt_radical(time_history)
         detection = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
