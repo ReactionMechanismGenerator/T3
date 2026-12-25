@@ -28,19 +28,20 @@ import yaml
 from arc.common import read_yaml_file
 
 from t3.common import EXAMPLES_BASE_PATH, t3_path
-from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, get_chem_to_rmg_rxn_index_map,
+from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH,
                         sa_dict_to_yaml, sa_dict_from_yaml, save_yaml_file)
+from t3.main import get_reaction_by_index
 from t3.schema import InputBase, RMGReactor, RMGSpecies, T3Options
 from tests.common import run_minimal
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.rmg_constant_tp import RMGConstantTP
 from t3.simulate.factory import _registered_simulate_adapters, simulate_factory
+from t3.utils.cantera_parser import load_cantera_yaml_file
 from t3.utils.rmg_sa_parser import (parse_rmg_sa_csv, parse_rmg_sa_csvs,
                                      rmg_sa_csvs_to_sa_dict, _strip_rmg_index)
 
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'rmg_simulator_test')
-CHEM_ANNOTATED = os.path.join(TEST_DIR, 'iteration_0', 'RMG', 'chemkin', 'chem_annotated.inp')
 SA_SOLVER_DIR = os.path.join(TEST_DIR, 'iteration_0', 'SA', 'solver')
 SA_DIR = os.path.join(TEST_DIR, 'iteration_0', 'SA')
 
@@ -88,9 +89,9 @@ def _load_sa_script():
 def _write_condition_csvs(output_dir, num_conditions):
     """
     Write the RMG SA files of several conditions with two observables each. The conditions differ in the number of
-    time points and in all values, and reaction k23 is only in condition 2.
+    time points and in all values, and reaction k18 is only in condition 2.
 
-    Returns the expected (time, kinetics, thermo) of each condition, with Chemkin reaction indices.
+    Returns the expected (time, kinetics, thermo) of each condition, with the reaction numbers of the headers.
     """
     solver_dir = output_dir / 'solver'
     solver_dir.mkdir()
@@ -99,10 +100,9 @@ def _write_condition_csvs(output_dir, num_conditions):
         time = [condition * 0.5 * point for point in range(condition + 2)]
         kinetics, thermo = dict(), dict()
         for spc_index, observable in ((3, 'H'), (4, 'OH')):
-            # The Chemkin file maps RMG reactions 3, 2, 23 to Chemkin reactions 2, 12, 18.
-            parameters = {'dln[k3]': 2, 'dln[k2]': 12, 'dG[H2(1)]': 'H2(1)'}
+            parameters = {'dln[k3]': 3, 'dln[k2]': 2, 'dG[H2(1)]': 'H2(1)'}
             if condition == 2:
-                parameters['dln[k23]'] = 18
+                parameters['dln[k18]'] = 18
             columns = {parameter: [1000.0 * condition + 100 * spc_index + 10 * i + point for point in range(len(time))]
                        for i, parameter in enumerate(parameters)}
             with open(solver_dir / f'sensitivity_{condition}_SPC_{spc_index}.csv', 'w', newline='') as f:
@@ -155,7 +155,7 @@ def test_csv_parser_keeps_conditions_apart(tmp_path, num_conditions):
     """The standalone parser should give the same numbers, it only strips the RMG index of a thermo parameter."""
     expected = [(time, kinetics, {observable: {'H2': parameters['H2(1)']} for observable, parameters in thermo.items()})
                 for time, kinetics, thermo in _write_condition_csvs(tmp_path, num_conditions)]
-    conditions = _to_conditions(rmg_sa_csvs_to_sa_dict(str(tmp_path / 'solver'), chem_annotated_path=CHEM_ANNOTATED))
+    conditions = _to_conditions(rmg_sa_csvs_to_sa_dict(str(tmp_path / 'solver')))
     assert len(conditions) == num_conditions
     assert conditions == expected
 
@@ -163,7 +163,6 @@ def test_csv_parser_keeps_conditions_apart(tmp_path, num_conditions):
 def test_script_single_condition(tmp_path):
     """The files of a single condition should give one entry with the values of the files."""
     shutil.copytree(SA_SOLVER_DIR, tmp_path / 'solver')
-    rmg_to_chem = {v: k for k, v in get_chem_to_rmg_rxn_index_map(CHEM_ANNOTATED).items()}
     kinetics, thermo = {'H': dict(), 'OH': dict()}, {'H': dict(), 'OH': dict()}
     for spc_index, observable in ((3, 'H'), (4, 'OH')):
         with open(os.path.join(SA_SOLVER_DIR, f'sensitivity_1_SPC_{spc_index}.csv'), newline='') as f:
@@ -174,8 +173,38 @@ def test_script_single_condition(tmp_path):
             if '/dG[' in name:
                 thermo[observable][parameter] = column
             else:
-                kinetics[observable][rmg_to_chem.get(int(parameter[1:]), int(parameter[1:]))] = column
+                kinetics[observable][int(parameter[1:])] = column
     assert _to_conditions(_get_coefficients_through_script(tmp_path)) == [(time, kinetics, thermo)]
+
+
+def test_reaction_numbers_name_the_reactions_of_the_headers(tmp_path):
+    """The number in an RMG header should reach T3 as it is, and T3 should find the reaction of that header."""
+    rmg_dir = os.path.join(TEST_DATA_BASE_PATH, 'minimal_data', 'iteration_1', 'RMG')
+    with open(os.path.join(rmg_dir, 'chemkin', 'chem_annotated.inp')) as f:
+        equations = [line.split()[0] for line in f if '=' in line and not line.startswith('!')]
+    assert len(equations) == 18
+    assert equations[11] == equations[17]  # a duplicate reaction, each copy has its own number
+
+    numbered_equations = dict(enumerate(equations, start=1))
+    (tmp_path / 'solver').mkdir()
+    with open(tmp_path / 'solver' / 'sensitivity_1_SPC_3.csv', 'w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(['Time (s)'] + [f'dln[H(3)]/dln[k{number}]: {equation}'
+                                        for number, equation in numbered_equations.items()])
+        writer.writerow([0.5, *numbered_equations])
+    (_, kinetics, _), = _to_conditions(_get_coefficients_through_script(tmp_path))
+    assert kinetics['H'] == {number: [number] for number in numbered_equations}
+
+    _, reactions = load_cantera_yaml_file(os.path.join(rmg_dir, 'cantera_from_ck', 'chem_annotated.yaml'),
+                                          os.path.join(rmg_dir, 'chemkin', 'species_dictionary.txt'))
+    for number in kinetics['H']:
+        if number == 18:
+            continue  # T3 keeps only the first copy of a duplicate reaction
+        reaction = get_reaction_by_index(number - 1, reactions)
+        # T3 writes the label OH(4) as OH[4], and lists a species that reacts with itself once.
+        header_sides = [set(side.replace('(', '[').replace(')', ']').split('+'))
+                        for side in numbered_equations[number].split('=')]
+        assert [{spc.label for spc in side} for side in (reaction.r_species, reaction.p_species)] == header_sides
 
 
 @pytest.mark.parametrize('file_name', ['sensitivity_SPC_3.csv', 'sensitivity_1_SPC_3_old.csv'])
@@ -432,33 +461,11 @@ def test_sa_dict_thermo_values_are_numpy():
                 f'thermo/{obs}/{spc_key} is {type(values)}, expected np.ndarray'
 
 
-def test_sa_dict_without_index_mapping():
-    """Without chem_annotated_path, keys are raw RMG indices (1-based ints)."""
-    sa_dict = rmg_sa_csvs_to_sa_dict(SA_SOLVER_DIR, chem_annotated_path=None)
-    for obs, params in sa_dict['kinetics'][0].items():
-        for rxn_key in params:
-            assert isinstance(rxn_key, int)
-            assert 1 <= rxn_key <= 18
-
-
-def test_sa_dict_with_index_mapping():
-    """With chem_annotated_path, RMG indices are mapped to Chemkin indices."""
-    sa_dict = rmg_sa_csvs_to_sa_dict(SA_SOLVER_DIR, chem_annotated_path=CHEM_ANNOTATED)
-    # Check that the keys reflect Chemkin indices (which may differ from RMG indices)
-    for obs, params in sa_dict['kinetics'][0].items():
-        for rxn_key in params:
-            assert isinstance(rxn_key, int)
-
-
-def test_sa_dict_index_mapping_has_duplicates():
-    """The minimal model has duplicate reactions (Chemkin #12 and #18 both map to RMG #2 and #23).
-    Verify the Chemkin→RMG map is non-trivial."""
-    chem_to_rmg = get_chem_to_rmg_rxn_index_map(CHEM_ANNOTATED)
-    # Chemkin #12 maps to RMG #2, Chemkin #18 maps to RMG #23 — both are O(T)+H=OH duplicates
-    assert 12 in chem_to_rmg
-    assert 18 in chem_to_rmg
-    assert chem_to_rmg[12] == 2  # RMG #2
-    assert chem_to_rmg[18] == 23  # RMG #23
+def test_sa_dict_reaction_numbers():
+    """The keys should be the reaction numbers of the headers, the places in the Chemkin file from 1."""
+    sa_dict = rmg_sa_csvs_to_sa_dict(SA_SOLVER_DIR)
+    for params in sa_dict['kinetics'][0].values():
+        assert sorted(params) == list(range(1, 19))
 
 
 def test_sa_dict_kinetics_specific_values():
@@ -657,25 +664,13 @@ def test_get_sa_coefficients_thermo_keys_are_species():
             assert len(spc_key) > 0
 
 
-def test_get_sa_coefficients_kinetics_reaction_count():
+def test_get_sa_coefficients_reaction_numbers():
+    """The keys should be the reaction numbers of the headers, and no reaction should be lost."""
     adapter = _make_adapter(observable_list=['OH', 'H'])
     _mock_simulate(adapter)
     sa_dict = adapter.get_sa_coefficients()
-    for obs, params in sa_dict['kinetics'][0].items():
-        # Index mapping may remap some reaction indices; verify we have entries
-        assert len(params) >= 10, \
-            f'{obs} has only {len(params)} kinetics entries, expected >= 10'
-
-
-def test_get_sa_coefficients_index_mapping():
-    """Verify get_sa_coefficients maps RMG indices to Chemkin indices."""
-    adapter = _make_adapter(observable_list=['OH', 'H'])
-    _mock_simulate(adapter)
-    sa_dict = adapter.get_sa_coefficients()
-    # All kinetics keys should be Chemkin indices (ints)
-    for obs, params in sa_dict['kinetics'][0].items():
-        for rxn_key in params:
-            assert isinstance(rxn_key, int)
+    for params in sa_dict['kinetics'][0].values():
+        assert sorted(params) == list(range(1, 19))
 
 
 def test_get_sa_coefficients_missing_file():
@@ -941,10 +936,7 @@ def test_csv_parser_matches_adapter():
     _mock_simulate(adapter)
     sa_dict_yaml = adapter.get_sa_coefficients()
 
-    sa_dict_csv = rmg_sa_csvs_to_sa_dict(
-        os.path.join(adapter.paths['SA'], 'solver'),
-        chem_annotated_path=adapter.paths['chem annotated'],
-    )
+    sa_dict_csv = rmg_sa_csvs_to_sa_dict(os.path.join(adapter.paths['SA'], 'solver'))
 
     # Time should match
     np.testing.assert_array_almost_equal(sa_dict_csv['time'][0], sa_dict_yaml['time'][0])
