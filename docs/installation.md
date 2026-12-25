@@ -164,9 +164,9 @@ make install-all
 If you already have an `arc_env`, run `mamba env update -n arc_env -f
 environment.yml` in place of the `create` line.
 
-Do this after `rmg_env` exists: `make install-all` checks `rmg_env`, and if
-there is none it creates one that is not pinned by T3. Some of the tools are
-large, and the first one that fails stops the installation.
+Do this after `rmg_env` exists: `make install-all` may change the packages in
+it, and if there is none it creates one that is not pinned by T3. Some of the
+tools are large, and the first one that fails stops the installation.
 
 #### Set environment variables
 
