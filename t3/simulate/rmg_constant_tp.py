@@ -146,6 +146,9 @@ class RMGConstantTP(SimulateAdapter):
         Returns:
             dict | None: The keys are 'time', 'kinetics', and 'thermo', each value is a list with one entry
                          per simulated condition, in the order of the reactors in the RMG input file.
+
+        Raises:
+            ValueError: If the file has no conditions, as in older T3 versions.
         """
         if not self.sa_output_file or not os.path.isfile(self.sa_output_file):
             self.logger.error("Could not find the SA output YAML file.")
@@ -155,6 +158,9 @@ class RMGConstantTP(SimulateAdapter):
 
         if not raw_sa_dict:
             return None
+        if 'conditions' not in raw_sa_dict:
+            raise ValueError(f'The SA output file {self.sa_output_file} was written by an older T3 version that did not '
+                             f'keep the conditions apart. Please run the sensitivity analysis again.')
 
         sa_dict = {'time': list(), 'kinetics': list(), 'thermo': list()}
         for condition in raw_sa_dict['conditions']:
