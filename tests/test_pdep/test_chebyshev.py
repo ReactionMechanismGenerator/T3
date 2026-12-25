@@ -7,12 +7,14 @@ t3 tests test_pdep test_chebyshev
 
 import math
 import os
+import re
 
 import pytest
 
 from t3.common import TEST_DATA_BASE_PATH
 from t3.pdep.chebyshev import (ChebyshevFit,
                                ChebyshevRangeError,
+                               RateTable,
                                measure_fit_agreement,
                                parse_arkane_rate_tables,
                                )
@@ -218,3 +220,34 @@ def test_fit_agreement_refuses_a_non_positive_table_rate(tmp_path):
     tampered.write_text(text.replace('3.827e-66', '0.000e+00'))
     with pytest.raises(ValueError, match='positive'):
         measure_fit_agreement(str(tampered), parse_arkane_pdep_output_file(str(tampered)))
+
+
+@pytest.mark.parametrize('missing', ['rows', 'columns'])
+def test_fit_agreement_refuses_an_empty_table(tmp_path, missing):
+    """A table without a temperature row or without a pressure column holds no rate to compare."""
+    with open(SUCCESS_OUTPUT) as f:
+        lines = f.read().splitlines()
+    damaged, changed = [], 0
+    for line in lines:
+        if re.match(r'^#\s+\d+\.\d+\s', line):
+            changed += 1
+            if missing == 'columns':
+                damaged.append(f'#       {line.split()[1]}')
+        elif missing == 'columns' and 'T / P' in line:
+            # Fewer than two trailing spaces would not read as a table header.
+            damaged.append('#         T / P   ')
+        else:
+            damaged.append(line)
+    assert changed == 8
+    path = tmp_path / 'output.py'
+    path.write_text('\n'.join(damaged) + '\n')
+    with pytest.raises(ValueError, match='Empty'):
+        measure_fit_agreement(str(path), parse_arkane_pdep_output_file(str(path)))
+
+
+def test_fit_agreement_refuses_to_compare_nothing(monkeypatch):
+    """The measurement itself refuses a table with no rate, whatever the parser returns."""
+    empty = RateTable(temperatures=(), pressures=(0.1, 1.0), rates=(), published=True)
+    monkeypatch.setattr('t3.pdep.chebyshev.parse_arkane_rate_tables', lambda output_path: [empty])
+    with pytest.raises(ValueError, match='no ME table rate'):
+        measure_fit_agreement(SUCCESS_OUTPUT, parse_arkane_pdep_output_file(SUCCESS_OUTPUT))

@@ -798,11 +798,11 @@ def test_label_shared_by_isomers_is_ambiguous(tmp_path):
         print(f'species without an error: {label}')
 
 
-def test_experimental_smiles_takes_the_first_of_two_equal_names(tmp_path):
-    """The composition map by SMILES takes the first model species whose name without the index is the SMILES."""
+def test_experimental_smiles_is_not_mapped_by_a_model_name_equal_to_it(tmp_path):
+    """A SMILES that no input species has is not mapped, though two model species have its text as their name."""
     adapter = _shared_name_adapter(tmp_path, species=[])
     composition = [SimpleNamespace(smiles='CC=O', mole_fraction=1.0)]
-    assert adapter._map_experimental_composition(composition) == ({'CC=O(5)': 1.0}, None)
+    assert adapter._map_experimental_composition(composition) == (None, 'CC=O')
 
 
 def test_experimental_smiles_reports_an_ambiguous_label():
@@ -840,6 +840,61 @@ def test_mixture_ignores_absent_species_without_an_amount():
     assert adapter.get_concentration_combinations()[1] == [{adapter.get_cantera_species_label('H2O'): 1.0}]
 
 
+METHANE_FUEL = {'label': 'methane', 'smiles': 'C', 'role': 'fuel', 'equivalence_ratios': [1.0]}
+O2_OXIDIZER = {'label': 'O2', 'smiles': '[O][O]', 'role': 'oxidizer'}
+N2_DILUENT = {'label': 'N2', 'smiles': 'N#N', 'role': 'diluent'}
+
+
+def _mixture_adapter(species: list[dict]) -> CanteraIDT:
+    """Build an adapter on the methane model with the given input species, in the form the schema gives them."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['species'] = [RMGSpecies(**entry).model_dump() for entry in species]
+    return adapter
+
+
+@pytest.mark.parametrize('species, label, name', [
+    ([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT, {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.5}],
+     'O2(2)', 'O2(2)'),
+    ([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT, {'label': 'N2', 'smiles': 'N#N', 'concentration': 0.5}],
+     'N2', 'N2'),
+    ([METHANE_FUEL, {**O2_OXIDIZER, 'oxidizer_fraction': 0.5},
+      {**O2_OXIDIZER, 'label': 'O2(2)', 'oxidizer_fraction': 0.5}, N2_DILUENT],
+     'O2(2)', 'O2(2)'),
+    ([METHANE_FUEL, {**O2_OXIDIZER, 'oxidizer_fraction': 0.5}, {**O2_OXIDIZER, 'oxidizer_fraction': 0.5}, N2_DILUENT],
+     'O2', 'O2(2)'),
+    ([{'label': 'methane(1)', 'smiles': 'C', 'concentration': 0.1},
+      {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.2},
+      {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.05},
+      {'label': 'N2', 'smiles': 'N#N', 'concentration': 0.7}],
+     'O2(2)', 'O2(2)'),
+], ids=['B1-oxidizer-and-amount', 'B2-diluent-and-amount', 'B3-two-oxidizers-two-labels',
+        'B4-two-oxidizers-one-label', 'B5-two-amounts'])
+def test_mixture_refuses_a_second_entry_for_one_model_species(species, label, name):
+    """Two input entries that give one model species an amount are an error: neither amount is dropped."""
+    adapter = _mixture_adapter(species)
+    with pytest.raises(ValueError) as error:
+        mixture = adapter.get_concentration_combinations()
+        print(f'mixture without an error: {mixture}')
+    assert f"label '{label}' gives a second input entry for the model species '{name}'" in str(error.value)
+
+
+def test_mixture_allows_a_second_entry_without_an_amount():
+    """A second entry with no role and no amount, before or after the one with an amount, changes no mixture."""
+    second = {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0}
+    for species in ([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT, second], [second, METHANE_FUEL, O2_OXIDIZER, N2_DILUENT]):
+        phis, mixtures = _mixture_adapter(species).get_concentration_combinations()
+        assert phis == [1.0]
+        assert mixtures == [{'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': pytest.approx(7.52)}]
+
+
+def test_mixture_allows_one_amount_per_species_without_equivalence_ratios():
+    """Amounts alone, one entry per species, are allowed; without equivalence ratios there are no combinations."""
+    adapter = _mixture_adapter([{'label': 'methane(1)', 'smiles': 'C', 'concentration': 0.1},
+                                {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.2},
+                                {'label': 'N2', 'smiles': 'N#N', 'concentration': 0.7}])
+    assert adapter.get_concentration_combinations() == (None, None)
+
+
 def test_full_name_selects_its_own_isomer(tmp_path):
     """The full name of an isomer returns that isomer, and an index the model does not hold returns nothing."""
     adapter = _shared_name_adapter(tmp_path, species=[])
@@ -860,14 +915,16 @@ def _compare_target(adapter: CanteraIDT, tmp_path, target: str) -> dict:
 
 def test_absent_ignition_target_is_a_typed_refusal(tmp_path):
     """An ignition target that matches no species refuses its point and names the target."""
-    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'OH*')
+    adapter = _shared_name_adapter(tmp_path, species=[{'label': 'CC=O(5)', 'smiles': 'CC=O'}])
+    result = _compare_target(adapter, tmp_path, 'OH*')
     assert result['refusals_by_reason'] == {'target species absent': 1}
     assert "'OH*'" in result['points'][0]['refusal']['detail']
 
 
 def test_ambiguous_ignition_target_is_a_typed_refusal(tmp_path):
     """An ignition target that matches two species refuses its point and names both."""
-    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'CH')
+    adapter = _shared_name_adapter(tmp_path, species=[{'label': 'CC=O(5)', 'smiles': 'CC=O'}])
+    result = _compare_target(adapter, tmp_path, 'CH')
     assert result['refusals_by_reason'] == {'ambiguous species': 1}
     assert "'CH(7)', 'CH(8)'" in result['points'][0]['refusal']['detail']
 
