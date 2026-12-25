@@ -231,7 +231,8 @@ measurements, reporting per-point log-errors and RMSE.
 
 Version 1 maps each composition SMILES to the configured RMG species by T3's
 structural `T3Species` identity, then uses the existing configured-label to
-Cantera-label lookup. An unmappable composition species or an absent OH/OH*/CH/CH*
+Cantera-label lookup. Every composition species must therefore be in the species
+of the T3 input. An unmappable composition species or an absent OH/OH*/CH/CH*
 target produces a typed refusal for that point. History-free RCM points retain
 the post-compression constant-pressure model and unchanged results.
 

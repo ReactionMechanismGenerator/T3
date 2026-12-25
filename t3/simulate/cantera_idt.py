@@ -189,6 +189,7 @@ class CanteraIDT(SimulateAdapter):
         self.species_names_without_indices: list[str] = list()
         self.idt_sa_dict: dict = dict()
         self.experimental_smiles_lookup: dict[str, str | None] = dict()
+        self.experimental_smiles_advice: dict[str, str] = dict()  # What to do about a SMILES that is not mapped.
         # The detection of every point of the nominal run (simulate()), keyed by (r, φ, P, T).
         self.detections: dict[tuple, Detection] = dict()
 
@@ -670,7 +671,23 @@ class CanteraIDT(SimulateAdapter):
             with ``equivalence_ratios`` is declared. Each entry of
             ``concentration_combinations`` is a dict keyed by **Cantera** species name
             (with the ``(N)`` suffix) suitable for assigning to ``model.TPX``.
+
+        Raises:
+            ValueError: If two input entries with a role or an amount stand for one model species.
         """
+        # Checked before the mixture is built: its columns are keyed by the label, so a repeated label is lost there.
+        seen: set[str] = set()
+        for spc in self.rmg['species']:
+            if spc.get('role') is None and not spc.get('concentration'):
+                continue
+            label = spc['label']
+            matches = match_species_label(label, self.model.species_names)
+            key = matches[0] if len(matches) == 1 else label
+            if key in seen:
+                target = f" for the model species '{matches[0]}'" if len(matches) == 1 else ''
+                raise ValueError(f"The input species label '{label}' gives a second input entry{target}. "
+                                 f"A species may have only one input entry.")
+            seen.add(key)
         objects = determine_concentrations_by_equivalence_ratios(species=self.rmg['species'])
         if objects is None:
             return None, None
@@ -1086,7 +1103,7 @@ class CanteraIDT(SimulateAdapter):
                 self.experimental_smiles_lookup[entry.smiles] = None
                 return None, entry.smiles
 
-            cantera_label = None
+            cantera_label, absent_label = None, None
             for species_dict in self.rmg.get('species', []):
                 descriptor = next((key for key in ('smiles', 'inchi', 'adjlist') if species_dict.get(key)), None)
                 if descriptor is None:
@@ -1102,14 +1119,14 @@ class CanteraIDT(SimulateAdapter):
                     cantera_label = self.get_cantera_species_label(species_dict['label'])
                     if cantera_label is not None:
                         break
+                    absent_label = species_dict['label']
 
             if cantera_label is None:
-                cantera_label = next(
-                    (species.name for species in self.model.species()
-                     if remove_numeric_parentheses(species.name) == entry.smiles),
-                    None,
-                )
-            if cantera_label is None:
+                self.experimental_smiles_advice[entry.smiles] = (
+                    ' No species of the T3 input has this structure. Add it to the species of the T3 input.'
+                    if absent_label is None else
+                    f' The T3 input gives this structure the label {absent_label!r}, but the model has no species of '
+                    f'that label.')
                 self.experimental_smiles_lookup[entry.smiles] = None
                 return None, entry.smiles
             self.experimental_smiles_lookup[entry.smiles] = cantera_label
@@ -1275,7 +1292,8 @@ class CanteraIDT(SimulateAdapter):
                 reason = ExperimentalIDTRefusalReason.unmappable_species.value
                 comparison['refusal'] = {
                     'reason': reason,
-                    'detail': f'Could not map SMILES {unmapped_smiles!r} to a model species.',
+                    'detail': f'Could not map SMILES {unmapped_smiles!r} to a model species.'
+                              f'{self.experimental_smiles_advice.get(unmapped_smiles, "")}',
                 }
                 refusals[reason] = refusals.get(reason, 0) + 1
                 comparisons.append(comparison)
@@ -1383,7 +1401,9 @@ class CanteraIDT(SimulateAdapter):
             log_errors.append(log_error)
             comparisons.append(comparison)
 
-        if parsed.points and not log_errors:
+        if not parsed.points:
+            py_logger.error('Experimental IDT comparison: no point compared, the file holds no point.')
+        elif not log_errors:
             counts = ', '.join(f'{reason}: {count}' for reason, count in refusals.items())
             names = f' Ambiguous species names: {ambiguous_names}' if ambiguous_names else ''
             py_logger.error(f'Experimental IDT comparison: no point compared, all {len(parsed.points)} points are '
@@ -1511,7 +1531,7 @@ class CanteraIDT(SimulateAdapter):
                            f"{n_matched}/{len(points)} points matched, "
                            f"RMSE(log10) = {rmse_log:.3f}")
         else:
-            py_logger.info(f"Experimental comparison ({citation}): no matched points")
+            py_logger.error(f"Experimental comparison ({citation}): no matched points (0 of {len(points)}).")
 
         return result
 

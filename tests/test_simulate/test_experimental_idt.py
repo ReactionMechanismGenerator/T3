@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
 import cantera as ct
 import numpy as np
@@ -908,6 +909,94 @@ def test_experiment_refused_without_ambiguity_says_no_point_compared(tmp_path, c
     assert len(summary) == 1
     assert '2 points' in summary[0] and 'unmappable species: 2' in summary[0]
     assert 'ambiguous' not in summary[0].lower()
+
+
+def test_versioned_file_without_points_logs_an_error(tmp_path, caplog):
+    """A version-1 file that holds no point compares nothing, and one error line says so."""
+    result = _compare(_adapter(), tmp_path, [])
+
+    assert result == {'version': 1, 'status': 'no point compared', 'n_points': 0, 'n_matched': 0, 'n_refused': 0,
+                      'refusals_by_reason': {}, 'rmse_log': None, 'points': []}
+    assert _errors(caplog) == ['Experimental IDT comparison: no point compared, the file holds no point.']
+
+
+def _compare_unversioned(tmp_path, simulated: dict, data: list[dict]) -> dict:
+    """Compare a file without a version with the simulated IDTs of one reactor, keyed by temperature, at 10 bar."""
+    path = tmp_path / 'unversioned.yaml'
+    path.write_text(yaml.safe_dump({'citation': 'Legacy et al., 2024', 'data': data}))
+    adapter = _adapter()
+    adapter.reactor_idt_dict = {0: {1.0: {10.0: simulated}}}
+    return adapter.compare_with_experiment(str(path))
+
+
+def test_unversioned_file_without_a_match_logs_an_error(tmp_path, caplog):
+    """When no point of an unversioned file is matched, one error line gives the citation and the count of points."""
+    for simulated, measured in (({}, 0.002), ({1000.0: 0.001}, 0.0)):
+        caplog.clear()
+        point = {'T': 1000.0, 'P': 10.0, 'phi': 1.0}
+        result = _compare_unversioned(tmp_path, simulated, [{**point, 'idt': measured}] * 2)
+
+        assert result == {'citation': 'Legacy et al., 2024', 'n_points': 2, 'n_matched': 0, 'rmse_log': None,
+                          'points': [{**point, 'idt_exp': measured, 'idt_sim': None, 'log10_error': None}] * 2}
+        assert _errors(caplog) == ['Experimental comparison (Legacy et al., 2024): no matched points (0 of 2).']
+
+
+def test_unversioned_file_without_points_logs_an_error(tmp_path, caplog):
+    """An unversioned file that holds no point leaves the same error line, with the count 0."""
+    result = _compare_unversioned(tmp_path, {1000.0: 0.001}, [])
+
+    assert result == {'citation': 'Legacy et al., 2024', 'n_points': 0, 'n_matched': 0, 'rmse_log': None, 'points': []}
+    assert _errors(caplog) == ['Experimental comparison (Legacy et al., 2024): no matched points (0 of 0).']
+
+
+def _mixture_point(fractions: dict[str, float]) -> dict:
+    """Return a point with the given mole fractions by SMILES."""
+    point = _point()
+    point['composition'] = [{'smiles': smiles, 'mole_fraction': fraction} for smiles, fraction in fractions.items()]
+    return point
+
+
+def _refusal_detail(adapter: CanteraIDT, tmp_path, smiles: str, fractions: dict[str, float]) -> str:
+    """Compare two points of one mixture, check that both are refused for ``smiles`` alike, and return the detail."""
+    points = _compare(adapter, tmp_path, [_mixture_point(fractions), _mixture_point(fractions)])['points']
+    for point in points:
+        assert point['refusal'] is not None, (f"{smiles!r} ran as {adapter.experimental_smiles_lookup[smiles]!r}: "
+                                              f"idt_sim {point['idt_sim']}, log10_error {point['log10_error']}")
+        assert point['refusal']['reason'] == 'unmappable species'
+        assert repr(smiles) in point['refusal']['detail']
+        assert point['idt_sim'] is None and point['log10_error'] is None
+    assert points[0]['refusal'] == points[1]['refusal']
+    return points[0]['refusal']['detail']
+
+
+@pytest.mark.parametrize('smiles, fractions', [
+    ('CO', {'CO': 0.05, 'C': 0.05, '[O][O]': 0.175, 'N#N': 0.725}),
+    ('O', {'O': 0.05, 'C': 0.09, '[O][O]': 0.18, 'N#N': 0.68}),
+], ids=['methanol', 'water'])
+def test_species_that_is_not_in_the_input_is_refused(tmp_path, smiles, fractions):
+    """Methanol is not the model's ``CO(12)`` and water is not its ``O(7)``: the text says to add the species."""
+    detail = _refusal_detail(_adapter(), tmp_path, smiles, fractions)
+    assert 'Add it to the species of the T3 input' in detail
+
+
+def test_input_species_whose_label_is_not_in_the_model_is_refused(tmp_path):
+    """Methanol that the input labels ``MeOH`` is refused for that label, and is not to be added to the input."""
+    adapter = _adapter()
+    adapter.rmg['species'].append({'label': 'MeOH', 'smiles': 'CO', 'concentration': 0})
+    detail = _refusal_detail(adapter, tmp_path, 'CO', {'CO': 0.05, 'C': 0.05, '[O][O]': 0.175, 'N#N': 0.725})
+    assert "'MeOH'" in detail and 'the model has no species of that label' in detail
+    assert 'Add it' not in detail
+
+
+@pytest.mark.parametrize('label, smiles, name', [
+    ('methane', 'C', 'methane(1)'), ('CO', '[C-]#[O+]', 'CO(12)'), ('H2O', 'O', 'H2O(8)')])
+def test_input_species_is_mapped_by_its_structure(label, smiles, name):
+    """A species of the input is found by its structure and gets the model name of its label."""
+    adapter = _adapter()
+    if label != 'methane':
+        adapter.rmg['species'].append({'label': label, 'smiles': smiles, 'concentration': 0})
+    composition = [SimpleNamespace(smiles=smiles, mole_fraction=1.0)]
+    assert adapter._map_experimental_composition(composition) == ({name: 1.0}, None)
 
 
 def test_versioned_rcm_point_uses_post_compression_constant_pressure_reactor(tmp_path):
