@@ -14,6 +14,7 @@ purely on test-execution ordering. ``tests/data/pdep_me/`` is not referenced by 
 
 import math
 import os
+import re
 
 from t3.common import TEST_DATA_BASE_PATH
 from t3.pdep.me_success import MESuccessResult, check_arkane_me_success, real_stderr_lines
@@ -26,7 +27,7 @@ PDEP_ME_DIR = os.path.join(TEST_DATA_BASE_PATH, 'pdep_me')
 # and writes a valid, count-consistent output.py: scipy and RMG numerical-conditioning warnings,
 # each followed by the warnings module's echo of the offending source line.
 _EXPLORER_WARNING_STDERR = (
-    "/home/x/envs/rmg_env/lib/python3.9/site-packages/scipy/optimize/_optimize.py:2322: "
+    "/home/x/envs/rmg_env/lib/python3.11/site-packages/scipy/optimize/_optimize.py:2322: "
     "LinAlgWarning: Ill-conditioned matrix (rcond=9.78829e-18): result may not be accurate.\n"
     "  fu = func(x, *args)\n"
     "/home/x/Code/RMG-Py/rmgpy/thermo/thermoengine.py:100: LinAlgWarning: Ill-conditioned matrix "
@@ -397,6 +398,21 @@ def test_fit_check_refuses_a_table_node_outside_the_fit_range(tmp_path):
 def test_fit_check_is_off_by_default(tmp_path):
     """Callers that do not ask for the check (the in-iteration ME solvers) see no change."""
     path = _tampered_success_output(tmp_path, '[-31.1515, 0.88105', '[-30.1515, 0.88105')
+    assert check_arkane_me_success(output_path=path).succeeded is True
+
+
+def test_fit_check_refuses_a_table_without_data_rows(tmp_path):
+    """A table with no rate cannot vouch for its fit; without the check the file still succeeds."""
+    with open(SUCCESS_OUTPUT, 'r') as f:
+        lines = f.read().splitlines()
+    kept = [line for line in lines if not re.match(r'^#\s+\d+\.\d+\s', line)]
+    assert len(lines) - len(kept) == 8
+    path = str(tmp_path / 'output.py')
+    with open(path, 'w') as f:
+        f.write('\n'.join(kept) + '\n')
+    result = check_arkane_me_success(output_path=path, max_fit_error_log10=0.30)
+    assert result.succeeded is False
+    assert any('Empty' in reason for reason in result.reasons), result.reasons
     assert check_arkane_me_success(output_path=path).succeeded is True
 
 

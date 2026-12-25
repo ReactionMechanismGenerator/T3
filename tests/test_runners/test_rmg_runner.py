@@ -59,7 +59,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n 16 input.pyNone
+rmg.py -n 16 input.pyNone
 
 touch final_time
 
@@ -96,7 +96,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n 16 input.pyNone
+rmg.py -n 16 input.pyNone
 
 touch final_time
 
@@ -140,7 +140,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n 8 input.py-m 100
+rmg.py -n 8 input.py-m 100
 
 touch final_time
 
@@ -215,6 +215,45 @@ class TestRMGJobConvergedNewestRun(object):
         """The banner counts anywhere in the newest run; a log with no "initiated" line is one run."""
         (tmp_path / 'RMG.log').write_text(content)
         assert rmg_job_converged(project_directory=str(tmp_path)) == (True, None)
+
+
+class TestQueueTemplateStartsInstalledRMG(object):
+    """Test that the queue template starts RMG by the command the ``rmg`` conda package installs."""
+
+    @staticmethod
+    def _render(project_directory):
+        """Write the submit script as a queued run does; return its content and its one RMG line."""
+        write_submit_script(project_directory, cpus=8, max_iterations=' -m 100', t3_project_name='T3_test_name')
+        with open(os.path.join(project_directory, rmg_runner.SUBMIT_FILENAME)) as f:
+            content = f.read()
+        rmg_lines = [line for line in content.splitlines() if ' input.py' in line]
+        assert len(rmg_lines) == 1, f'expected one RMG line, got {rmg_lines}'
+        return content, rmg_lines[0]
+
+    def test_template_uses_the_package_command(self, tmp_path):
+        """The RMG line is the package's command, and no source checkout is named."""
+        content, rmg_line = self._render(str(tmp_path))
+        assert 'rmgpy_path' not in content
+        assert 'RMG-Py' not in content
+        assert '/rmg.py' not in content
+        assert rmg_line == 'rmg.py -n 8 input.py -m 100'
+
+    def test_template_command_exists_in_rmg_env(self, tmp_path):
+        """The command the template starts is an executable in the ``bin`` folder of rmg_env."""
+        env_name = 'rmg_env'
+        # T3's in-core launcher finds the environment, by name.
+        launcher = rmg_runner._rmg_env_shell_script(str(tmp_path), 'printenv CONDA_PREFIX')
+        process = subprocess.run(launcher.replace('run -n rmg_env ', f'run -n {env_name} '), shell=True,
+                                 executable='/bin/bash', capture_output=True, text=True, timeout=300)
+        prefix = process.stdout.strip().splitlines()[-1] if process.stdout.strip() else ''
+        if process.returncode != 0 or not os.path.isdir(prefix):
+            pytest.skip(f'the conda environment {env_name} was not found')
+        content, rmg_line = self._render(str(tmp_path))
+        assert f'conda activate {env_name}\n' in content
+        command = rmg_line.split(' -n ')[0]
+        command_path = os.path.join(prefix, 'bin', command)
+        assert os.path.isfile(command_path) and os.access(command_path, os.X_OK), \
+            f'{command!r} is not an executable in {os.path.join(prefix, "bin")}'
 
 
 class TestRunArkaneJob(object):
