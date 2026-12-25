@@ -17,10 +17,12 @@ import shutil
 from unittest import mock
 
 import numpy as np
+import pytest
 import yaml
 
 from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, get_chem_to_rmg_rxn_index_map,
                         sa_dict_to_yaml, sa_dict_from_yaml, save_yaml_file)
+from t3.schema import RMGReactor, RMGSpecies, T3Options
 from tests.common import run_minimal
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.rmg_constant_tp import RMGConstantTP
@@ -581,6 +583,78 @@ def test_generate_reactors_with_ranged_temperature_and_pressure():
     # Restore
     adapter.rmg['reactors'][0]['T'] = original_t
     adapter.rmg['reactors'][0]['P'] = original_p
+
+
+O2, N2, FUEL = ('O2', 0.2), ('N2', 0.4), ('fuel', (0.1, 0.3))
+GAS = 'gas batch constant T P'
+
+
+def _sort_conditions(conditions):
+    """Sort (T, P, V, amounts) entries, where P and V may be None."""
+    return sorted(conditions, key=lambda condition: tuple(-1 if value is None else value for value in condition))
+
+
+def _get_conditions(reactors):
+    """Reduce single-condition reactors to a sorted list of (T, P, V, ((label, amount), ...)) entries."""
+    return _sort_conditions(
+        (reactor['T'], reactor.get('P'), reactor.get('V'),
+         tuple(sorted((spc['label'], round(spc['concentration'], 12)) for spc in reactor['species_list'])))
+        for reactor in reactors)
+
+
+def _expand_ranges(species, reactors, options=None):
+    """Run generate_rmg_reactors_for_simulation() on schema-made species, reactors, and T3 options."""
+    adapter = _make_adapter(observable_list=[])
+    adapter.t3['options'] = T3Options(**(options or dict())).model_dump()
+    adapter.rmg['species'] = [RMGSpecies(label=label, concentration=concentration).model_dump()
+                              for label, concentration in species]
+    adapter.rmg['reactors'] = [RMGReactor(**reactor).model_dump() for reactor in reactors]
+    return _get_conditions(adapter.generate_rmg_reactors_for_simulation()['reactors'])
+
+
+def _expected(*conditions):
+    """Sort hand-written (T, P, V, {label: amount}) entries into the form of _get_conditions()."""
+    return _sort_conditions((t, p, v, tuple(sorted(amounts.items()))) for t, p, v, amounts in conditions)
+
+
+@pytest.mark.parametrize('species, reactors, options, expected', [
+    pytest.param([O2, FUEL, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}], None,
+                 _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                 id='N1-fixed_species_before_ranged'),
+    pytest.param([O2, FUEL, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}],
+                 {'modify_concentration_ranges_together': False},
+                 _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                 id='N2-fixed_species_before_ranged_combinations'),
+])
+def test_generate_reactors_uses_each_entry_own_values(species, reactors, options, expected):
+    """Each condition should have the amounts, and the P or V if any, of its own input entry."""
+    assert _expand_ranges(species, reactors, options) == expected
+
+
+@pytest.mark.parametrize('species, reactors, options, expected', [
+    pytest.param([FUEL, O2, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}], None,
+                 _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                 id='G1-ranged_species_first'),
+    pytest.param([FUEL, O2, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}],
+                 {'modify_concentration_ranges_together': False},
+                 _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                 id='G2-ranged_species_first_combinations'),
+    pytest.param([O2, N2], [{'type': GAS, 'T': [800, 1200], 'P': [1, 10]}], None,
+                 _expected(*[(t, p, None, {'O2': 0.2, 'N2': 0.4}) for t in (800, 1000, 1200) for p in (1, 10)]),
+                 id='G3-ranged_T_and_P'),
+    pytest.param([N2, FUEL, ('O2', (0.01, 0.03))], [{'type': GAS, 'T': 1000, 'P': [1, 10]}],
+                 {'modify_concentration_ranges_in_reverse': True},
+                 _expected(*[(1000, p, None, {'N2': 0.4, 'fuel': x, 'O2': y})
+                             for p in (1, 10) for x, y in ((0.1, 0.03), (0.2, 0.02), (0.3, 0.01))]),
+                 id='G4-two_ranged_species_in_reverse'),
+])
+def test_generate_reactors_keeps_supported_ranges(species, reactors, options, expected):
+    """Inputs that were already expanded correctly should keep their conditions."""
+    assert _expand_ranges(species, reactors, options) == expected
 
 
 # ===========================================================================
