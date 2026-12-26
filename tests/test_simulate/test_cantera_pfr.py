@@ -622,10 +622,6 @@ def test_chain_cumulative_residence_time():
     np.testing.assert_allclose(times[-1], total_time, rtol=0.1)
 
 
-@pytest.mark.xfail(strict=True,
-                   reason='The chain method updates the shared upstream phase without syncing the '
-                          'Reservoir, so every cell is fed the original inlet and the chain stays '
-                          'unreacted once the reactor runs at its declared pressure.')
 def test_chain_converges_to_lagrangian():
     """
     With enough cells, the chain method should converge to the Lagrangian solution.
@@ -652,6 +648,112 @@ def test_chain_converges_to_lagrangian():
         if x_lag > 1e-6:  # only compare non-trace species
             np.testing.assert_allclose(x_chain, x_lag, rtol=0.05,
                                        err_msg=f'Chain/Lagrangian mismatch for {spc}')
+
+
+def _mole_fraction_profiles(adapter, condition_index=0):
+    """The stored mole fractions of one condition, as an (n_points x n_species) array."""
+    condition_data = adapter.all_data[condition_index][1]
+    return np.column_stack([condition_data[2 + s].data for s in range(adapter.num_ct_species)])
+
+
+def _solve_stirred_cell(model_path, inlet_TPX, outlet_P, volume, mass_flow_rate, atol, rtol):
+    """
+    Solve one isothermal stirred cell to steady state with Cantera alone.
+    Each of the three reactors has its own ``Solution``, so none can see the state of another.
+    """
+    inlet_gas, cell_gas, outlet_gas = (ct.Solution(model_path) for _ in range(3))
+    inlet_gas.TPX = inlet_TPX
+    cell_gas.TPX = inlet_TPX
+    outlet_gas.TPX = inlet_TPX[0], outlet_P, inlet_TPX[2]
+    cell = ct.IdealGasReactor(cell_gas, energy='off', volume=volume)
+    mfc = ct.MassFlowController(ct.Reservoir(inlet_gas), cell, mdot=mass_flow_rate)
+    outlet = ct.PressureController(cell, ct.Reservoir(outlet_gas), primary=mfc, K=1e-12)  # noqa: F841
+    sim = ct.ReactorNet([cell])
+    sim.atol, sim.rtol = atol, rtol
+    sim.advance_to_steady_state()
+    return cell.thermo.X
+
+
+def test_chain_feeds_each_cell_the_previous_outlet():
+    """
+    The inlet of each cell is the outlet of the cell before it: a stirred cell that is solved
+    independently with that inlet gives the outlet that the chain stored.
+    """
+    n_cells = 5
+    adapter = _make_pfr()
+    with mock.patch.object(pfr_module, 'METHOD', 'chain'), \
+         mock.patch.object(pfr_module, 'N_CELLS', n_cells):
+        adapter.simulate()
+    temperatures, pressures = (gd.data for gd in adapter.all_data[0][1][:2])
+    outlets = _mole_fraction_profiles(adapter)
+    assert len(outlets) == n_cells
+
+    # The gas must react along the chain, else any inlet would pass.
+    first, last = outlets[0], outlets[-1]
+    major = first > 1e-6
+    assert np.max(np.abs(last[major] / first[major] - 1)) > 0.01, \
+        'The first and the last cell have the same outlet'
+
+    condition = adapter.conditions[0]
+    model_path = adapter.paths['cantera annotated']
+    P0 = condition.P0.value_si
+    gas = ct.Solution(model_path)
+    gas.TPX = condition.T0.value_si, P0, condition.mol_frac
+    velocity = pfr_module.LENGTH / condition.reaction_time.value_si
+    mass_flow_rate = gas.density * velocity * pfr_module.AREA
+    cell_volume = pfr_module.AREA * pfr_module.LENGTH / n_cells
+
+    for n in range(1, n_cells):
+        expected = _solve_stirred_cell(model_path=model_path,
+                                       inlet_TPX=(temperatures[n - 1], pressures[n - 1], outlets[n - 1]),
+                                       outlet_P=P0,
+                                       volume=cell_volume,
+                                       mass_flow_rate=mass_flow_rate,
+                                       atol=adapter.atol,
+                                       rtol=adapter.rtol)
+        major = expected > 1e-6
+        np.testing.assert_allclose(outlets[n][major], expected[major], rtol=1e-4,
+                                   err_msg=f'Cell {n + 1} was not fed the outlet of cell {n}')
+
+
+def test_chain_converges_to_lagrangian_for_each_condition():
+    """
+    With several conditions in one run, the chain agrees with the Lagrangian method at each of them,
+    and a condition does not depend on the one that was run before it.
+    """
+    def run(method, temperatures):
+        adapter = _make_pfr()
+        reference = adapter.conditions[0]
+        adapter.generate_conditions([reference.reactor_type],
+                                    ([reference.reaction_time.value_si], 's'),
+                                    [reference.mol_frac],
+                                    (temperatures, 'K'),
+                                    ([reference.P0.value_si], 'Pa'))
+        with mock.patch.object(pfr_module, 'METHOD', method), \
+             mock.patch.object(pfr_module, 'N_CELLS', 200):
+            adapter.simulate()
+        assert len(adapter.all_data) == len(temperatures)
+        return adapter
+
+    temperatures = [1000.0, 1020.0]
+    lagrangian = run('lagrangian', temperatures)
+    chain = run('chain', temperatures)
+
+    for i, T in enumerate(temperatures):
+        assert chain.all_data[i][1][0].data[-1] == pytest.approx(T)
+        x_lag = _mole_fraction_profiles(lagrangian, i)[-1]
+        x_chain = _mole_fraction_profiles(chain, i)[-1]
+        # The gas must react at this condition, else the inlet itself would pass.
+        assert any(abs(x_lag[lagrangian.spc_identifier_lookup[label]] / x_in - 1) > 0.05
+                   for label, x_in in lagrangian.conditions[i].mol_frac.items() if x_in > 0)
+        major = x_lag > 1e-6
+        np.testing.assert_allclose(x_chain[major], x_lag[major], rtol=0.05,
+                                   err_msg=f'Chain/Lagrangian mismatch at {T} K')
+
+    alone = run('chain', temperatures[1:])
+    np.testing.assert_allclose(chain.all_data[1][0].data, alone.all_data[0][0].data, rtol=1e-6)
+    np.testing.assert_allclose(_mole_fraction_profiles(chain, 1), _mole_fraction_profiles(alone),
+                               rtol=1e-6, atol=chain.atol)
 
 
 def test_chain_with_different_n_cells():
