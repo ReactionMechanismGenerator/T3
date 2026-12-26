@@ -59,7 +59,8 @@ t3:
                          # default: 'T3lib'
     shared_library_name: T3_shared  # optional, name of RMG libraries (kinetics and thermo) created
                                     # inside the respective RMG database paths that several T3
-                                    # concurrent projects may share, default: None
+                                    # concurrent projects may share, default: None. A thermo entry
+                                    # that ARC marked as not reliable is not copied there.
     external_library_path: null  # optional, path to an external RMG library to use for saving shared
                                  # libraries, default: None (i.e., use the RMG database path)
     num_sa_per_temperature_range: 3  # optional, if a range of temperatures is given this argument

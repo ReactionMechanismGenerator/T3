@@ -42,7 +42,14 @@ from t3.main import (T3,
                      get_species_label_by_structure)
 from t3.runners import rmg_runner as rmg_runner_module
 from t3.simulate.factory import simulate_factory
-from t3.utils.rmg_shim import Arrhenius, PDepNetwork, PDepReaction, ThermoData
+from t3.utils.rmg_shim import (Arrhenius,
+                               Entry,
+                               Library,
+                               PDepNetwork,
+                               PDepReaction,
+                               ThermoData,
+                               parse_rmg_library,
+                               write_library_to_string)
 from t3.utils.writer import write_rmg_input_file
 
 
@@ -734,6 +741,328 @@ def test_process_arc_run_reports_cause_from_status_file(copy_test_data, monkeypa
     line = unconverged_species_line(messages)
     assert 'failure cause: ARC errors: Error: ESS troubleshooting attempts exhausted for ' \
            'imipramine_ol_2_ket_5 freq; incomplete job types: freq' in line
+
+
+JUDGED, OTHER = 's0_CH4O', 's1_C2H6'
+JUDGED_SMILES, OTHER_SMILES = 'CO', 'CC'
+MISMATCH = {'aec_method_mismatch': {'sp_method': 'gfn2', 'aec_method': 'cbs-qb3'}}
+UNVERIFIED = {'conformer_verified': False, 'conformer_verified_cause': 'the opt job of conformer 3 failed'}
+PENDING_CHANGE = {'conformer_change_pending': 1}
+
+
+def arc_thermo_record(label: str, **fields) -> dict:
+    """Return one record of the ``species`` list of ARC's ``output.yml``, without a mark unless given in ``fields``."""
+    return {'label': label, 'aec_method_mismatch': None, 'conformer_verified': True, 'conformer_verified_cause': None,
+            'conformer_change_pending': None, 'statmech_failure': None, **fields}
+
+
+def write_thermo_library(path: str, entries: dict[str, str]):
+    """Write an RMG thermo library with one entry per label, from a {label: SMILES} table."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    library = Library(name='lib', longDesc='levels of theory')
+    for i, (label, smiles) in enumerate(entries.items()):
+        library.entries.append(Entry(index=i + 1, label=label, molecule=Molecule(smiles=smiles).to_adjacency_list(),
+                                     thermo=ThermoData(Tdata=([300.0, 1000.0], 'K'), Cpdata=([3.0, 10.0], 'cal/(mol*K)'),
+                                                       H298=(-20.0 - i, 'kcal/mol'), S298=(50.0, 'cal/(mol*K)'))))
+    with open(path, 'w') as f:
+        f.write(write_library_to_string(library))
+
+
+def read_thermo_library(path: str) -> dict[str, str]:
+    """Return the text of each entry of an RMG thermo library by its label."""
+    with open(path) as f:
+        return {entry.label: repr(entry) for entry in parse_rmg_library(f.read()).entries}
+
+
+def write_arc_thermo_run(t3: T3, records: list[dict] | None, entries: dict[str, str]):
+    """
+    Write the three files of an ARC run in which the jobs of every species of ``t3`` ended well.
+
+    Args:
+        t3 (T3): The T3 object, with its species and paths set.
+        records (list[dict] | None): The ``species`` list of ARC's ``output.yml``; ``None`` leaves the file out.
+        entries (dict[str, str]): The {label: SMILES} table of ARC's thermo library; an empty one leaves the file out.
+    """
+    os.makedirs(os.path.join(t3.paths['ARC'], 'output'), exist_ok=True)
+    save_yaml_file(path=t3.paths['ARC info'],
+                   content={'species': [{'label': species.qm_label, 'success': True} for species in t3.species.values()],
+                            'reactions': []})
+    if records is not None:
+        save_yaml_file(path=os.path.join(t3.paths['ARC'], 'output', 'output.yml'), content={'species': records})
+    if entries:
+        write_thermo_library(path=t3.paths['ARC thermo lib'], entries=entries)
+
+
+def open_thermo_project(project_directory, iteration: int = 1) -> T3:
+    """Return a T3 object whose shared library is a folder in its project directory."""
+    t3 = run_minimal(project_directory=str(project_directory), iteration=iteration)
+    t3.t3['options']['external_library_path'] = os.path.join(str(project_directory), 'shared')
+    t3.t3['options']['shared_library_name'] = 'shared_lib'
+    t3.set_paths()
+    return t3
+
+
+def build_thermo_run(tmp_path, records: list[dict] | None, entries: dict[str, str], **judged_kwargs) -> T3:
+    """
+    Return a T3 object with two species that ARC computed: the judged one, and one that is always as it should be.
+
+    Args:
+        tmp_path: The project directory.
+        records (list[dict] | None): See ``write_arc_thermo_run``.
+        entries (dict[str, str]): See ``write_arc_thermo_run``.
+        **judged_kwargs: Arguments of the judged species that differ from the default ones.
+    """
+    t3 = open_thermo_project(tmp_path)
+    defaults = {'thermo_method': 'GAV', 'reasons': ['(i 1) All core species']}
+    t3.species = {0: T3Species(label='CH3OH', key=0, qm_label=JUDGED, smiles=JUDGED_SMILES, **{**defaults, **judged_kwargs}),
+                  1: T3Species(label='C2H6', key=1, qm_label=OTHER, smiles=OTHER_SMILES, **defaults)}
+    write_arc_thermo_run(t3, records=records, entries=entries)
+    return t3
+
+
+def read_t3_log(t3: T3) -> str:
+    """Return the text of ``t3.log``."""
+    with open(t3.logger.log_file) as f:
+        return f.read()
+
+
+def thermo_warnings(t3: T3) -> list[str]:
+    """Return the warnings of ``t3.log`` on species whose thermo is not refined."""
+    return [line for line in read_t3_log(t3).splitlines() if line.startswith('WARNING: The thermo of species ')]
+
+
+def assert_other_species_is_refined(t3: T3):
+    """Check that the second species is converged, is not warned about, and is in both libraries."""
+    assert t3.species[1].t3_status == T3Status.CONVERGED
+    assert not any(OTHER in line for line in thermo_warnings(t3))
+    assert OTHER in read_thermo_library(t3.paths['T3 thermo lib'])
+    assert OTHER in read_thermo_library(t3.paths['shared T3 thermo lib'])
+
+
+def assert_left_out(t3: T3, *causes: str):
+    """Check the state and the one warning of a species that ARC left out of its thermo library."""
+    assert t3.species[0].t3_status == T3Status.SKIPPED
+    warnings = thermo_warnings(t3)
+    assert len(warnings) == 1
+    assert warnings[0].startswith(f'WARNING: The thermo of species {JUDGED} is not refined: '
+                                  f'ARC left it out of its thermo library (')
+    assert warnings[0].endswith('). RMG will use its own estimate.')
+    for cause in causes:
+        assert cause in warnings[0]
+
+
+def assert_marked(t3: T3, *causes: str):
+    """Check the state and the one warning of a species whose entry ARC marked, and where the entry is."""
+    assert t3.species[0].t3_status == T3Status.SKIPPED
+    warnings = thermo_warnings(t3)
+    assert len(warnings) == 1
+    assert warnings[0].startswith(f'WARNING: The thermo of species {JUDGED} is not counted as refined: '
+                                  f'ARC marked it in its thermo library (')
+    assert warnings[0].endswith("). It is kept in this project's library only, not in the shared library.")
+    for cause in causes:
+        assert cause in warnings[0]
+
+
+def test_refined_thermo_left_out_for_a_method_mismatch(tmp_path):
+    """Test a species that ARC left out because the energy and the atom energies are of two methods"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_left_out(t3, 'gfn2', 'cbs-qb3')
+    assert_other_species_is_refined(t3)
+
+
+def test_refined_thermo_left_out_for_an_unverified_conformer(tmp_path):
+    """Test a species that ARC left out because a lower conformer is known and was not reached"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **UNVERIFIED), arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_left_out(t3, 'the opt job of conformer 3 failed')
+    assert_other_species_is_refined(t3)
+
+
+def test_refined_thermo_left_out_for_a_pending_conformer_change(tmp_path):
+    """Test a species that ARC left out because a lower conformer was found and never judged"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **PENDING_CHANGE), arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_left_out(t3, 'conformer')
+    assert_other_species_is_refined(t3)
+
+
+@pytest.mark.parametrize('mark, cause', [(MISMATCH, 'cbs-qb3'),
+                                         (UNVERIFIED, 'the opt job of conformer 3 failed'),
+                                         (PENDING_CHANGE, 'conformer')])
+def test_refined_thermo_marked_entry_is_not_shared(tmp_path, mark, cause):
+    """Test that a marked entry goes to the project's library and not into a new shared library"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **mark), arc_thermo_record(OTHER)],
+                          entries={JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_marked(t3, cause)
+    assert_other_species_is_refined(t3)
+    assert list(read_thermo_library(t3.paths['T3 thermo lib'])) == [JUDGED, OTHER]
+    assert list(read_thermo_library(t3.paths['shared T3 thermo lib'])) == [OTHER]
+
+
+def test_refined_thermo_marked_entry_is_not_appended_to_a_shared_library(tmp_path):
+    """Test that a marked entry does not enter an existing shared library, whose entries stay as they are"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER)],
+                          entries={JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES})
+    shared_path = t3.paths['shared T3 thermo lib']
+    write_thermo_library(path=shared_path, entries={'C3H8': 'CCC', 'H2O': 'O'})
+    before = read_thermo_library(shared_path)
+    t3.process_arc_run()
+    assert_marked(t3, 'gfn2', 'cbs-qb3')
+    assert_other_species_is_refined(t3)
+    assert list(read_thermo_library(t3.paths['T3 thermo lib'])) == [JUDGED, OTHER]
+    after = read_thermo_library(shared_path)
+    assert list(after) == ['C3H8', 'H2O', OTHER]
+    assert {label: after[label] for label in before} == before
+
+
+def test_refined_thermo_left_out_without_a_known_cause(tmp_path):
+    """Test a species that is not in ARC's thermo library although ARC recorded nothing about it"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED), arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_left_out(t3, '(cause unknown)')
+    assert_other_species_is_refined(t3)
+
+
+def test_refined_thermo_without_a_library_file(tmp_path):
+    """Test an ARC run that left every species out and wrote no thermo library"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER, **UNVERIFIED)],
+                          entries={})
+    t3.process_arc_run()
+    assert [species.t3_status for species in t3.species.values()] == [T3Status.SKIPPED, T3Status.SKIPPED]
+    warnings = thermo_warnings(t3)
+    assert len(warnings) == 2
+    assert JUDGED in warnings[0] and 'cbs-qb3' in warnings[0]
+    assert OTHER in warnings[1] and 'the opt job of conformer 3 failed' in warnings[1]
+    assert not os.path.exists(t3.paths['T3 thermo lib'])
+    assert not os.path.exists(t3.paths['shared T3 thermo lib'])
+    assert 'ERROR' not in read_t3_log(t3)
+
+
+def test_refined_thermo_covered_by_an_isomorphic_entry(tmp_path):
+    """Test that an unmarked entry of the same structure with another label covers the species"""
+    t3 = build_thermo_run(tmp_path,
+                          records=[arc_thermo_record('s7_CH4O'), arc_thermo_record(JUDGED), arc_thermo_record(OTHER)],
+                          entries={'s7_CH4O': JUDGED_SMILES, OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert thermo_warnings(t3) == []
+    assert_other_species_is_refined(t3)
+
+
+def test_refined_thermo_covered_by_a_marked_isomorphic_entry(tmp_path):
+    """Test that the mark of the covering entry counts, also if the entry has the label of another species"""
+    t3 = build_thermo_run(tmp_path,
+                          records=[arc_thermo_record('s7_CH4O', **MISMATCH), arc_thermo_record(JUDGED),
+                                   arc_thermo_record(OTHER)],
+                          entries={'s7_CH4O': JUDGED_SMILES, OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_marked(t3, 'gfn2', 'cbs-qb3')
+    assert_other_species_is_refined(t3)
+    assert list(read_thermo_library(t3.paths['T3 thermo lib'])) == ['s7_CH4O', OTHER]
+    assert list(read_thermo_library(t3.paths['shared T3 thermo lib'])) == [OTHER]
+
+
+def test_refined_thermo_left_out_species_is_settled(copy_test_data):
+    """Test that a species that ARC left out asks for no further iteration and is not queued again"""
+    t3 = open_thermo_project(copy_test_data('determine_species'), iteration=2)
+    t3.t3['options']['all_core_species'] = True
+    assert t3.determine_species_and_reactions_to_calculate() is True
+    assert [species.qm_label for species in t3.species.values()] == ['s0_HO', 's1_HO2', 's2_H2O2']
+    assert len(t3.qm['species']) == 3
+
+    write_arc_thermo_run(t3,
+                         records=[arc_thermo_record('s0_HO', **MISMATCH), arc_thermo_record('s1_HO2'),
+                                  arc_thermo_record('s2_H2O2')],
+                         entries={'s1_HO2': '[O]O', 's2_H2O2': 'OO'})
+    t3.process_arc_run()
+    assert [species.t3_status for species in t3.species.values()] == \
+        [T3Status.SKIPPED, T3Status.CONVERGED, T3Status.CONVERGED]
+
+    # The same model again: it offers the same three species, each with an estimated thermo.
+    assert t3.determine_species_and_reactions_to_calculate() is False
+    assert t3.qm['species'] == []
+    left_out = next(species for species in t3.rmg_species if species.is_isomorphic(t3.species[0]))
+    assert t3.add_species(species=left_out, reasons='again') is None
+    assert t3.qm['species'] == []
+    assert len(t3.species) == 3
+    assert t3.species_requires_refinement(t3.species[0]) is False
+
+
+def test_refined_thermo_state_survives_a_restart_and_a_redo(tmp_path):
+    """Test that the state is stored and restored, and that a second finalization changes nothing"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    t3.dump_species_and_reactions()
+
+    def read_libraries() -> list[bytes]:
+        content = list()
+        for key in ['T3 thermo lib', 'shared T3 thermo lib']:
+            with open(t3.paths[key], 'rb') as f:
+                content.append(f.read())
+        return content
+
+    libraries = read_libraries()
+    restarted = open_thermo_project(tmp_path)
+    restarted.species = dict()
+    restarted.load_species_and_reactions()
+    states = [T3Status.SKIPPED, T3Status.CONVERGED]
+    assert [species.t3_status for species in restarted.species.values()] == states
+
+    os.remove(restarted.paths['ARC finalization marker'])
+    restarted.process_arc_run()
+    assert os.path.isfile(restarted.paths['ARC finalization marker'])
+    assert [species.t3_status for species in restarted.species.values()] == states
+    assert_left_out(restarted, 'gfn2', 'cbs-qb3')
+    assert read_libraries() == libraries
+
+
+@pytest.mark.parametrize('judged_kwargs', [{'thermo_method': 'Library'},
+                                           {'reasons': ['(i 1) no need to compute thermo', 'no need to compute thermo']}])
+def test_refined_thermo_not_asked_for(tmp_path, judged_kwargs):
+    """Test that a species whose thermo T3 did not ask for is converged without an entry"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED), arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES}, **judged_kwargs)
+    t3.process_arc_run()
+    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert thermo_warnings(t3) == []
+    assert_other_species_is_refined(t3)
+
+
+@pytest.mark.parametrize('records, missing', [
+    (None, ['output.yml']),
+    ([{'label': JUDGED}, {'label': OTHER}],
+     ['output.yml', 'aec_method_mismatch', 'conformer_verified', 'conformer_change_pending'])])
+def test_refined_thermo_without_readable_marks(tmp_path, records, missing):
+    """Test that T3 goes by the library, and says so once, when ARC's output has no marks to read"""
+    t3 = build_thermo_run(tmp_path, records=records, entries={JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert t3.species[0].t3_status == T3Status.CONVERGED
+    log = read_t3_log(t3)
+    lines = [line for line in log.splitlines() if 'output.yml' in line]
+    assert len(lines) == 1
+    assert all(name in lines[0] for name in missing)
+    assert 'WARNING' not in log
+    assert_other_species_is_refined(t3)
+
+
+@pytest.mark.parametrize('fields', [{'conformer_verified': None},
+                                    {'statmech_failure': {'step': 'kinetics', 'cause': 'the TS failed'}}])
+def test_refined_thermo_no_mark(tmp_path, fields):
+    """Test fields that say nothing about the thermo of a species"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **fields), arc_thermo_record(OTHER)],
+                          entries={JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert thermo_warnings(t3) == []
+    assert_other_species_is_refined(t3)
+    assert JUDGED in read_thermo_library(t3.paths['shared T3 thermo lib'])
 
 
 def test_get_current_rmg_tol(minimal_project_directory):
