@@ -8,6 +8,7 @@ import datetime
 import os
 import shutil
 import re
+import subprocess
 from unittest import mock
 
 import cantera as ct
@@ -30,6 +31,7 @@ from tests.test_pdep._wiring_helpers import (NETWORK_NAME,
                                              candidate_sa_path,
                                              network_path,
                                              )
+import t3.main as t3_main
 from t3.main import (T3,
                      RMGRunStatus,
                      RMGWalltimeStop,
@@ -38,6 +40,7 @@ from t3.main import (T3,
                      legalize_species_label,
                      get_reaction_by_index,
                      get_species_label_by_structure)
+from t3.runners import rmg_runner as rmg_runner_module
 from t3.simulate.factory import simulate_factory
 from t3.utils.rmg_shim import Arrhenius, PDepNetwork, PDepReaction, ThermoData
 from t3.utils.writer import write_rmg_input_file
@@ -80,7 +83,10 @@ t3_minimal = {'options': {'all_core_reactions': False,
                               'global_observables': None,
                               'idt_criterion': 'max_dOHdt',
                               'idt_sa_method': 'brute_force',
+                              'idt_sa_top_rop_reactions': None,
+                              'idt_sa_top_rop_species': None,
                               'max_idt': 1.0,
+                              'max_idt_refusal_fraction': 1.0,
                               'max_sa_workers': 24,
                               'pdep_SA_threshold': 0.001,
                               'pdep_min_delta_ln_k': 0.001,
@@ -2062,6 +2068,512 @@ def test_run_rmg_normal_completion_records_no_walltime_stop(minimal_project_dire
         t3.run_rmg()
     assert t3.rmg_exceptions_counter == 0
     assert t3.rmg_walltime_stops == {}
+
+
+# Two saves were begun and one was finished: RMG logs the execution time as the last act of a save.
+RMG_LOG_KILLED_AFTER_A_SAVE = """RMG execution initiated at Sat Nov  7 08:02:19 2026
+
+After model enlargement:
+    The model core has 12 species and 34 reactions
+    The model edge has 56 species and 78 reactions
+
+Updating RMG execution statistics...
+    Execution time (DD:HH:MM:SS): 00:00:00:23
+
+After model enlargement:
+    The model core has 13 species and 40 reactions
+    The model edge has 60 species and 90 reactions
+"""
+
+RMG_MODEL_DATA_PATH = os.path.join(TEST_DATA_BASE_PATH, 'minimal_data', 'iteration_1', 'RMG')
+
+
+def _write_rmg_output(t3: T3, log: str, model: bool) -> None:
+    """
+    Write what an RMG run leaves in the RMG folder of the current iteration.
+
+    Args:
+        t3 (T3): The T3 object, with its paths set.
+        log (str): The text of ``RMG.log``.
+        model (bool): Whether to leave the Cantera model and the species dictionary.
+    """
+    os.makedirs(t3.paths['RMG'], exist_ok=True)
+    with open(t3.paths['RMG log'], 'w') as f:
+        f.write(log)
+    if model:
+        for folder in ('cantera_from_ck', 'chemkin'):
+            shutil.copytree(os.path.join(RMG_MODEL_DATA_PATH, folder), os.path.join(t3.paths['RMG'], folder),
+                            dirs_exist_ok=True)
+
+
+def _stand_in_for_rmg(t3: T3, tmp_path, monkeypatch, log: str, model: bool, command: str) -> list:
+    """
+    Let T3's own incore runner start a real child process that is not RMG.
+
+    Args:
+        t3 (T3): The T3 object. Its RMG execution type is set to ``incore``.
+        tmp_path (Path): The per-test folder.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        log (str): The text of ``RMG.log`` that the run leaves.
+        model (bool): Whether the run leaves a model.
+        command (str): The shell command that takes the place of the RMG command.
+
+    Returns:
+        list: Filled with the processes as they are started.
+    """
+    real_popen, spawned = subprocess.Popen, []
+
+    def spawn(cmd, *args, **kwargs):
+        if 'rmg_incore_script.py' not in str(cmd):
+            return real_popen(cmd, *args, **kwargs)
+        _write_rmg_output(t3, log=log, model=model)
+        spawned.append(real_popen(command, *args, **kwargs))
+        return spawned[-1]
+
+    t3.rmg['rmg_execution_type'] = 'incore'
+    monkeypatch.setattr(rmg_runner_module, 'local_t3_path', str(tmp_path / '.t3'))
+    monkeypatch.setattr(rmg_runner_module.subprocess, 'Popen', spawn)
+    return spawned
+
+
+def _build_t3_for_one_iteration(project_directory: str) -> T3:
+    """
+    Build a T3 object that runs one iteration: RMG, a stand-in for the SA, and the reading of the model.
+
+    Args:
+        project_directory (str): The per-test project directory.
+
+    Returns:
+        T3: The T3 object. ``simulate_calls`` lists the iterations in which the SA step was reached.
+    """
+    t3 = run_minimal(project_directory=project_directory, iteration=1, set_paths=True)
+    t3.t3['options']['max_T3_iterations'] = 1
+    # No species of the model is asked for, so that no QM step follows. The SA step is still reached.
+    for species in t3.rmg['species']:
+        species['SA_observable'] = False
+    t3.sa_observables = ['H']
+    t3._generate_flux_diagrams = lambda: None
+    t3.simulate_calls = []
+    return t3
+
+
+def _execute(t3: T3, monkeypatch) -> tuple[Exception | None, str]:
+    """
+    Execute T3 with a stand-in for the simulation of the SA step.
+
+    Args:
+        t3 (T3): The T3 object.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+
+    Returns:
+        tuple[Optional[Exception], str]: The error that left ``execute()``, if any, and the text of ``t3.log``.
+    """
+    def fake_simulate_factory(**kwargs):
+        t3.simulate_calls.append(t3.iteration)
+        return mock.Mock(**{'get_sa_coefficients.return_value': None})
+
+    monkeypatch.setattr(t3_main, 'simulate_factory', fake_simulate_factory)
+    error = None
+    try:
+        t3.execute()
+    except Exception as e:
+        error = e
+    with open(os.path.join(t3.project_directory, 't3.log')) as f:
+        return error, f.read()
+
+
+def _assert_logged_before_the_footer(error: Exception, log: str) -> None:
+    """
+    Check that an error is one ERROR line of the log, followed by the footer that ends every T3 run.
+
+    Args:
+        error (Exception): The error that left ``execute()``.
+        log (str): The text of ``t3.log``.
+    """
+    assert '\n' not in str(error)
+    assert log.count(f'\nERROR: {error}\n') == log.count('ERROR') == 1
+    assert log.index(str(error)) < log.index('T3 execution terminated on')
+
+
+def test_t3_timeout_of_rmg_without_a_model_ends_t3(minimal_project_directory, tmp_path, monkeypatch):
+    """T3's timeout kills RMG before it wrote a model: T3 ends with a typed error, not with 0 species."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    t3.t3['options']['max_RMG_walltime'] = '00:00:00:01'
+    spawned = _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=RMG_LOG_KILLED_AFTER_A_SAVE, model=False,
+                                command='sleep 600')
+    error, log = _execute(t3, monkeypatch)
+    assert len(spawned) == 1 and spawned[0].returncode is not None, 'no real child process was stopped'
+    assert 'This RMG model has 0 species' not in log
+    assert t3.simulate_calls == []
+    assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
+    assert error.stop == t3_main.RMG_STOP_T3_TIMEOUT == 'T3 timeout'
+    assert (error.core_species, error.core_reactions) == (12, 34)
+    assert error.rmg_folder == t3.paths['RMG']
+    assert error.model_path == t3.paths['cantera annotated']
+    assert t3.rmg_exceptions_counter == 0
+    _assert_logged_before_the_footer(error, log)
+    assert re.search(r'stopped by T3 after \d+ s and wrote no model file \(chem_annotated.yaml\)', str(error))
+    assert 'core size at the last save of RMG: 12 species and 34 reactions' in str(error)
+    assert t3.paths['RMG'] in str(error)
+
+
+def test_restart_on_an_rmg_walltime_stop_without_a_model_ends_t3(minimal_project_directory, monkeypatch):
+    """A restart on a folder that RMG left at its wall time without a model ends the same way, before the SA."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    _write_rmg_output(t3, log=RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK + RMG_LOG_TERMINATED_LINE, model=False)
+    t3.run_rmg = mock.Mock()
+    error, log = _execute(t3, monkeypatch)
+    t3.run_rmg.assert_not_called()
+    assert 'This RMG model has 0 species' not in log
+    assert t3.simulate_calls == []
+    assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
+    assert error.stop == t3_main.RMG_STOP_RMG_WALLTIME == 'RMG wall time'
+    assert (error.core_species, error.core_reactions) == (616, 27494)
+    assert error.rmg_folder == t3.paths['RMG']
+    assert error.model_path == t3.paths['cantera annotated']
+    _assert_logged_before_the_footer(error, log)
+    assert 'stopped by its own wall time at 2026-11-07 09:10:42 and wrote no model file' in str(error)
+    assert 'core size at the last save of RMG: 616 species and 27494 reactions' in str(error)
+
+
+@pytest.mark.parametrize('allowed', [0, 10])
+@pytest.mark.parametrize('timeout_s', [None, 7])
+def test_a_stop_without_a_model_is_not_counted_as_an_rmg_exception(minimal_project_directory, monkeypatch,
+                                                                   allowed, timeout_s):
+    """The typed end comes before the limit on RMG exceptions and leaves the count as it was, for either stop."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    t3.t3['options']['max_RMG_exceptions_allowed'] = allowed
+
+    def fake_runner(timeout_record, **kwargs):
+        # No core size is in the log of the timed-out run: it was killed before its first save.
+        log = RMG_LOG_HEAD if timeout_s else RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK
+        _write_rmg_output(t3, log=log, model=False)
+        timeout_record.timeout_s = timeout_s
+        return True
+
+    monkeypatch.setattr(t3_main, 'rmg_runner', fake_runner)
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
+    assert error.stop == ('T3 timeout' if timeout_s else 'RMG wall time')
+    assert t3.rmg_exceptions_counter == 0
+    if timeout_s:
+        assert (error.core_species, error.core_reactions) == (None, None)
+        assert 'after 7 s' in str(error) and 'last save of RMG: not known' in str(error)
+
+
+def test_a_stop_without_a_model_in_the_final_rmg_run_ends_t3(minimal_project_directory, monkeypatch):
+    """The RMG run after the last iteration is judged like the others."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    t3.determine_species_and_reactions_to_calculate = lambda: True
+    t3.run_arc = t3.process_arc_run = lambda **kwargs: None
+    t3.run_rmg = lambda restart_rmg: _write_rmg_output(t3, log=RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK,
+                                                       model=t3.iteration == 1)
+    error, _ = _execute(t3, monkeypatch)
+    assert t3.iteration == 2
+    assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
+    assert error.rmg_folder.endswith(os.path.join('iteration_2', 'RMG'))
+
+
+def _build_t3_with_rmg_folders(project_directory: str,
+                               folders: dict[int, tuple[str | None, bool]],
+                               ) -> tuple[T3, list]:
+    """
+    Build a T3 object of one iteration, so that the final RMG run is iteration 2, on existing iteration folders.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        folders (dict): For each iteration, the text of ``RMG.log`` (``None`` for no log) and whether a model is there.
+
+    Returns:
+        tuple[T3, list]: The T3 object, and the ``(iteration, restart_rmg)`` of each call of ``run_rmg()``, which is
+                         a stand-in that leaves a completed run with a model.
+    """
+    t3 = _build_t3_for_one_iteration(project_directory)
+    for iteration, (log, model) in folders.items():
+        t3.set_paths(iteration=iteration)
+        if log is None:
+            os.makedirs(t3.paths['RMG'])
+        else:
+            _write_rmg_output(t3, log=log, model=model)
+    t3.set_paths(iteration=1)
+    calls = []
+
+    def fake_run_rmg(restart_rmg):
+        calls.append((t3.iteration, restart_rmg))
+        _write_rmg_output(t3, log=RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, model=True)
+
+    t3.run_rmg = fake_run_rmg
+    return t3, calls
+
+
+COMPLETED_RMG_RUN = (RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, True)
+
+
+def test_restart_on_a_final_rmg_run_stopped_without_a_model_ends_t3(minimal_project_directory, monkeypatch):
+    """A restart finds that the final RMG run stopped at its wall time without a model: T3 ends with the typed error."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory,
+                                           {1: COMPLETED_RMG_RUN, 2: (RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK, False)})
+    error, log = _execute(t3, monkeypatch)
+    assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
+    assert error.rmg_folder.endswith(os.path.join('iteration_2', 'RMG'))
+    assert calls == []
+    _assert_logged_before_the_footer(error, log)
+
+
+@pytest.mark.parametrize('rmg_log, restart_rmg', [(RMG_LOG_KILLED_AFTER_A_SAVE, True), (None, False)],
+                         ids=['killed', 'no log'])
+def test_restart_does_the_final_rmg_run(minimal_project_directory, monkeypatch, rmg_log, restart_rmg):
+    """A final RMG run that was killed is restarted, and one that never began is started."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN, 2: (rmg_log, False)})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == [(2, restart_rmg)]
+    assert t3.simulate_calls == []
+
+
+@pytest.mark.parametrize('rmg_log', [RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK],
+                         ids=['completed', 'wall-time stop'])
+def test_restart_leaves_an_ended_final_rmg_run_alone(minimal_project_directory, monkeypatch, rmg_log):
+    """A final RMG run that ended and left its model is not run again."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN, 2: (rmg_log, True)})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == []
+    assert t3.iteration == 2
+
+
+def test_restart_of_arc_in_the_last_iteration_is_followed_by_the_final_rmg_run(minimal_project_directory, monkeypatch):
+    """If the restart finishes ARC of the last iteration, the new calculations still get into a model."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    t3.check_arc_status = lambda: (True, False)
+    t3.run_arc = t3.process_arc_run = lambda **kwargs: None
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == [(2, False)]
+
+
+def test_restart_starts_no_rmg_beyond_the_final_run(minimal_project_directory, monkeypatch):
+    """A folder beyond the final run, left from a larger ``max_T3_iterations``, starts nothing."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN, 3: (None, False)})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == []
+
+
+def test_the_final_run_after_a_restarted_iteration_is_not_a_restart(minimal_project_directory, monkeypatch):
+    """The restart of RMG in the last iteration is not carried over to the final run, also if the time is over."""
+    t3, calls = _build_t3_with_rmg_folders(minimal_project_directory, {1: (RMG_LOG_KILLED_AFTER_A_SAVE, False)})
+    t3.determine_species_and_reactions_to_calculate = lambda: True
+    t3.check_overtime = lambda: True
+    t3.run_arc = t3.process_arc_run = lambda **kwargs: None
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert calls == [(1, True), (2, False)]
+
+
+def test_restart_of_a_killed_final_rmg_run_starts_a_process(minimal_project_directory, tmp_path, monkeypatch):
+    """The restarted final run goes through T3's own runner, and leaves its model."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory,
+                                       {1: COMPLETED_RMG_RUN, 2: (RMG_LOG_KILLED_AFTER_A_SAVE, False)})
+    del t3.run_rmg  # The real method again.
+    spawned = _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, model=True,
+                                command='true')
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert len(spawned) == 1
+    assert os.path.isfile(os.path.join(minimal_project_directory, 'iteration_2', 'RMG', 'cantera_from_ck',
+                                       'chem_annotated.yaml'))
+    assert log.count('T3 iteration 2 (just generating a model using RMG):') == 1
+
+
+@pytest.mark.parametrize('stop', ['T3 timeout', 'RMG wall time', 'RMG wall time, restart'])
+def test_a_stopped_rmg_run_with_a_model_goes_on(minimal_project_directory, tmp_path, monkeypatch, stop):
+    """If the stopped run did leave its model, T3 goes on with it."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    t3.t3['options']['max_RMG_walltime'] = '00:00:00:01'
+    log = RMG_LOG_KILLED_AFTER_A_SAVE if stop == 'T3 timeout' else RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK
+    if stop == 'RMG wall time, restart':
+        _write_rmg_output(t3, log=log, model=True)
+    else:
+        _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=log, model=True,
+                          command='sleep 600' if stop == 'T3 timeout' else 'true')
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert t3.simulate_calls == [1]
+    assert len(t3.rmg_species) > 0
+    assert f'This RMG model has {len(t3.rmg_species)} species and {len(t3.rmg_reactions)} reactions in its core.' in log
+    assert t3.rmg_exceptions_counter == (1 if stop == 'T3 timeout' else 0)
+
+
+@pytest.mark.parametrize('model', [True, False])
+def test_an_rmg_crash_is_counted_and_t3_goes_on(minimal_project_directory, tmp_path, monkeypatch, model):
+    """A crash is not a stop: it is counted, warned about in the same words, and T3 goes on."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=RMG_LOG_KILLED_AFTER_A_SAVE, model=model, command='exit 1')
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert t3.rmg_exceptions_counter == 1
+    assert t3.simulate_calls == [1]
+    assert ('\n\nWARNING: RMG did not converge. This is the 1st exception raised by RMG.\n'
+            'The maximum number of exceptions allowed is 10.\n\n'
+            'RMG terminated, execution time: ') in log
+
+
+def test_an_rmg_crash_over_the_allowed_number_ends_t3_as_before(minimal_project_directory, tmp_path, monkeypatch):
+    """The limit on RMG exceptions still ends the run with its own error, also with no model file."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    t3.t3['options']['max_RMG_exceptions_allowed'] = 0
+    _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=RMG_LOG_KILLED_AFTER_A_SAVE, model=False, command='exit 1')
+    error, log = _execute(t3, monkeypatch)
+    assert type(error) is ValueError
+    assert str(error) == 'Terminating due to RMG exceptions.'
+    assert ('\n\nERROR: This is the 1st exception raised by RMG.\nCannot allow more than 0 RMG exceptions during a T3 '
+            'run.\nNot allowing additional exceptions, terminating.\n') in log
+    assert t3.simulate_calls == []
+
+
+def test_a_normal_rmg_run_logs_no_warning(minimal_project_directory, tmp_path, monkeypatch):
+    """A run that RMG completed is neither counted nor warned about."""
+    t3 = _build_t3_for_one_iteration(minimal_project_directory)
+    _stand_in_for_rmg(t3, tmp_path, monkeypatch, log=RMG_LOG_HEAD + RMG_LOG_COMPLETED_BLOCK, model=True, command='true')
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert t3.rmg_exceptions_counter == 0
+    assert t3.simulate_calls == [1]
+    assert 'WARNING' not in log and 'ERROR' not in log
+    assert f'This RMG model has {len(t3.rmg_species)} species and {len(t3.rmg_reactions)} reactions in its core.' in log
+
+
+def _build_t3_with_budget(project_directory: str,
+                          budget: str | None,
+                          execution_type: str | None,
+                          t3_block: dict | None = None,
+                          ) -> T3:
+    """
+    Build the minimal T3 project from an input that sets ``max_RMG_walltime``, or that does not.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        budget (Optional[str]): The value of ``max_RMG_walltime``; ``None`` leaves the key out of the input.
+        execution_type (Optional[str]): The value of ``rmg_execution_type``.
+        t3_block (Optional[dict]): The whole ``t3`` block of the input, in place of the one with the budget.
+
+    Returns:
+        T3: The T3 object, with its paths set for iteration 1.
+    """
+    input_dict = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
+    input_dict['project_directory'] = project_directory
+    input_dict['rmg']['rmg_execution_type'] = execution_type
+    options = input_dict['t3']['options']
+    options.pop('max_RMG_walltime')
+    if budget is not None:
+        options['max_RMG_walltime'] = budget
+    if t3_block is not None:
+        input_dict['t3'] = t3_block
+    t3 = T3(**input_dict)
+    t3.iteration = 1
+    t3.set_paths()
+    return t3
+
+
+def _read_rmg_walltime(t3: T3) -> str:
+    """
+    Read the wall time that T3 wrote into the RMG input file.
+
+    Args:
+        t3 (T3): The T3 object.
+
+    Returns:
+        str: The value of ``wallTime``.
+    """
+    with open(t3.paths['RMG input']) as f:
+        return re.search(r"wallTime='(.*)'", f.read()).group(1)
+
+
+# The columns: the budget, RMG's own limit, and the seconds to T3's kill.
+@pytest.mark.parametrize('budget, rmg_limit, kill_s', [
+    ('00:00:00:01', '00:00:00:01', 2),
+    ('00:00:10:00', '00:00:08:00', 1200),
+    ('00:00:15:00', '00:00:12:00', 1800),
+    ('00:00:50:00', '00:00:40:00', 3900),
+    ('00:02:00:00', '00:01:50:00', 8100),
+    ('00:03:20:00', '00:03:10:00', 12900),
+    (None, '00:05:42:00', 22500),
+    ('01:00:00:00', '00:22:48:00', 87300),
+    ('00:00:00:00', '00:00:00:00', None),
+])
+def test_one_budget_gives_the_limits_of_rmg_and_of_t3(minimal_project_directory, tmp_path, monkeypatch,
+                                                      budget, rmg_limit, kill_s):
+    """The RMG input file carries RMG's limit, and T3's runner waits for the kill time."""
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=budget, execution_type='incore')
+    process = mock.Mock(returncode=0, **{'communicate.return_value': ('', '')})
+    monkeypatch.setattr(rmg_runner_module, 'local_t3_path', str(tmp_path / '.t3'))
+    monkeypatch.setattr(rmg_runner_module.subprocess, 'Popen', lambda *args, **kwargs: process)
+    t3.run_rmg()
+    process.communicate.assert_called_once()
+    assert (_read_rmg_walltime(t3), process.communicate.call_args.kwargs['timeout']) == (rmg_limit, kill_s)
+
+
+@pytest.mark.parametrize('budget, in_input, in_settings, rmg_limit', [
+    (None, 'local', 'incore', '00:00:00:00'),
+    (None, None, 'local', '00:00:00:00'),
+    (None, None, 'incore', '00:05:42:00'),
+    (None, 'incore', 'local', '00:05:42:00'),
+    ('00:06:00:00', 'local', 'incore', '00:05:42:00'),
+    ('00:06:00:00', None, 'local', '00:05:42:00'),
+    ('00:02:00:00', 'local', 'incore', '00:01:50:00'),
+    ('00:00:00:00', 'local', 'incore', '00:00:00:00'),
+])
+def test_a_local_run_without_a_value_keeps_no_limit(minimal_project_directory, monkeypatch,
+                                                    budget, in_input, in_settings, rmg_limit):
+    """Only a ``local`` run whose input sets no value has no limit; a written 6 hours is a value."""
+    monkeypatch.setattr(rmg_runner_module, 'RMG_EXECUTION_TYPE', in_settings)
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=budget, execution_type=in_input)
+    monkeypatch.setattr(t3_main, 'rmg_runner', lambda **kwargs: False)
+    t3.run_rmg()
+    assert _read_rmg_walltime(t3) == rmg_limit
+
+
+@pytest.mark.parametrize('t3_block', [{}, {'options': {}}, {'options': {'max_T3_iterations': 2}}])
+def test_a_local_run_with_an_absent_t3_block_keeps_no_limit(minimal_project_directory, monkeypatch, t3_block):
+    """The ``t3`` block and its ``options`` may be absent. A value set on the object later does count."""
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=None, execution_type='local', t3_block=t3_block)
+    monkeypatch.setattr(t3_main, 'rmg_runner', lambda **kwargs: False)
+    t3.run_rmg()
+    assert _read_rmg_walltime(t3) == '00:00:00:00'
+    t3.t3['options']['max_RMG_walltime'] = '00:02:00:00'
+    t3.run_rmg()
+    assert _read_rmg_walltime(t3) == '00:01:50:00'
+
+
+@pytest.mark.parametrize('budget, execution_type, line', [
+    ('00:02:00:00', 'incore', 'RMG time budget (max_RMG_walltime): 00:02:00:00; RMG stops itself at 00:01:50:00; '
+                              'T3 stops RMG after 8100 s.'),
+    ('00:02:00:00', 'local', 'RMG time budget (max_RMG_walltime): 00:02:00:00; RMG stops itself at 00:01:50:00; '
+                             'T3 sets no timer for a queue run.'),
+    ('00:00:00:00', 'incore', 'RMG time budget (max_RMG_walltime): no limit.'),
+    (None, 'local', 'RMG time budget (max_RMG_walltime): no limit.'),
+])
+def test_the_time_budget_is_logged_once_per_rmg_run(minimal_project_directory, monkeypatch,
+                                                    budget, execution_type, line):
+    """One line states the budget, RMG's limit and T3's kill time."""
+    t3 = _build_t3_with_budget(minimal_project_directory, budget=budget, execution_type=execution_type)
+    monkeypatch.setattr(t3_main, 'rmg_runner', lambda **kwargs: False)
+    t3.run_rmg()
+    with open(os.path.join(minimal_project_directory, 't3.log')) as f:
+        log = f.read()
+    assert log.count('RMG time budget') == log.count(f'\n{line}\n') == 1
+
+
+def test_an_rmg_walltime_stop_is_a_warning_that_names_the_option(minimal_project_directory):
+    """The line on RMG's own stop says that the model may be incomplete, and what to raise."""
+    t3 = _t3_with_rmg_log(minimal_project_directory, 1, RMG_LOG_HEAD + RMG_LOG_WALLTIME_BLOCK)
+    t3.restart()
+    with open(os.path.join(minimal_project_directory, 't3.log')) as f:
+        log = f.read()
+    assert ('\nWARNING: RMG stopped at its wall time for iteration 1, stop time 2026-11-07 09:07:29 '
+            '(from execution-time); not restarting RMG. The model may be incomplete: '
+            'raise max_RMG_walltime to give RMG more time, or set it to 00:00:00:00 for no limit.\n') in log
 
 
 def test_max_t3_walltime_run_out_in_the_pdep_sa_ends_the_run(minimal_project_directory):

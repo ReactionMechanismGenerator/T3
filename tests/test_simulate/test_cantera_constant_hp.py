@@ -43,6 +43,9 @@ def test_get_sa_coefficients():
     """
     t3 = run_minimal(project_directory=TEST_DIR)
     t3.set_paths()
+    # Do not lengthen to 5 s: at 1000 K and 1 bar the temperature settles at 0.47 s (HP) and 0.38 s (UV).
+    # After that the true sensitivities are about zero and CVODES can stop with error -4.
+    t3.rmg['reactors'][0]['termination_time'] = (0.3, 's')
     observable_list = ['OH', 'H']
     cantera_simulator_adapter = CanteraConstantHP(t3=t3.t3,
                                                   rmg=t3.rmg,

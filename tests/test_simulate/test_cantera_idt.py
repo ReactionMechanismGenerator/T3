@@ -5,6 +5,7 @@ t3 tests test_cantera_idt module
 """
 
 import concurrent.futures as cf
+import copy
 import functools
 import importlib
 import logging
@@ -14,6 +15,7 @@ import pickle
 import shutil
 import sys
 import tempfile
+from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -798,11 +800,11 @@ def test_label_shared_by_isomers_is_ambiguous(tmp_path):
         print(f'species without an error: {label}')
 
 
-def test_experimental_smiles_takes_the_first_of_two_equal_names(tmp_path):
-    """The composition map by SMILES takes the first model species whose name without the index is the SMILES."""
+def test_experimental_smiles_is_not_mapped_by_a_model_name_equal_to_it(tmp_path):
+    """A SMILES that no input species has is not mapped, though two model species have its text as their name."""
     adapter = _shared_name_adapter(tmp_path, species=[])
     composition = [SimpleNamespace(smiles='CC=O', mole_fraction=1.0)]
-    assert adapter._map_experimental_composition(composition) == ({'CC=O(5)': 1.0}, None)
+    assert adapter._map_experimental_composition(composition) == (None, 'CC=O')
 
 
 def test_experimental_smiles_reports_an_ambiguous_label():
@@ -840,6 +842,61 @@ def test_mixture_ignores_absent_species_without_an_amount():
     assert adapter.get_concentration_combinations()[1] == [{adapter.get_cantera_species_label('H2O'): 1.0}]
 
 
+METHANE_FUEL = {'label': 'methane', 'smiles': 'C', 'role': 'fuel', 'equivalence_ratios': [1.0]}
+O2_OXIDIZER = {'label': 'O2', 'smiles': '[O][O]', 'role': 'oxidizer'}
+N2_DILUENT = {'label': 'N2', 'smiles': 'N#N', 'role': 'diluent'}
+
+
+def _mixture_adapter(species: list[dict]) -> CanteraIDT:
+    """Build an adapter on the methane model with the given input species, in the form the schema gives them."""
+    adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
+    adapter.rmg['species'] = [RMGSpecies(**entry).model_dump() for entry in species]
+    return adapter
+
+
+@pytest.mark.parametrize('species, label, name', [
+    ([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT, {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.5}],
+     'O2(2)', 'O2(2)'),
+    ([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT, {'label': 'N2', 'smiles': 'N#N', 'concentration': 0.5}],
+     'N2', 'N2'),
+    ([METHANE_FUEL, {**O2_OXIDIZER, 'oxidizer_fraction': 0.5},
+      {**O2_OXIDIZER, 'label': 'O2(2)', 'oxidizer_fraction': 0.5}, N2_DILUENT],
+     'O2(2)', 'O2(2)'),
+    ([METHANE_FUEL, {**O2_OXIDIZER, 'oxidizer_fraction': 0.5}, {**O2_OXIDIZER, 'oxidizer_fraction': 0.5}, N2_DILUENT],
+     'O2', 'O2(2)'),
+    ([{'label': 'methane(1)', 'smiles': 'C', 'concentration': 0.1},
+      {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.2},
+      {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.05},
+      {'label': 'N2', 'smiles': 'N#N', 'concentration': 0.7}],
+     'O2(2)', 'O2(2)'),
+], ids=['B1-oxidizer-and-amount', 'B2-diluent-and-amount', 'B3-two-oxidizers-two-labels',
+        'B4-two-oxidizers-one-label', 'B5-two-amounts'])
+def test_mixture_refuses_a_second_entry_for_one_model_species(species, label, name):
+    """Two input entries that give one model species an amount are an error: neither amount is dropped."""
+    adapter = _mixture_adapter(species)
+    with pytest.raises(ValueError) as error:
+        mixture = adapter.get_concentration_combinations()
+        print(f'mixture without an error: {mixture}')
+    assert f"label '{label}' gives a second input entry for the model species '{name}'" in str(error.value)
+
+
+def test_mixture_allows_a_second_entry_without_an_amount():
+    """A second entry with no role and no amount, before or after the one with an amount, changes no mixture."""
+    second = {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0}
+    for species in ([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT, second], [second, METHANE_FUEL, O2_OXIDIZER, N2_DILUENT]):
+        phis, mixtures = _mixture_adapter(species).get_concentration_combinations()
+        assert phis == [1.0]
+        assert mixtures == [{'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': pytest.approx(7.52)}]
+
+
+def test_mixture_allows_one_amount_per_species_without_equivalence_ratios():
+    """Amounts alone, one entry per species, are allowed; without equivalence ratios there are no combinations."""
+    adapter = _mixture_adapter([{'label': 'methane(1)', 'smiles': 'C', 'concentration': 0.1},
+                                {'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.2},
+                                {'label': 'N2', 'smiles': 'N#N', 'concentration': 0.7}])
+    assert adapter.get_concentration_combinations() == (None, None)
+
+
 def test_full_name_selects_its_own_isomer(tmp_path):
     """The full name of an isomer returns that isomer, and an index the model does not hold returns nothing."""
     adapter = _shared_name_adapter(tmp_path, species=[])
@@ -860,14 +917,16 @@ def _compare_target(adapter: CanteraIDT, tmp_path, target: str) -> dict:
 
 def test_absent_ignition_target_is_a_typed_refusal(tmp_path):
     """An ignition target that matches no species refuses its point and names the target."""
-    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'OH*')
+    adapter = _shared_name_adapter(tmp_path, species=[{'label': 'CC=O(5)', 'smiles': 'CC=O'}])
+    result = _compare_target(adapter, tmp_path, 'OH*')
     assert result['refusals_by_reason'] == {'target species absent': 1}
     assert "'OH*'" in result['points'][0]['refusal']['detail']
 
 
 def test_ambiguous_ignition_target_is_a_typed_refusal(tmp_path):
     """An ignition target that matches two species refuses its point and names both."""
-    result = _compare_target(_shared_name_adapter(tmp_path, species=[]), tmp_path, 'CH')
+    adapter = _shared_name_adapter(tmp_path, species=[{'label': 'CC=O(5)', 'smiles': 'CC=O'}])
+    result = _compare_target(adapter, tmp_path, 'CH')
     assert result['refusals_by_reason'] == {'ambiguous species': 1}
     assert "'CH(7)', 'CH(8)'" in result['points'][0]['refusal']['detail']
 
@@ -1377,41 +1436,26 @@ def test_sa_threshold_filtering():
 
 
 def test_worker_failure_logging():
-    """Test that worker failures are logged and partial results are returned."""
-    from unittest.mock import patch
-    t3 = run_minimal(project_directory=TEST_DIR_IDT)
-    t3.iteration = 4  # Reduced CH4 model
-    t3.set_paths()
-    t3.rmg['reactors'] = [{'type': 'gas batch constant T P',
-                           'T': 1200, 'P': 10,
-                           'termination_rate_ratio': 0.01},
-                          ]
-    t3.rmg['species'] = [{'label': 'methane', 'smiles': 'C', 'concentration': 0, 'role': 'fuel',
-                          'equivalence_ratios': [1.0]},
-                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
-                         {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
-    t3.t3['sensitivity']['top_SA_species'] = 5
-    t3.t3['sensitivity']['top_SA_reactions'] = 5
-    t3.t3['sensitivity']['max_sa_workers'] = 2
-    t3.t3['sensitivity']['save_sa_yaml'] = False
-    ct_adapter = _make_idt_adapter(t3)
-    ct_adapter.simulate()
-
-    # Mock worker to fail for thermo index 0
-    original_worker = __import__('t3.simulate.cantera_idt', fromlist=['worker']).worker
+    """A task that fails twice is reported in ``t3.log``, and every other task still gives its coefficient."""
+    # One worker: a patched worker does not reach the processes of a pool.
+    adapter = _top_rop_adapter([1200.0], reactions=3, species=0, max_sa_workers=1)
+    adapter.logger.verbose = 20
+    chosen = [index for tokens in adapter.sa_selection.values() for index in tokens['kinetics']]
 
     def failing_worker(task, *args, **kwargs):
-        if task == ('thermo', 0):
-            raise RuntimeError("Simulated worker failure")
-        return original_worker(task, *args, **kwargs)
+        if task == ('kinetics', chosen[0]):
+            raise RuntimeError('Simulated worker failure')
+        return worker(task, *args, **kwargs)
 
-    with patch('t3.simulate.cantera_idt.worker', side_effect=failing_worker):
-        # This should not raise — partial results should be returned
-        result = ct_adapter._get_sa_coefficients_brute_force()
-    # Result should still be a dict (partial results)
-    assert result is not None
-    assert 'kinetics' in result
-    assert 'thermo' in result
+    with patch('t3.simulate.cantera_idt.worker', failing_worker):
+        result = adapter.get_sa_coefficients()
+    assert set(_coefficients_by_point(result, 'kinetics')[1200.0]) == set(chosen[1:]) and len(chosen) == 3
+    tasks = read_yaml_file(adapter.paths['SA IDT report'])['tasks']
+    assert (tasks['total'], tasks['returned'], tasks['failed'], tasks['retried']) == (3, 2, 1, 1)
+    with open(adapter.logger.log_file) as f:
+        log = f.read()
+    message = f"ERROR: Task ('kinetics', {chosen[0]}) permanently failed after retry:\nSimulated worker failure"
+    assert log.count(message) == 1
 
 
 def test_cantera_rcm_adapter():
@@ -1775,6 +1819,229 @@ def test_sensitivity_max_idt_defaults_to_one_second():
     assert detections[(0, 1.0, 10.0, 800.0)].horizon_ended is True
 
 
+def _refusal_limit_adapter(temperatures: list[float], limit: float) -> tuple[CanteraIDT, str]:
+    """
+    Return a ``max_dOHdt`` adapter on the reduced CH4 model with the given limit on the refused share, and the path of
+    its list of refused points. A list that an earlier test left there is removed.
+    """
+    adapter = _ch4_phi1_adapter('max_dOHdt', temperatures, max_idt_refusal_fraction=limit)
+    path = os.path.join(adapter.paths['figs'], 'idt_refused_points.yaml')
+    if os.path.isfile(path):
+        os.remove(path)
+    return adapter, path
+
+
+# Two refused points of five: 780 K and 800 K ignite after the 1 s horizon. One reactor per temperature.
+REFUSAL_LIMIT_GRID = [780.0, 800.0, 1200.0, 1400.0, 1600.0]
+REFUSAL_LIMIT_LIST = [{'reactor': 0, 'T': 780.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'BELOW_RADICAL_FLOOR',
+                       'refusal': 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION', 'horizon_ended': True},
+                      {'reactor': 1, 'T': 800.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'LATE_INDEX',
+                       'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}]
+
+
+def test_refusal_limit_above_the_share_passes_and_lists_the_refused_points():
+    """Two of five points refused under a limit of 0.5: the run passes, and the file lists exactly these two."""
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.5)
+    adapter.simulate()
+    idts = [adapter.reactor_idt_dict[r][1.0][10.0][T] for r, T in enumerate(REFUSAL_LIMIT_GRID)]
+    assert [idt is None for idt in idts] == [True, True, False, False, False]
+    assert read_yaml_file(path) == {'points': 5, 'refused': 2, 'max_idt_refusal_fraction': 0.5,
+                                    'refused_points': REFUSAL_LIMIT_LIST}
+
+
+def test_refusal_limit_below_the_share_fails_after_the_list_is_written():
+    """
+    Two of five points refused over a limit of 0.3: the run fails with one line that holds both counts, the limit,
+    the key that sets it and the path of the list, which is there. Without output files the run fails as well.
+    """
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.3)
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate()
+    message = str(error.value)
+    assert '2 of 5' in message and '0.3' in message and '\n' not in message
+    assert 'sensitivity.max_idt_refusal_fraction' in message and path in message
+    report = read_yaml_file(path)
+    assert (report['points'], report['refused'], report['max_idt_refusal_fraction']) == (5, 2, 0.3)
+    assert report['refused_points'] == REFUSAL_LIMIT_LIST
+
+    os.remove(path)
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False)
+    assert '2 of 5' in str(error.value) and path not in str(error.value)
+    assert not os.path.exists(path)
+
+
+def test_a_run_stopped_by_the_refusal_limit_says_so_in_the_log():
+    """The error that stops the run is in ``t3.log`` too, once: both counts and the path of the list."""
+    adapter, path = _refusal_limit_adapter(REFUSAL_LIMIT_GRID, limit=0.3)
+    adapter.logger.verbose = 20
+    with pytest.raises(RuntimeError) as error:
+        adapter.simulate()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value}']
+    assert '2 of 5' in errors[0] and path in errors[0]
+
+
+def test_refusal_limit_equal_to_the_share_passes():
+    """The limit is the largest share that is accepted: one refused point of two at a limit of 0.5 does not fail."""
+    adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0.5)
+    adapter.simulate()
+    report = read_yaml_file(path)
+    assert report['refused'] / report['points'] == report['max_idt_refusal_fraction'] == 0.5
+
+
+def test_refusal_limit_with_no_refused_point():
+    """With no refused point the file is there with an empty list; a run with no point at all does not fail either."""
+    adapter, path = _refusal_limit_adapter([1600.0], limit=0)
+    adapter.simulate()
+    assert read_yaml_file(path) == {'points': 1, 'refused': 0, 'max_idt_refusal_fraction': 0, 'refused_points': []}
+    with patch.object(adapter, 'detect_idt_for_all_reactors', return_value=(dict(), dict())):
+        assert adapter.simulate_idt_for_all_reactors() == dict()
+    assert read_yaml_file(path)['points'] == 0
+
+
+def test_refusal_limit_does_not_count_perturbed_runs():
+    """At a limit of 0, ``worker`` still returns the refusal of its perturbed run as data and raises nothing."""
+    adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0)
+    os.makedirs(adapter.paths['SA'], exist_ok=True)
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+                    adapter.paths, adapter.rmg, adapter.logger, atol=adapter.atol, rtol=adapter.rtol)
+    assert result.perturbed is True
+    assert result.refusals == {(0, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}
+    assert result.idt[1][1.0][10.0][1600.0] is not None
+    assert not os.path.exists(path)
+
+
+@pytest.mark.parametrize('sa_method', ['adjoint', 'brute_force'])
+def test_a_run_goes_on_when_every_point_is_refused(sa_method, tmp_path):
+    """
+    T3's main loop on the reduced CH4 model at 780 and 800 K, where no point ignites within the 1 s horizon. RMG, the
+    flux diagrams and, for brute force, the pool and ``worker`` are stand-ins; the simulation, the sensitivity method,
+    the comparison with an experiment and the choice of parameters are real. None of them may raise. ``t3.log`` says
+    twice that no IDT point was computed: at the simulation, and between the reaction summary and the footer.
+    """
+    exp_path = tmp_path / 'experiment.yaml'
+    exp_path.write_text(yaml.safe_dump({'citation': 'One point',
+                                        'data': [{'T': 800, 'P': 10, 'phi': 1.0, 'idt': 1.5}]}))
+    adapter = _ch4_phi1_adapter('max_dOHdt', [780.0, 800.0], idt_sa_method=sa_method, save_sa_yaml=True, adapter=None,
+                                global_observables=['IDT'], experimental_idt_path=str(exp_path))
+    t3 = run_minimal(project_directory=TEST_DIR_IDT)
+    t3.t3, t3.rmg = adapter.t3, adapter.rmg
+    # The main loop reads keys that the input schema fills in.
+    t3.rmg['species'] = [RMGSpecies(**species).model_dump() for species in t3.rmg['species']]
+    t3.t3['options']['max_T3_iterations'] = 4
+    t3.logger.verbose = 20
+    chosen = list()
+
+    def choose_parameters():
+        chosen.append(t3.determine_params_based_on_sa_idt())
+        assert chosen[-1] == (list(), list())
+        return False
+
+    def refused_worker(task, *args, **kwargs):
+        return WorkerResult(idt={0: {1.0: {10.0: {780.0: None}}}, 1: {1.0: {10.0: {800.0: None}}}},
+                            refusals={(0, 1.0, 10.0, 780.0): (Refusal.BELOW_RADICAL_FLOOR, True),
+                                      (1, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}, perturbed=True)
+
+    t3.restart = lambda: (4, False, False)  # (iteration_start, run_rmg_at_start, restart_rmg)
+    t3._generate_flux_diagrams = lambda: None
+    t3.determine_species_and_reactions_to_calculate = choose_parameters
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
+            patch('t3.simulate.cantera_idt.worker', refused_worker):
+        t3.execute()
+    assert len(chosen) == 1
+    comparison = read_yaml_file(os.path.join(t3.paths['SA'], 'idt_comparison.yaml'))
+    assert (comparison['n_points'], comparison['n_matched']) == (1, 0)
+    refused_points_path = os.path.join(t3.paths['figs'], 'idt_refused_points.yaml')
+    refused_points = read_yaml_file(refused_points_path)
+    assert (refused_points['points'], refused_points['refused']) == (2, 2)
+    with open(t3.logger.log_file) as f:
+        log = f.read()
+    text = 'No IDT point was computed'
+    assert log.count(text) == 2
+    assert log.index('Running a simulation using CanteraIDT') < log.index(text) < log.index(' IDT SA')
+    assert log.index('Reactions Summary:') < log.rindex(text) < log.index('Total T3 execution time')
+    lines = [line for line in log.splitlines() if text in line]
+    assert all('any of the 2 IDT working points' in line and refused_points_path in line for line in lines)
+
+
+def test_refused_points_are_summarized_once_in_the_log(caplog):
+    """
+    Two of five points refused at the default limit: one warning in ``t3.log`` with the counts and the list's path.
+    An adapter without a T3 logger gives the same warning through Python's logging.
+    """
+    def simulate_and_read_warnings(temperatures: list[float]) -> tuple[CanteraIDT, list[str]]:
+        adapter = _ch4_phi1_adapter('max_dOHdt', temperatures)
+        adapter.logger.verbose = 20
+        adapter.simulate()
+        with open(adapter.logger.log_file) as f:
+            return adapter, [line for line in f.read().splitlines() if line.startswith('WARNING:') and 'IDT' in line]
+
+    adapter, warnings = simulate_and_read_warnings(REFUSAL_LIMIT_GRID)
+    assert len(warnings) == 1
+    assert '2 of 5' in warnings[0]
+    assert os.path.join(adapter.paths['figs'], 'idt_refused_points.yaml') in warnings[0]
+    adapter.logger = None
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        adapter.simulate()
+    assert len([message for message in _sa_warnings(caplog) if '2 of 5' in message]) == 1
+    _, warnings = simulate_and_read_warnings([1600.0])
+    assert warnings == list()
+
+
+def test_a_cold_grid_does_not_stop_the_run_by_default():
+    """
+    Stoichiometric n-heptane at 0.5 bar does not ignite within 1 s at the three lowest of these temperatures. That is a
+    right answer, so without the key the run goes on, also when the ``sensitivity`` block did not pass the schema.
+    """
+    adapter = _idt_grid_adapter(3, ('n-heptane', 'CCCCCCC'), [727.4611, 1390.0990])
+    adapter.rmg['reactors'][0].update({'T': [727.4611, 798.8620, 854.7945, 1187.3150, 1390.0990], 'P': 0.5})
+    adapter.simulate()
+    assert [detection.refusal is not None for detection in adapter.detections.values()] == [True] * 3 + [False] * 2
+
+    adapter.t3['sensitivity'].pop('max_idt_refusal_fraction')
+    without_key = CanteraIDT(t3=adapter.t3, rmg=adapter.rmg, paths=adapter.paths, logger=adapter.logger)
+    assert without_key.max_idt_refusal_fraction == 1
+
+
+def _heptane_half_bar_trace(t: float) -> tuple[float | None, ct.SolutionArray]:
+    """Return the production IDT and the trace of stoichiometric n-heptane/air at 0.5 bar and ``t`` K."""
+    adapter = _idt_grid_adapter(3, ('n-heptane', 'CCCCCCC'), [t, t])
+    phis, (x,) = adapter.get_concentration_combinations()
+    point = dict(r=0, t=t, p=0.5, x=x, phi=phis[0], infile=adapter.paths['cantera annotated'], save_fig=False)
+    idt = adapter.simulate_idt_for_a_point(**point)
+    return idt, adapter.simulate_idt_for_a_point(return_time_history=True, **point)
+
+
+def test_two_stage_trace_reports_the_main_ignition():
+    """
+    n-Heptane at 1474 K and 0.5 bar heats in two steps: dT/dt falls to a third of its first peak near 0.16 ms, 90 K up,
+    before the main rise, which passes +400 K at 0.315 ms. The IDT, 0.321 ms, must be that of the main rise.
+    """
+    idt, trace = _heptane_half_bar_trace(1474.0157)
+    rise = trace.T - trace.T[0]
+    window = slice(int(np.argmax(rise >= 2)), int(np.argmax(rise >= 400)))
+    rate = (np.diff(trace.T) / np.diff(trace.t))[window]
+    share_of_peak = rate / np.maximum.accumulate(rate)
+    assert share_of_peak[rise[window] >= 20].min() < 0.5
+    assert 2.9e-4 < idt < 3.5e-4
+
+
+def test_early_radical_burst_is_not_the_ignition():
+    """
+    n-Heptane at 1315 K and 0.5 bar: OH peaks at 0.035 ms while the mixture cools, falls to a tenth of that, and
+    peaks again in the ignition, which passes +400 K at 3.74 ms. The IDT, 3.75 ms, must not be that of the burst.
+    """
+    idt, trace = _heptane_half_bar_trace(1315.2225)
+    oh = np.asarray(trace.X[:, trace.species_index('OH(6)')])
+    burst = int(np.argmax(np.where(trace.t < 1e-4, oh, 0)))
+    ignition = int(np.argmax(trace.T >= trace.T[0] + 400))
+    assert trace.T[burst] < trace.T[0]
+    assert oh[burst:ignition].min() < 0.2 * oh[burst]
+    assert 3.4e-3 < idt < 4.1e-3
+
+
 def _idt_adapter_classes(base: type = CanteraIDT) -> list[type]:
     """Return ``base`` and every subclass of it, at any depth, that importing ``t3.simulate`` defines."""
     importlib.import_module('t3.simulate')
@@ -2037,3 +2304,498 @@ def test_adjoint_sa_reports_a_non_igniting_median(caplog):
     assert len(lines) == 1 and 'T=830.0 K' in lines[0]
     warnings = [m for m in _sa_warnings(caplog) if m.startswith('Adjoint SA, reactor 0:')]
     assert len(warnings) == 1 and 'at 1 of 1 igniting points' in warnings[0]
+
+
+class _InlineExecutor(_RecordingExecutor):
+    """Runs every submitted task in this process, and hands an exception to the future as the real pool does."""
+
+    def submit(self, fn, *args, **kwargs):
+        future = cf.Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except RuntimeError as e:
+            future.set_exception(e)
+        return future
+
+
+def _run_brute_force(adapter: CanteraIDT, worker_function=worker) -> tuple[dict, dict, list]:
+    """
+    Run the brute-force SA of an already simulated adapter in this process.
+
+    Args:
+        adapter (CanteraIDT): The adapter; ``simulate()`` was called on it.
+        worker_function: What the executor runs in place of ``worker``.
+
+    Returns:
+        tuple[dict, dict, list]: The untruncated coefficients and the report, both as written to disk, and one
+        ``(kind, index, T)`` for every perturbed integration.
+    """
+    integrate, integrations = CanteraIDT._integrate_point, list()
+
+    def spy(self, *args, **kwargs):
+        kind, index = os.path.basename(kwargs['infile']).removesuffix('.yaml').split('_')
+        integrations.append((kind, int(index), kwargs['t']))
+        return integrate(self, *args, **kwargs)
+
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
+            patch('t3.simulate.cantera_idt.worker', worker_function), \
+            patch.object(CanteraIDT, '_integrate_point', spy):
+        adapter._get_sa_coefficients_brute_force()
+    return read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report']), integrations
+
+
+def _top_rop_adapter(temperatures: list[float], reactions: int | None = None, species: int | None = None,
+                     simulate: bool = True, **sensitivity) -> CanteraIDT:
+    """
+    Build a brute-force adapter on the reduced CH4 model (31 species, 299 reactions), and simulate it unless told not
+    to. Extra keyword arguments are set in the ``sensitivity`` block.
+    """
+    adapter = _ch4_phi1_adapter('max_dOHdt', temperatures, idt_sa_method='brute_force', save_sa_yaml=True,
+                                idt_sa_top_rop_reactions=reactions, idt_sa_top_rop_species=species, **sensitivity)
+    if simulate:
+        adapter.simulate()
+    return adapter
+
+
+def _unperturbed_worker(task, *args, **kwargs) -> WorkerResult:
+    """A worker that integrates nothing, for the tests that read only the selection or the task list."""
+    return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
+
+
+def _coefficients_by_point(sa_dict: dict, token: str) -> dict:
+    """Return ``{T: {index: coefficient}}`` over all reactors of a one-pressure, one-φ coefficient dictionary."""
+    return {T: coefficients for r_data in sa_dict[token]['IDT'].values() for phi_data in r_data.values()
+            for p_data in phi_data.values() for T, coefficients in p_data.items()}
+
+
+def _chosen_by_point(report: dict, kind: str) -> dict:
+    """Return ``{T: [index, ...]}`` of the report's selection block, for ``kind`` ``'reactions'`` or ``'species'``."""
+    assert 'selection' in report, 'the report holds no selection block'
+    return {point['T']: [entry['index'] for entry in point[kind]] for point in report['selection']['points']}
+
+
+@functools.lru_cache(maxsize=None)
+def _full_brute_force() -> tuple[dict, dict, list]:
+    """The full brute-force run at 1200 and 1600 K with neither key set, shared by the tests that compare with it."""
+    return _run_brute_force(_top_rop_adapter([1200.0, 1600.0]))
+
+
+def _independent_fluxes(adapter: CanteraIDT, T: float, sample: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Return the signed net rates of progress at one point's ignition sample (or at ``sample``), and each species' sum
+    of their absolute values over the reactions Cantera's stoichiometric matrices list it in.
+    """
+    _, (x,) = adapter.get_concentration_combinations()
+    trace = adapter._integrate_point(t=T, p=10.0, x=x, infile=adapter.paths['cantera annotated'])
+    index = find_idt_index(trace, radical_label='OH(6)').index if sample is None else sample
+    model = ct.Solution(infile=adapter.paths['cantera annotated'])
+    model.TPX = trace.T[index], trace.P[index], trace.X[index]
+    takes_part = (model.reactant_stoich_coeffs + model.product_stoich_coeffs) > 0
+    rates = model.net_rates_of_progress
+    return rates, takes_part @ np.abs(rates)
+
+
+def test_top_rop_ranking():
+    """
+    Reactions rank by |net rate of progress|, and species by its sum over their reactions, at the ignition sample of
+    each point. The five species of the model with no flux (four inerts and CH3CH2OO) come last, by index.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=20, species=31)
+    _, report, _ = _run_brute_force(adapter, _unperturbed_worker)
+    reactions, species = _chosen_by_point(report, 'reactions'), _chosen_by_point(report, 'species')
+    assert set(reactions) == set(species) == {1200.0, 1600.0}
+    for T in (1200.0, 1600.0):
+        rates, fluxes = _independent_fluxes(adapter, T)
+        assert reactions[T] == sorted(range(299), key=lambda i: (-abs(rates[i]), i))[:20]
+        assert species[T] == sorted(range(31), key=lambda i: (-fluxes[i], i))
+        assert np.flatnonzero(fluxes == 0).tolist() == [0, 1, 2, 7, 25]
+        assert species[T][-5:] == [0, 1, 2, 7, 25]
+        # The case can tell a signed ranking and a ranking at the end of the trace from the right one.
+        assert reactions[T] != sorted(range(299), key=lambda i: (-rates[i], i))[:20]
+        last, _ = _independent_fluxes(adapter, T, sample=-1)
+        assert reactions[T] != sorted(range(299), key=lambda i: (-abs(last[i]), i))[:20]
+
+    point = report['selection']['points'][0]
+    assert (point['reactor'], point['phi'], point['P'], point['T']) == (0, 1.0, 10.0, 1200.0)
+    assert point['reactions'][0] == {'index': 14, 'equation': adapter.model.reaction(14).equation}
+    assert point['species'][0] == {'index': 5, 'name': 'H(3)'}
+    assert report['selection']['idt_sa_top_rop_reactions'] == 20
+    assert report['selection']['idt_sa_top_rop_species'] == 31
+
+
+def test_top_rop_species_without_flux_is_never_chosen_first():
+    """With 26 of 31 species, exactly the five species with no flux are left out."""
+    _, report, _ = _run_brute_force(_top_rop_adapter([1600.0], reactions=0, species=26), _unperturbed_worker)
+    assert set(range(31)) - set(_chosen_by_point(report, 'species')[1600.0]) == {0, 1, 2, 7, 25}
+
+
+def test_top_rop_species_are_not_weighted_by_stoichiometry():
+    """In an O + H2O2 mixture H2O2 takes part in more flux than OH, but H2O2 <=> 2 OH counted twice puts OH first."""
+    adapter = _ch4_phi1_adapter('max_dOHdt', [1600.0], idt_sa_method='brute_force', idt_sa_top_rop_species=1)
+    model = ct.Solution(infile=adapter.paths['cantera annotated'])
+    model.TPX = 1500, 1e6, 'O(7):0.01, H2O2(10):0.01, N2:0.98'
+    weighted = (model.reactant_stoich_coeffs + model.product_stoich_coeffs) @ np.abs(model.net_rates_of_progress)
+    assert model.species_names[int(np.argmax(weighted))] == 'OH(6)'
+    trace = ct.SolutionArray(model, extra='t')
+    trace.append(model.state, t=0.0)
+    assert adapter._rank_parameters_by_rop(trace, 0)['thermo'] == [model.species_index('H2O2(10)')]
+
+
+def test_top_rop_at_or_above_all_equals_the_full_run():
+    """N equal to the number of reactions and above the number of species keeps every coefficient, bit for bit."""
+    full, _, full_integrations = _full_brute_force()
+    sa, report, integrations = _run_brute_force(_top_rop_adapter([1200.0, 1600.0], reactions=299, species=100))
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'reactions').items()} == {1200.0: 299, 1600.0: 299}
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'species').items()} == {1200.0: 31, 1600.0: 31}
+    assert report['coefficients']['not_selected'] == 0
+    assert report['coefficients']['reported'] == (31 + 299) * 2
+    assert sa == full
+    assert sorted(integrations) == sorted(full_integrations)
+    print(f'N at or above all: {len(integrations)} integrations against {len(full_integrations)} with no key; '
+          f'{report["coefficients"]["reported"]} coefficients, all equal')
+
+
+def test_top_rop_reactions_equal_the_full_run_and_run_only_where_chosen():
+    """
+    Five reactions at 1200 and at 1600 K, no species. Reaction 15 is chosen at 1200 K only and reaction 135 at 1600 K
+    only, so each runs at one point, and is 'not selected' (never 'unperturbed') at the other.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=5, species=0)
+    sa, report, integrations = _run_brute_force(adapter)
+    full, _, full_integrations = _full_brute_force()
+    coefficients, full_coefficients = (_coefficients_by_point(d, 'kinetics') for d in (sa, full))
+    assert {T: len(c) for T, c in coefficients.items()} == {1200.0: 5, 1600.0: 5}
+    for T, by_index in coefficients.items():
+        for index, coefficient in by_index.items():
+            print(f'T={T} K, reaction {index}: {coefficient!r} chosen run, {full_coefficients[T][index]!r} full run')
+            assert coefficient == full_coefficients[T][index]
+    assert all(not c for c in _coefficients_by_point(sa, 'thermo').values())
+
+    chosen = _chosen_by_point(report, 'reactions')
+    assert {T: set(c) for T, c in coefficients.items()} == {T: set(c) for T, c in chosen.items()}
+    assert 15 in chosen[1200.0] and 15 not in chosen[1600.0]
+    assert 135 in chosen[1600.0] and 135 not in chosen[1200.0]
+    # One integration per selected pair, at the point that holds it.
+    assert sorted(integrations) == sorted(('kinetics', index, T) for T, indices in chosen.items() for index in indices)
+    print(f'{len(integrations)} integrations against {len(full_integrations)} with no key')
+
+    assert report['tasks'] == {'total': 6, 'returned': 6, 'failed': 0, 'retried': 0, 'unperturbed': 0}
+    assert report['coefficients'] == {'reported': 10, 'dropped': 0, 'unperturbed': 0, 'not_selected': 650}
+    assert sum(report['coefficients'].values()) == (31 + 299) * 2
+    assert report['dropped_by_point'] == []
+
+
+def test_top_rop_failed_retried_and_dropped_pairs(caplog):
+    """
+    Among the reactions chosen at 1200 and 1600 K, 14 fails for good, 15 (chosen at 1200 K only) fails once, and 28 is
+    refused at 1200 K. The retry covers 1200 K only, and the two pairs lost with task 14 complete the report's sum.
+    Both warnings count selected pairs and submitted tasks only.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=5, species=0)
+    attempts = list()
+
+    def failing_worker(task, *args, **kwargs):
+        attempts.append(task)
+        if task == ('kinetics', 14) or (task == ('kinetics', 15) and attempts.count(task) == 1):
+            raise RuntimeError('Simulated worker failure')
+        result = worker(task, *args, **kwargs)
+        if task == ('kinetics', 28):
+            result.idt[0][1.0][10.0][1200.0] = None
+            result.refusals[(0, 1.0, 10.0, 1200.0)] = (Refusal.LATE_INDEX, False)
+        return result
+
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        sa, report, integrations = _run_brute_force(adapter, failing_worker)
+    assert [T for kind, index, T in integrations if (kind, index) == ('kinetics', 15)] == [1200.0]
+    assert 15 in _coefficients_by_point(sa, 'kinetics')[1200.0]
+    assert report['tasks'] == {'total': 6, 'returned': 5, 'failed': 1, 'retried': 2, 'unperturbed': 0}
+    assert report['coefficients'] == {'reported': 7, 'dropped': 1, 'unperturbed': 0, 'not_selected': 650}
+    lost = sum(14 in chosen for chosen in _chosen_by_point(report, 'reactions').values())
+    assert lost == 2
+    assert sum(report['coefficients'].values()) + lost == (31 + 299) * 2
+    (point,) = report['dropped_by_point']
+    assert (point['T'], point['dropped'], point['unperturbed'], point['of']) == (1200.0, 1, 0, 4)
+    warnings = _sa_warnings(caplog)
+    assert any('1 of 4 coefficients dropped' in message for message in warnings)
+    assert any('SA results may be unreliable' in message and '1/6' in message for message in warnings)
+    assert any('SA results may be unreliable' in message and '1/8' in message for message in warnings)
+
+
+@pytest.mark.parametrize('reactions, species, expected', [(None, 2, ('all', 2)), (3, None, (3, 'all')),
+                                                          (0, None, (0, 'all')), (0, 0, (0, 0))])
+def test_top_rop_one_kind_unrestricted_or_off(reactions, species, expected, caplog):
+    """A kind left at None is not restricted and reads 'all' in the report; a kind at 0 has no task and no choice."""
+    adapter = _top_rop_adapter([1600.0], reactions=reactions, species=species)
+    tasks = list()
+
+    def recording_worker(task, *args, **kwargs):
+        tasks.append(task)
+        return _unperturbed_worker(task)
+
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        _, report, _ = _run_brute_force(adapter, recording_worker)
+    counts = tuple(sum(kind == token for kind, _ in tasks) for token in ('kinetics', 'thermo'))
+    assert counts == tuple(n if n is not None else n_all for n, n_all in ((reactions, 299), (species, 31)))
+    (point,) = report['selection']['points']
+    assert tuple(point[kind] if point[kind] == 'all' else len(point[kind]) for kind in ('reactions', 'species')) \
+        == expected
+    assert report['coefficients'] == {'reported': 0, 'dropped': 0, 'unperturbed': sum(counts),
+                                      'not_selected': 330 - sum(counts)}
+
+
+def test_top_rop_none_leaves_the_task_list_and_the_report_as_they_were(caplog):
+    """With neither key set, every parameter is one unrestricted task, in order, and the report gains no key."""
+    adapter = _top_rop_adapter([800.0, 1600.0])
+    calls = list()
+
+    def recording_worker(task, *args, **kwargs):
+        calls.append((task, kwargs.get('points')))
+        return _unperturbed_worker(task)
+
+    with caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        _, report, _ = _run_brute_force(adapter, recording_worker)
+    assert calls == [(('thermo', i), None) for i in range(31)] + [(('kinetics', i), None) for i in range(299)]
+    assert set(report) == {'method', 'max_idt', 'tasks', 'points', 'coefficients', 'points_without_nominal_idt',
+                           'dropped_by_point'}
+    assert report['coefficients'] == {'reported': 0, 'dropped': 0, 'unperturbed': 330}
+    assert report['dropped_by_point'][0]['of'] == 330
+    assert not any('not selected' in record.getMessage() for record in caplog.records)
+
+
+def test_top_rop_skips_a_point_that_did_not_ignite():
+    """
+    One reactor at 800, 1200 and 1600 K: 800 K does not ignite by the 1 s horizon, so nothing is re-run there, for
+    the unrestricted species either. A later grid run to 2 s, where 800 K ignites, does not replace the selection.
+    """
+    adapter = _top_rop_adapter([800.0], reactions=1)
+    adapter.rmg['reactors'][0]['T'] = [800.0, 1200.0, 1600.0]
+    adapter.simulate()
+    later = adapter.simulate_idt_for_all_reactors(save_yaml=False, save_fig=False, max_idt=2.0)
+    assert later[0][1.0][10.0][800.0] is not None
+    sa, report, integrations = _run_brute_force(adapter)
+    assert {T for _, _, T in integrations} == {1200.0, 1600.0}
+    assert len(integrations) == (31 + 1) * 2
+    assert [point['T'] for point in report['selection']['points']] == [1200.0, 1600.0]
+    assert _coefficients_by_point(sa, 'thermo')[800.0] == {}
+    assert [point['T'] for point in report['points_without_nominal_idt']] == [800.0]
+    assert report['coefficients'] == {'reported': 64, 'dropped': 0, 'unperturbed': 0, 'not_selected': 298 * 2}
+
+
+@pytest.mark.parametrize('reactions, species', [(2, 0), (0, 0)])
+def test_top_rop_holds_when_the_ignition_delays_were_set_from_outside(reactions, species, caplog):
+    """
+    An adapter that was handed its ignition delays never chose its parameters. The limit must hold all the same: the
+    points are simulated again, one warning says so, and the choice is the one an ordinary run makes.
+    """
+    simulated = _top_rop_adapter([1600.0], reactions=reactions, species=species)
+    adapter = _top_rop_adapter([1600.0], reactions=reactions, species=species, simulate=False)
+    adapter.reactor_idt_dict = simulated.reactor_idt_dict
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
+            patch('t3.simulate.cantera_idt.worker', _unperturbed_worker), \
+            caplog.at_level(logging.INFO, logger='t3.simulate.cantera_idt'):
+        adapter._get_sa_coefficients_brute_force()
+    report = read_yaml_file(adapter.paths['SA IDT report'])
+    assert report['tasks']['total'] == reactions + species
+    assert simulated.sa_selection is not None and adapter.sa_selection == simulated.sa_selection
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'reactions').items()} == {1600.0: reactions}
+    assert {T: len(chosen) for T, chosen in _chosen_by_point(report, 'species').items()} == {1600.0: species}
+    warnings = [message for message in _sa_warnings(caplog) if 'simulates the points again' in message]
+    assert len(warnings) == 1
+    print(warnings[0])
+
+
+class _ForbiddenPool:
+    """Stands in for ``ProcessPoolExecutor`` in a run that must not open one."""
+
+    def __init__(self, *args, **kwargs):
+        raise AssertionError('a process pool was opened')
+
+
+def test_one_sa_worker_runs_in_this_process():
+    """
+    With ``max_sa_workers: 1`` no process pool is opened. Each coefficient equals that of the full run, and the input
+    that a pool would pickle for each task is unchanged after the tasks shared it.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=3, species=1, max_sa_workers=1)
+    shared = copy.deepcopy((adapter.t3, adapter.rmg, adapter.paths))
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _ForbiddenPool):
+        adapter.get_sa_coefficients()
+    assert (adapter.t3, adapter.rmg, adapter.paths) == shared
+    assert [name for name in os.listdir(adapter.paths['SA']) if name.startswith(('thermo_', 'kinetics_'))] == []
+    # The full run writes to the same paths, so this run's files are read first.
+    sa, report = read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report'])
+    full, _, _ = _full_brute_force()
+    for token, number in (('kinetics', 3), ('thermo', 1)):
+        coefficients, full_coefficients = (_coefficients_by_point(d, token) for d in (sa, full))
+        assert {T: len(c) for T, c in coefficients.items()} == {1200.0: number, 1600.0: number}
+        for T, by_index in coefficients.items():
+            assert by_index == {index: full_coefficients[T][index] for index in by_index}
+    assert (report['coefficients']['reported'], report['tasks']['failed']) == (8, 0)
+
+
+class _NoSemaphorePool:
+    """A process pool on a machine without semaphores, as in some containers: it cannot be made."""
+
+    def __init__(self, max_workers=None):
+        raise OSError(38, 'Function not implemented')
+
+
+class _RefusedPool(_RecordingExecutor):
+    """A process pool that cannot start its workers: the first ``submit`` raises, as in a sandbox."""
+
+    def submit(self, fn, *args, **kwargs):
+        raise PermissionError(1, 'Operation not permitted')
+
+
+class _DyingPool(_RecordingExecutor):
+    """A process pool whose workers die: the tasks it has fail, and it takes no task after that."""
+
+    def __init__(self, max_workers=None):
+        super().__init__(max_workers=max_workers)
+        self.tasks = list()
+
+    def submit(self, fn, *args, **kwargs):
+        if args[0] in self.tasks:
+            raise BrokenProcessPool('a child process terminated abruptly')
+        self.tasks.append(args[0])
+        future = cf.Future()
+        future.set_exception(BrokenProcessPool('a child process terminated abruptly'))
+        return future
+
+
+class _ClosedPipePool(_RecordingExecutor):
+    """A process pool whose fork server closes the pipe while the pool starts a worker."""
+
+    def submit(self, fn, *args, **kwargs):
+        raise EOFError('unexpected EOF')
+
+
+class _NoThreadPool(_RecordingExecutor):
+    """A process pool on a machine at its limit of threads: it cannot start the thread that serves its workers."""
+
+    def submit(self, fn, *args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+
+class _UnjoinablePool(_NoThreadPool):
+    """The same pool, with what Python's own does at the end of its block: it joins the thread that never started."""
+
+    def __exit__(self, *exc_info):
+        raise RuntimeError('cannot join thread before it is started')
+
+
+class _PoolDyingInTheRetries(_RecordingExecutor):
+    """A process pool in which each task fails once by itself, and whose workers die while it runs the retries."""
+
+    def __init__(self, max_workers=None):
+        super().__init__(max_workers=max_workers)
+        self.tasks = list()
+
+    def submit(self, fn, *args, **kwargs):
+        retry = args[0] in self.tasks
+        self.tasks.append(args[0])
+        future = cf.Future()
+        future.set_exception(BrokenProcessPool('a child process terminated abruptly') if retry
+                             else ValueError('Simulated worker failure'))
+        return future
+
+
+@pytest.mark.parametrize('pool, cause', [(_NoSemaphorePool, 'Function not implemented'),
+                                         (_RefusedPool, 'Operation not permitted'),
+                                         (_ClosedPipePool, 'unexpected EOF'),
+                                         (_NoThreadPool, "can't start new thread"),
+                                         (_DyingPool, 'a child process terminated abruptly'),
+                                         (_PoolDyingInTheRetries, 'a child process terminated abruptly')])
+def test_an_unusable_process_pool_is_named_in_the_log(pool, cause):
+    """The error that stops the run is in ``t3.log`` too, once: the cause, and the setting that needs no pool."""
+    adapter = _top_rop_adapter([1600.0], reactions=2, species=0, max_sa_workers=2)
+    adapter.logger.verbose = 20
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', pool), pytest.raises(RuntimeError) as error:
+        adapter.get_sa_coefficients()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value}']
+    assert cause in errors[0] and 'sensitivity.max_sa_workers to 1' in errors[0]
+    assert cause in str(error.value.__cause__)
+
+
+def test_a_pool_that_also_fails_at_its_shutdown_is_named_in_the_log():
+    """An error at the end of the pool's block does not hide the first one: it is in ``t3.log`` and in the traceback."""
+    adapter = _top_rop_adapter([1600.0], reactions=2, species=0, max_sa_workers=2)
+    adapter.logger.verbose = 20
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _UnjoinablePool), \
+            pytest.raises(RuntimeError, match='cannot join thread') as error:
+        adapter.get_sa_coefficients()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value.__context__}'] and "can't start new thread" in errors[0]
+
+
+def _real_pool_refusal() -> str | None:
+    """
+    Run one harmless task in a real process pool. Return the refusal when the machine does not permit a pool (a
+    ``PermissionError``), and ``None`` when the task ran. Any other error, a time-out included, is raised.
+    """
+    try:
+        with cf.ProcessPoolExecutor(max_workers=1) as executor:
+            try:
+                executor.submit(os.getpid).result(timeout=120)
+            except TimeoutError:
+                executor.kill_workers()  # Leaving the block waits for the workers, so a hung one would hang the test.
+                raise
+    except PermissionError as e:
+        return repr(e)
+    return None
+
+
+def _require_real_pool() -> None:
+    """
+    When the machine refuses a process pool, fail the calling test in a hosted run, which sets ``CI``, and skip it
+    elsewhere.
+    """
+    refusal = _real_pool_refusal()
+    if refusal is None:
+        return
+    message = f'this machine refuses a process pool: {refusal}'
+    if os.environ.get('CI'):
+        pytest.fail(message)
+    pytest.skip(message)
+
+
+def test_top_rop_through_the_real_process_pool():
+    """
+    Three reactions at 1200 and at 1600 K, no species, with nothing patched: each task and the points it is restricted
+    to are pickled into a worker process, and every coefficient equals that of the full run.
+    """
+    _require_real_pool()
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=3, species=0, max_sa_workers=2)
+    adapter._get_sa_coefficients_brute_force()
+    # The full run writes to the same paths, so this run's files are read first.
+    sa, report = read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report'])
+    full, _, _ = _full_brute_force()
+    coefficients, full_coefficients = (_coefficients_by_point(d, 'kinetics') for d in (sa, full))
+    assert {T: len(c) for T, c in coefficients.items()} == {1200.0: 3, 1600.0: 3}
+    for T, by_index in coefficients.items():
+        for index, coefficient in by_index.items():
+            print(f'T={T} K, reaction {index}: {coefficient!r} pool run, {full_coefficients[T][index]!r} full run')
+            assert coefficient == full_coefficients[T][index]
+    assert report['coefficients']['reported'] == 6
+    assert report['tasks']['failed'] == 0
+
+
+@pytest.mark.parametrize('ci, outcome', [('true', pytest.fail.Exception), (None, pytest.skip.Exception)])
+def test_a_refused_pool_fails_in_a_hosted_run_and_skips_elsewhere(ci, outcome, monkeypatch):
+    """
+    A skip in a hosted run would leave the job green with the real pool never tried. Both outcomes are caught here,
+    because a skip that got past ``pytest.raises`` would skip this test instead of failing it.
+    """
+    if ci is None:
+        monkeypatch.delenv('CI', raising=False)
+    else:
+        monkeypatch.setenv('CI', ci)
+    refusal = "PermissionError(1, 'no pool on this machine')"
+    monkeypatch.setattr(sys.modules[__name__], '_real_pool_refusal', lambda: refusal)
+    with pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as raised:
+        _require_real_pool()
+    assert raised.type is outcome
+    assert refusal in str(raised.value)

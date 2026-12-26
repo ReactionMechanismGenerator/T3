@@ -80,7 +80,8 @@ def write_rmg_input_file(rmg: dict,
         t3 (dict): The T3 arguments in a keyword argument dictionary format. Includes atol and rtol for SA.
         iteration (int): The T3 iteration, used to determine ``core_tolerance`` and ``tolerance_interrupt_simulation``.
         path (str): The path where the RMG input file should be saved.
-        walltime (str, optional): The time cap for an RMG run. Should pass here t3['options']['max_RMG_walltime']
+        walltime (str, optional): The wall time at which RMG stops itself, 'DD:HH:MM:SS'. For an RMG run this is
+                                  less than t3['options']['max_RMG_walltime'], see ``get_rmg_time_limits``.
     """
     rmg = rmg.copy()
     rmg_input = ''
