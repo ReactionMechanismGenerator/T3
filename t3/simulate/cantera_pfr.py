@@ -200,6 +200,9 @@ class CanteraPFR(CanteraBase):
                 if n > 0:
                     # Feed outlet of previous cell as inlet to next cell
                     upstream.phase.TPX = reactor.T, reactor.thermo.P, reactor.thermo.X
+                    # A Reservoir keeps its own copy of the state: without this call
+                    # every cell would be fed the original inlet.
+                    upstream.syncState()
                     sim.reinitialize()
 
                 sim.advance_to_steady_state()
