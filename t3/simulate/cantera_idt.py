@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import traceback
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from enum import Enum
 
@@ -852,19 +853,37 @@ class CanteraIDT(SimulateAdapter):
                 int(sens.get('max_sa_workers', 24)),
                 bool(sens.get('save_sa_yaml', True)))
 
+    def _sa_executor(self, max_workers: int) -> cf.Executor:
+        """Return what runs the brute-force tasks: a process pool, or this process if ``max_workers`` is 1."""
+        if max_workers == 1:
+            return _InProcessExecutor()
+        try:
+            return cf.ProcessPoolExecutor(max_workers=max_workers)
+        except (OSError, NotImplementedError) as e:
+            raise self._pool_error(max_workers, e) from e
+
+    def _pool_error(self, max_workers: int, cause: Exception) -> RuntimeError:
+        """Log that the process pool cannot be used, and return the error to raise: it stops T3, so t3.log says why."""
+        message = (f'The brute-force IDT sensitivity analysis could not use a pool of {max_workers} worker processes: '
+                   f'{cause!r}. Set sensitivity.max_sa_workers to 1 to run it without a pool.')
+        (self.logger or py_logger).error(message)
+        return RuntimeError(message)
+
     def _get_sa_coefficients_brute_force(self) -> dict | None:
         """
         Brute-force IDT sensitivity analysis: for every species enthalpy and every
         reaction rate coefficient, perturb a copy of the mechanism and re-run all working
-        points in a worker process. Then collapse to ``dlnIDT / dX`` coefficients and keep
-        only the top ``top_SA_*`` of each. With an ``idt_sa_top_rop_*`` key set, a parameter is
-        re-run only at the points whose :attr:`sa_selection` holds it, and not at all if none does.
+        points in a worker process, or in this process if ``max_sa_workers`` is 1. Then
+        collapse to ``dlnIDT / dX`` coefficients and keep only the top ``top_SA_*`` of each.
+        With an ``idt_sa_top_rop_*`` key set, a parameter is re-run only at the points whose
+        :attr:`sa_selection` holds it, and not at all if none does.
         Only :meth:`simulate` makes that selection, so it is called when a key is set and there is none,
         also when the ignition delays are already there.
         """
         top_SA_species, top_SA_reactions, max_workers, save_yaml = self._sa_opts()
         if self.logger is not None:
-            self.logger.info(f'Running brute-force IDT SA using {max_workers} workers...')
+            where = f'using {max_workers} workers' if max_workers > 1 else 'in this process'
+            self.logger.info(f'Running brute-force IDT SA {where}...')
         limited = any(top is not None for top in self.idt_sa_top_rop.values())
         selection_missing = limited and self.sa_selection is None
         if selection_missing and self.reactor_idt_dict:
@@ -902,7 +921,7 @@ class CanteraIDT(SimulateAdapter):
         # per-species sizing, or a halved delta on retry).
         task_deltas: dict[tuple, float] = dict()
 
-        with cf.ProcessPoolExecutor(max_workers=max_workers) as executor:
+        with self._sa_executor(max_workers) as executor:
             # Compute per-species adaptive delta_h if enabled
             adaptive_delta_h_map: dict[int, float] = dict()
             if self.adaptive_perturbation:
@@ -911,24 +930,27 @@ class CanteraIDT(SimulateAdapter):
                     adaptive_delta_h_map[i] = max(delta_h, 0.001 * abs(h298))
 
             def _submit(task_, dh_, dk_):
-                return executor.submit(worker,
-                                       task_,
-                                       self.paths['cantera annotated'],
-                                       self.paths['SA'],
-                                       self.t3,
-                                       self.paths,
-                                       self.rmg,
-                                       self.logger,
-                                       max_idt=self.max_idt,
-                                       delta_h=dh_,
-                                       delta_k=dk_,
-                                       atol=self.atol,
-                                       rtol=self.rtol,
-                                       sa_atol=self.sa_atol,
-                                       sa_rtol=self.sa_rtol,
-                                       adapter_class=type(self),
-                                       points=None if task_points is None else task_points[task_],
-                                       )
+                try:
+                    return executor.submit(worker,
+                                           task_,
+                                           self.paths['cantera annotated'],
+                                           self.paths['SA'],
+                                           self.t3,
+                                           self.paths,
+                                           self.rmg,
+                                           self.logger,
+                                           max_idt=self.max_idt,
+                                           delta_h=dh_,
+                                           delta_k=dk_,
+                                           atol=self.atol,
+                                           rtol=self.rtol,
+                                           sa_atol=self.sa_atol,
+                                           sa_rtol=self.sa_rtol,
+                                           adapter_class=type(self),
+                                           points=None if task_points is None else task_points[task_],
+                                           )
+                except (OSError, EOFError, RuntimeError) as e:  # Of the pool only: a task's own is in its future.
+                    raise self._pool_error(max_workers, e) from e
 
             future_to_task = dict()
             for task in tasks:
@@ -970,6 +992,8 @@ class CanteraIDT(SimulateAdapter):
                     succeeded += 1
                     unperturbed += not result.perturbed
                     task_deltas[task] = retry_delta_h if task[0] == 'thermo' else retry_delta_k
+                except BrokenProcessPool as e2:
+                    raise self._pool_error(max_workers, e2) from e2
                 except Exception as e2:
                     failed += 1
                     if self.logger is not None:
@@ -1706,6 +1730,18 @@ class CanteraIDT(SimulateAdapter):
                         if idt is not None:
                             idts.append(idt)
         return {'idt': idts, 'idt_index': list(range(len(idts)))}
+
+
+class _InProcessExecutor(cf.Executor):
+    """Runs each task in this process when it is submitted, for a brute-force SA with one worker."""
+
+    def submit(self, fn, /, *args, **kwargs) -> cf.Future:
+        future = cf.Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as e:
+            future.set_exception(e)
+        return future
 
 
 def worker(task: tuple,

@@ -113,7 +113,9 @@ t3:
     top_SA_reactions: 10  # optional, used per observable to determine rates to calculate as well as
                           # thermo of species participating in these reactions, default: 10
     max_sa_workers: 24  # optional, max worker processes for brute-force SA in the Cantera IDT
-                        # adapter (one perturbation per worker), default: 24
+                        # adapter (one perturbation per worker), default: 24.
+                        # 1 runs them one by one in T3's own process, without a process pool
+                        # (for a container or sandbox that refuses one)
     T_list: [800, 1000, 1200]  # optional, explicit temperature list for SA runs (overrides
                                # range-based generation), Units: K, default: None
     P_list: [1, 10]  # optional, explicit pressure list for SA runs (overrides range-based

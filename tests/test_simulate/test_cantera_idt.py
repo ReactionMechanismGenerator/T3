@@ -5,6 +5,7 @@ t3 tests test_cantera_idt module
 """
 
 import concurrent.futures as cf
+import copy
 import functools
 import importlib
 import logging
@@ -14,6 +15,7 @@ import pickle
 import shutil
 import sys
 import tempfile
+from concurrent.futures.process import BrokenProcessPool
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1434,41 +1436,26 @@ def test_sa_threshold_filtering():
 
 
 def test_worker_failure_logging():
-    """Test that worker failures are logged and partial results are returned."""
-    from unittest.mock import patch
-    t3 = run_minimal(project_directory=TEST_DIR_IDT)
-    t3.iteration = 4  # Reduced CH4 model
-    t3.set_paths()
-    t3.rmg['reactors'] = [{'type': 'gas batch constant T P',
-                           'T': 1200, 'P': 10,
-                           'termination_rate_ratio': 0.01},
-                          ]
-    t3.rmg['species'] = [{'label': 'methane', 'smiles': 'C', 'concentration': 0, 'role': 'fuel',
-                          'equivalence_ratios': [1.0]},
-                         {'label': 'O2', 'smiles': '[O][O]', 'concentration': 0, 'role': 'oxidizer'},
-                         {'label': 'N2', 'smiles': 'N#N', 'concentration': 0, 'role': 'diluent'}]
-    t3.t3['sensitivity']['top_SA_species'] = 5
-    t3.t3['sensitivity']['top_SA_reactions'] = 5
-    t3.t3['sensitivity']['max_sa_workers'] = 2
-    t3.t3['sensitivity']['save_sa_yaml'] = False
-    ct_adapter = _make_idt_adapter(t3)
-    ct_adapter.simulate()
-
-    # Mock worker to fail for thermo index 0
-    original_worker = __import__('t3.simulate.cantera_idt', fromlist=['worker']).worker
+    """A task that fails twice is reported in ``t3.log``, and every other task still gives its coefficient."""
+    # One worker: a patched worker does not reach the processes of a pool.
+    adapter = _top_rop_adapter([1200.0], reactions=3, species=0, max_sa_workers=1)
+    adapter.logger.verbose = 20
+    chosen = [index for tokens in adapter.sa_selection.values() for index in tokens['kinetics']]
 
     def failing_worker(task, *args, **kwargs):
-        if task == ('thermo', 0):
-            raise RuntimeError("Simulated worker failure")
-        return original_worker(task, *args, **kwargs)
+        if task == ('kinetics', chosen[0]):
+            raise RuntimeError('Simulated worker failure')
+        return worker(task, *args, **kwargs)
 
-    with patch('t3.simulate.cantera_idt.worker', side_effect=failing_worker):
-        # This should not raise — partial results should be returned
-        result = ct_adapter._get_sa_coefficients_brute_force()
-    # Result should still be a dict (partial results)
-    assert result is not None
-    assert 'kinetics' in result
-    assert 'thermo' in result
+    with patch('t3.simulate.cantera_idt.worker', failing_worker):
+        result = adapter.get_sa_coefficients()
+    assert set(_coefficients_by_point(result, 'kinetics')[1200.0]) == set(chosen[1:]) and len(chosen) == 3
+    tasks = read_yaml_file(adapter.paths['SA IDT report'])['tasks']
+    assert (tasks['total'], tasks['returned'], tasks['failed'], tasks['retried']) == (3, 2, 1, 1)
+    with open(adapter.logger.log_file) as f:
+        log = f.read()
+    message = f"ERROR: Task ('kinetics', {chosen[0]}) permanently failed after retry:\nSimulated worker failure"
+    assert log.count(message) == 1
 
 
 def test_cantera_rcm_adapter():
@@ -2615,6 +2602,133 @@ def test_top_rop_holds_when_the_ignition_delays_were_set_from_outside(reactions,
     warnings = [message for message in _sa_warnings(caplog) if 'simulates the points again' in message]
     assert len(warnings) == 1
     print(warnings[0])
+
+
+class _ForbiddenPool:
+    """Stands in for ``ProcessPoolExecutor`` in a run that must not open one."""
+
+    def __init__(self, *args, **kwargs):
+        raise AssertionError('a process pool was opened')
+
+
+def test_one_sa_worker_runs_in_this_process():
+    """
+    With ``max_sa_workers: 1`` no process pool is opened. Each coefficient equals that of the full run, and the input
+    that a pool would pickle for each task is unchanged after the tasks shared it.
+    """
+    adapter = _top_rop_adapter([1200.0, 1600.0], reactions=3, species=1, max_sa_workers=1)
+    shared = copy.deepcopy((adapter.t3, adapter.rmg, adapter.paths))
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _ForbiddenPool):
+        adapter.get_sa_coefficients()
+    assert (adapter.t3, adapter.rmg, adapter.paths) == shared
+    assert [name for name in os.listdir(adapter.paths['SA']) if name.startswith(('thermo_', 'kinetics_'))] == []
+    # The full run writes to the same paths, so this run's files are read first.
+    sa, report = read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report'])
+    full, _, _ = _full_brute_force()
+    for token, number in (('kinetics', 3), ('thermo', 1)):
+        coefficients, full_coefficients = (_coefficients_by_point(d, token) for d in (sa, full))
+        assert {T: len(c) for T, c in coefficients.items()} == {1200.0: number, 1600.0: number}
+        for T, by_index in coefficients.items():
+            assert by_index == {index: full_coefficients[T][index] for index in by_index}
+    assert (report['coefficients']['reported'], report['tasks']['failed']) == (8, 0)
+
+
+class _NoSemaphorePool:
+    """A process pool on a machine without semaphores, as in some containers: it cannot be made."""
+
+    def __init__(self, max_workers=None):
+        raise OSError(38, 'Function not implemented')
+
+
+class _RefusedPool(_RecordingExecutor):
+    """A process pool that cannot start its workers: the first ``submit`` raises, as in a sandbox."""
+
+    def submit(self, fn, *args, **kwargs):
+        raise PermissionError(1, 'Operation not permitted')
+
+
+class _DyingPool(_RecordingExecutor):
+    """A process pool whose workers die: the tasks it has fail, and it takes no task after that."""
+
+    def __init__(self, max_workers=None):
+        super().__init__(max_workers=max_workers)
+        self.tasks = list()
+
+    def submit(self, fn, *args, **kwargs):
+        if args[0] in self.tasks:
+            raise BrokenProcessPool('a child process terminated abruptly')
+        self.tasks.append(args[0])
+        future = cf.Future()
+        future.set_exception(BrokenProcessPool('a child process terminated abruptly'))
+        return future
+
+
+class _ClosedPipePool(_RecordingExecutor):
+    """A process pool whose fork server closes the pipe while the pool starts a worker."""
+
+    def submit(self, fn, *args, **kwargs):
+        raise EOFError('unexpected EOF')
+
+
+class _NoThreadPool(_RecordingExecutor):
+    """A process pool on a machine at its limit of threads: it cannot start the thread that serves its workers."""
+
+    def submit(self, fn, *args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+
+class _UnjoinablePool(_NoThreadPool):
+    """The same pool, with what Python's own does at the end of its block: it joins the thread that never started."""
+
+    def __exit__(self, *exc_info):
+        raise RuntimeError('cannot join thread before it is started')
+
+
+class _PoolDyingInTheRetries(_RecordingExecutor):
+    """A process pool in which each task fails once by itself, and whose workers die while it runs the retries."""
+
+    def __init__(self, max_workers=None):
+        super().__init__(max_workers=max_workers)
+        self.tasks = list()
+
+    def submit(self, fn, *args, **kwargs):
+        retry = args[0] in self.tasks
+        self.tasks.append(args[0])
+        future = cf.Future()
+        future.set_exception(BrokenProcessPool('a child process terminated abruptly') if retry
+                             else ValueError('Simulated worker failure'))
+        return future
+
+
+@pytest.mark.parametrize('pool, cause', [(_NoSemaphorePool, 'Function not implemented'),
+                                         (_RefusedPool, 'Operation not permitted'),
+                                         (_ClosedPipePool, 'unexpected EOF'),
+                                         (_NoThreadPool, "can't start new thread"),
+                                         (_DyingPool, 'a child process terminated abruptly'),
+                                         (_PoolDyingInTheRetries, 'a child process terminated abruptly')])
+def test_an_unusable_process_pool_is_named_in_the_log(pool, cause):
+    """The error that stops the run is in ``t3.log`` too, once: the cause, and the setting that needs no pool."""
+    adapter = _top_rop_adapter([1600.0], reactions=2, species=0, max_sa_workers=2)
+    adapter.logger.verbose = 20
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', pool), pytest.raises(RuntimeError) as error:
+        adapter.get_sa_coefficients()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value}']
+    assert cause in errors[0] and 'sensitivity.max_sa_workers to 1' in errors[0]
+    assert cause in str(error.value.__cause__)
+
+
+def test_a_pool_that_also_fails_at_its_shutdown_is_named_in_the_log():
+    """An error at the end of the pool's block does not hide the first one: it is in ``t3.log`` and in the traceback."""
+    adapter = _top_rop_adapter([1600.0], reactions=2, species=0, max_sa_workers=2)
+    adapter.logger.verbose = 20
+    with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _UnjoinablePool), \
+            pytest.raises(RuntimeError, match='cannot join thread') as error:
+        adapter.get_sa_coefficients()
+    with open(adapter.logger.log_file) as f:
+        errors = [line for line in f.read().splitlines() if line.startswith('ERROR:')]
+    assert errors == [f'ERROR: {error.value.__context__}'] and "can't start new thread" in errors[0]
 
 
 def _real_pool_refusal() -> str | None:
