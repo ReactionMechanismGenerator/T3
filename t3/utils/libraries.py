@@ -302,6 +302,27 @@ def find_covering_entries(library_path: str,
     return covering
 
 
+def read_kinetics_library_labels(library_path: str) -> set[str]:
+    """
+    Read the labels of the reactions in an RMG kinetics library.
+
+    Args:
+        library_path (str): The path of the library folder. A folder without ``reactions.py`` has no entries.
+
+    Raises:
+        OSError: If ``reactions.py`` cannot be read.
+        ValueError: If ``reactions.py`` cannot be parsed, e.g. for a rate class that is not known.
+
+    Returns:
+        set[str]: The reaction labels.
+    """
+    reactions_path = os.path.join(library_path, "reactions.py")
+    if not os.path.isfile(reactions_path):
+        return set()
+    with open(reactions_path, "r", encoding="utf-8") as f:
+        return {entry.label for entry in rmg_shim.parse_rmg_library(f.read()).entries}
+
+
 def load_rmg_species_dictionary_file(
     dict_path: str,
     logger: "Logger | None" = None,

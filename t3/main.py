@@ -125,9 +125,13 @@ from t3.runners.rmg_runner import (RMG_NO_WALLTIME,
 from t3.schema import InputBase, T3Options
 from t3.simulate.factory import simulate_factory
 from t3.utils.fix_cantera import fix_cantera
-from t3.utils.arc_status import read_arc_failure_causes, read_arc_thermo_marks
+from t3.utils.arc_status import (NOTHING_RECORDED,
+                                 read_arc_failure_causes,
+                                 read_arc_rate_failures,
+                                 read_arc_thermo_marks,
+                                 )
 from t3.utils.flux import generate_flux
-from t3.utils.libraries import append_to_rmg_libraries, find_covering_entries
+from t3.utils.libraries import append_to_rmg_libraries, find_covering_entries, read_kinetics_library_labels
 from t3.utils.writer import write_pdep_network_file, write_rmg_input_file
 from t3.utils.cantera_parser import load_cantera_yaml_file
 from t3.utils.uncertainty import is_this_reaction_uncertain
@@ -139,8 +143,8 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # it is recoverable, silently trusting a stale marker is not. Redoing is safe only because EVERY
 # step of process_arc_run() is individually idempotent, each for its own reason, not because of any
 # single guard: the capture is protected by the authoritative-capture check, the hybrid write is a
-# deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, the check of
-# ARC's thermo marks and library reads files that stay and gives the same states, and the RMG
+# deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, the checks of
+# ARC's thermo marks and libraries read files that stay and give the same states and causes, and the RMG
 # library append skips entries whose label is already in the destination (see
 # t3.utils.libraries.append_to_rmg_library, and the idempotency tests in
 # tests/test_utils/test_libraries.py). Bumping this version is only safe while that stays true of
@@ -162,7 +166,8 @@ ARC_FINALIZATION_MARKER_VERSION = 2
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
 
 # The states of a species that T3 is done with: it is not computed again and asks for no further iteration.
-SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED)
+# A failed species is among them, since T3 sends no species to ARC twice.
+SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED, T3Status.FAILED)
 # The thermo methods that are estimates, for which T3 asks ARC to compute the thermo of a species.
 ESTIMATED_THERMO_METHODS = (ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML)
 
@@ -623,7 +628,8 @@ class T3:
         If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
         If RMG was stopped before it wrote its model, that error is logged, and raised at the end.
-        The species, reaction and refused IDT point summaries are logged in each of these cases.
+        The species, reaction and refused IDT point summaries, and what was not refined, are logged in each of
+        these cases.
 
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
@@ -640,6 +646,7 @@ class T3:
         self.logger.log_species_summary(species_dict=self.species)
         self.logger.log_reactions_summary(reactions_dict=self.reactions)
         self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
+        self.logger.log_refinement_outcome(species_dict=self.species, reactions_dict=self.reactions)
         self.logger.log_footer()
         delete_root_rmg_log(project_directory=self.project_directory)
         if rmg_stop_error is not None:
@@ -1265,11 +1272,21 @@ class T3:
         elapsed_time = time_lapse(tic)
         self.logger.info(f'ARC terminated, execution time: {elapsed_time}')
 
+    def _get_arc_output_path(self) -> str:
+        """
+        Get the path of the file in which ARC records what it computed for each species and reaction.
+
+        Returns:
+            str: The path of ARC's ``output.yml`` in the current iteration.
+        """
+        return os.path.join(self.paths['ARC'], 'output', 'output.yml')
+
     def _get_unconverged_species_causes(self,
                                         species_keys: list[int],
                                         ) -> dict[int, str]:
         """
-        Read the failure cause ARC recorded for each unconverged species from ARC's ``status.yml``.
+        Read the failure cause ARC recorded for each unconverged species: why it has no reliable thermo from ARC's
+        ``output.yml``, and what went wrong with its jobs from ARC's ``status.yml``.
 
         Reporting only: a missing or unreadable file yields a "cause unavailable" text, never an error.
 
@@ -1279,9 +1296,16 @@ class T3:
         Returns:
             dict[int, str]: A one-line cause description per species key.
         """
-        causes = read_arc_failure_causes(path=self.paths['ARC status'],
-                                         labels=[self.species[key].qm_label for key in species_keys])
-        return {key: causes[self.species[key].qm_label] for key in species_keys}
+        labels = {key: self.species[key].qm_label for key in species_keys}
+        job_causes = read_arc_failure_causes(path=self.paths['ARC status'], labels=list(labels.values()))
+        marks, thermo_failures, _ = read_arc_thermo_marks(path=self._get_arc_output_path())
+        causes = dict()
+        for key, label in labels.items():
+            thermo_causes = [recorded[label] for recorded in (thermo_failures, marks) if label in recorded]
+            if not thermo_causes or job_causes[label] != NOTHING_RECORDED:
+                thermo_causes.append(job_causes[label])
+            causes[key] = '; '.join(thermo_causes)
+        return causes
 
     @staticmethod
     def _reasons_switch_thermo_off(species: T3Species) -> bool:
@@ -1309,8 +1333,7 @@ class T3:
         Returns:
             set[str]: The labels that ARC marked. Their entries must not reach the shared thermo library.
         """
-        marks, thermo_failures, unread = read_arc_thermo_marks(
-            path=os.path.join(self.paths['ARC'], 'output', 'output.yml'))
+        marks, thermo_failures, unread = read_arc_thermo_marks(path=self._get_arc_output_path())
         judged = {key: label for key, label in arc_labels.items()
                   if self.species[key].thermo_method in ESTIMATED_THERMO_METHODS
                   and not self._reasons_switch_thermo_off(self.species[key])}
@@ -1328,20 +1351,59 @@ class T3:
                     self.logger.warning(f'The thermo of species {species.qm_label} is not refined: ARC left it out of '
                                         f'its thermo library ({cause or "cause unknown"}). '
                                         f'RMG will use its own estimate.')
+                    species.status_cause = cause or None
                 elif entry_label in marks:
                     self.logger.warning(f'The thermo of species {species.qm_label} is not counted as refined: ARC '
                                         f'marked it in its thermo library ({marks[entry_label]}). It is kept in this '
                                         f"project's library only, not in the shared library.")
+                    species.status_cause = f"ARC marked its thermo, which is in this project's library: " \
+                                           f'{marks[entry_label]}'
                 else:
                     continue
                 species.t3_status = T3Status.SKIPPED
         return set(marks)
 
+    def _judge_computed_rates(self,
+                              arc_labels: dict[int, str],
+                              rate_failures: dict[str, str],
+                              ) -> None:
+        """
+        Set the status of reactions to ``T3Status.SKIPPED``, with a warning, if ARC left them out of its kinetics
+        library. ARC may report success for these, since that is the convergence of the transition state.
+
+        Not judged are all reactions if ARC was not asked for rates or if its library cannot be read, and a path
+        reaction of a P-dep network, for which T3 uses the captured transition state and not the library.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each reaction that ARC reported as successful, by its T3 key.
+            rate_failures (dict[str, str]): The cause per label of a reaction for which ARC has no rate.
+        """
+        if not self.qm.get('compute_rates', True):
+            return
+        judged = {key: label for key, label in arc_labels.items()
+                  if not (self.reactions[key].is_pressure_dependent
+                          and (self.reactions[key].ts_label or '').startswith(ARC_TS_LABEL_PREFIX))}
+        if not judged:
+            return
+        try:
+            covered_labels = read_kinetics_library_labels(library_path=self.paths['ARC kinetics lib'])
+        except (OSError, ValueError) as e:
+            self.logger.warning(f'Could not read the kinetics library {self.paths["ARC kinetics lib"]}, so T3 goes by '
+                                f'what ARC reported and does not check that each computed reaction has a rate: {e}')
+            return
+        for key, label in judged.items():
+            if label not in covered_labels:
+                reaction, cause = self.reactions[key], rate_failures.get(label)
+                self.logger.warning(f'The rate of reaction {reaction.qm_label} is not refined: ARC left it out of its '
+                                    f'kinetics library ({cause or "cause unknown"}). RMG will use its own estimate.')
+                reaction.t3_status, reaction.status_cause = T3Status.SKIPPED, cause
+
     def process_arc_run(self):
         """
         Process an ARC run.
         Sets the self.species[<key>]['converged'] and the self.rxns[<key>]['converged'] parameters.
-        A species whose thermo ARC left out of its library, or marked as not reliable, is not counted as converged.
+        A species whose thermo ARC left out of its library, or marked as not reliable, is not counted as converged,
+        and neither is a reaction whose rate ARC left out. The cause is kept with each that is not converged.
 
         Todo:
             - Check for non-physical species in unconverged species.
@@ -1376,7 +1438,8 @@ class T3:
 
         unconverged_spc_keys, converged_spc_keys = list(), list()
         unconverged_rxn_keys, converged_rxn_keys = list(), list()
-        arc_labels = dict()
+        arc_labels, arc_rxn_labels = dict(), dict()
+        rate_failures = read_arc_rate_failures(path=self._get_arc_output_path())
         if os.path.isfile(self.paths['ARC info']):
             content = read_yaml_file(path=self.paths['ARC info'])
             for species in content['species']:
@@ -1385,7 +1448,7 @@ class T3:
                     if species['success']:
                         converged_spc_keys.append(key)
                         arc_labels[key] = species['label']
-                        self.species[key].t3_status = T3Status.CONVERGED
+                        self.species[key].t3_status, self.species[key].status_cause = T3Status.CONVERGED, None
                     else:
                         unconverged_spc_keys.append(key)
                         self.species[key].t3_status = T3Status.FAILED
@@ -1394,22 +1457,28 @@ class T3:
                 if key is not None:
                     if reaction['success']:
                         converged_rxn_keys.append(key)
-                        self.reactions[key].t3_status = T3Status.CONVERGED
+                        arc_rxn_labels[key] = reaction['label']
+                        self.reactions[key].t3_status, self.reactions[key].status_cause = T3Status.CONVERGED, None
                     else:
                         unconverged_rxn_keys.append(key)
                         self.reactions[key].t3_status = T3Status.FAILED
+                        self.reactions[key].status_cause = rate_failures.get(reaction['label'])
         else:
             raise ValueError(f'ARC did not save a project_info.yml file (expected to find it in {self.paths["ARC info"]}, '
                              f'something must be wrong.')
+        species_causes = self._get_unconverged_species_causes(unconverged_spc_keys)
+        for key, cause in species_causes.items():
+            self.species[key].status_cause = cause
         self.logger.log_unconverged_species_and_reactions(
             species_keys=unconverged_spc_keys,
             species_dict=self.species,
             reaction_keys=unconverged_rxn_keys,
             reaction_dict=self.reactions,
             iteration=self.iteration,
-            species_causes=self._get_unconverged_species_causes(unconverged_spc_keys),
+            species_causes=species_causes,
         )
         marked_labels = self._judge_computed_thermo(arc_labels)
+        self._judge_computed_rates(arc_rxn_labels, rate_failures)
         if len(converged_spc_keys) or len(converged_rxn_keys):
             # we calculated something, add to thermo/kinetic library
             append_to_rmg_libraries(library_name=self.t3['options']['library_name'],

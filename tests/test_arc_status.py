@@ -11,6 +11,7 @@ import pytest
 
 from arc.common import save_yaml_file
 
+from t3.utils import arc_status
 from t3.utils.arc_status import read_arc_failure_causes, read_arc_thermo_marks
 
 
@@ -211,3 +212,23 @@ def test_thermo_marks_all_at_once(tmp_path):
                            'a lower conformer was found and never judged'}
     assert thermo_failures == dict()
     assert unread is None
+
+
+def test_arc_verdict_rate_failures(tmp_path):
+    """Test that only a reaction whose record says that it has no rate is named, also beside malformed records"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'reactions': [{'label': 'A <=> B', 'kinetics': None},
+                                                     {'label': 'A <=> C', 'kinetics': {'n': 1.0}},
+                                                     {'label': 'A <=> D'}, {'kinetics': None}, 'text']})
+    assert arc_status.read_arc_rate_failures(path=path) == {'A <=> B': 'ARC computed no rate'}
+
+
+@pytest.mark.parametrize('text', [None, 'reactions: [unclosed\n  :::\n', '- just\n- a list\n', '', 'species: []\n',
+                                  'reactions: {A: {}}\n'])
+def test_arc_verdict_rate_failures_unreadable_file(tmp_path, text):
+    """Test that a file that is missing, is no YAML, or has another shape names no reaction and does not raise"""
+    path = os.path.join(tmp_path, 'output.yml')
+    if text is not None:
+        with open(path, 'w') as f:
+            f.write(text)
+    assert arc_status.read_arc_rate_failures(path=path) == dict()

@@ -56,6 +56,9 @@ T3_REACTION_METADATA_KEYS = ('kinetics_method', 'kinetics_source', 'kinetics_com
                              'rmg_index', 'created_at_iteration', 'reasons', 'qm_label', 'rmg_label',
                              'reactant_keys', 'product_keys', 'is_pressure_dependent')
 
+# The name of T3's metadata that is in the ``extensions['t3']`` block only if it is set.
+T3_STATUS_CAUSE_KEY = 'status_cause'
+
 
 def take_t3_metadata(entry: dict, keys: tuple[str, ...]) -> tuple[dict, dict]:
     """
@@ -67,6 +70,7 @@ def take_t3_metadata(entry: dict, keys: tuple[str, ...]) -> tuple[dict, dict]:
 
     A ``t3`` block holding a name outside ``keys`` is refused rather than dropped. This means a
     file written by a newer T3 that added a metadata key is refused by an older T3.
+    ``T3_STATUS_CAUSE_KEY`` is accepted in the block of any object, and may be absent.
 
     Args:
         entry (dict): The serialized dictionary. It is not modified.
@@ -89,7 +93,7 @@ def take_t3_metadata(entry: dict, keys: tuple[str, ...]) -> tuple[dict, dict]:
     block = dict() if block is None else block
     if not isinstance(block, dict):
         raise ValueError(f"extensions['{T3_EXTENSION_NAME}'] must be a dict, got: {block!r}")
-    unknown = sorted(set(block) - set(keys))
+    unknown = sorted(set(block) - set(keys) - {T3_STATUS_CAUSE_KEY})
     if unknown:
         raise ValueError(f"extensions['{T3_EXTENSION_NAME}'] of {entry.get('label')} holds unknown "
                          f"keys {unknown}; known keys are {sorted(keys)}.")
@@ -126,6 +130,7 @@ class T3Species(ARCSpecies):
         reasons (List[str] or str, optional): Reasons for calculating this species. Can  a list of strings or a single
                                               string that will be converted into a list.
         thermo (Any, optional): The thermodynamic data object.
+        status_cause (str, optional): Why the species is not converged.
 
     Attributes:
         key (int): The unique integer identifier for the species within the T3 workflow.
@@ -141,6 +146,7 @@ class T3Species(ARCSpecies):
         created_at_iteration (int): The T3 iteration number where this species was first identified.
         reasons (List[str]): A list of strings explaining why this species was selected for calculation.
         thermo (Any): The thermodynamic data object (e.g., an RMG ThermoData object).
+        status_cause (str): Why the species is not converged, ``None`` if it is converged or if the cause is not known.
     """
 
     _index_counter = 0
@@ -163,6 +169,7 @@ class T3Species(ARCSpecies):
                  reasons: list[str] | str | None = None,
                  thermo: Any | None = None,
                  *args,
+                 status_cause: str | None = None,
                  **kwargs):
 
         # If species_dict is given, preprocess it the same way from_dict() does,
@@ -245,6 +252,7 @@ class T3Species(ARCSpecies):
             except (ValueError, AttributeError):
                 self.t3_status = T3Status.PENDING
 
+        self.status_cause = status_cause
         self.thermo_comment = thermo_comment
         self.reasons = [reasons] if isinstance(reasons, str) else reasons or []
 
@@ -252,7 +260,7 @@ class T3Species(ARCSpecies):
             # Apply T3-specific attributes from the dictionary, overriding defaults.
             if 'rmg_label' in _t3_dict and _t3_dict['rmg_label']:
                 self.rmg_label = {int(k): v for k, v in _t3_dict['rmg_label'].items()}
-            for attr in ('thermo_source', 'thermo_comment', 'created_at_iteration', 'reasons'):
+            for attr in ('thermo_source', 'thermo_comment', 'created_at_iteration', 'reasons', T3_STATUS_CAUSE_KEY):
                 if attr in _t3_dict:
                     setattr(self, attr, _t3_dict[attr])
             if 'thermo_method' in _t3_dict and _t3_dict['thermo_method'] is not None:
@@ -293,6 +301,7 @@ class T3Species(ARCSpecies):
         Crucial for saving T3 state to YAML/JSON between restarts.
 
         T3's nine metadata keys are written only under ``extensions['t3']``, never at the top level.
+        The cause of the status is written with them if there is one.
         Blocks other tools hold in ``extensions`` are written alongside it.
 
         Args:
@@ -316,6 +325,8 @@ class T3Species(ARCSpecies):
             "created_at_iteration": self.created_at_iteration,
             "reasons": self.reasons,
         }
+        if self.status_cause is not None:
+            extensions[T3_EXTENSION_NAME][T3_STATUS_CAUSE_KEY] = self.status_cause
         return data
 
     @classmethod
@@ -396,6 +407,7 @@ class T3Reaction(ARCReaction):
         reactant_keys (List[int]): T3 species indices of the reactants.
         product_keys (List[int]): T3 species indices of the products.
         is_pressure_dependent (bool): Whether the reaction is pressure-dependent.
+        status_cause (str): Why the reaction is not converged, ``None`` if it is converged or if the cause is not known.
     """
 
     # Fields that belong to T3Reaction but not to ARCReaction.
@@ -420,6 +432,7 @@ class T3Reaction(ARCReaction):
                  network: Any | None = None,
                  # ARCReaction arguments
                  *args,
+                 status_cause: str | None = None,
                  **kwargs):
 
         # Strip T3-only fields so ARCReaction.__init__ doesn't choke on them.
@@ -457,6 +470,7 @@ class T3Reaction(ARCReaction):
         except ValueError:
             self.t3_status = T3Status.PENDING
 
+        self.status_cause = status_cause
         self.kinetics_comment = kinetics_comment
         self.t3_index = t3_index
         self.rmg_index = rmg_index
@@ -488,6 +502,7 @@ class T3Reaction(ARCReaction):
         Serializes Enums to string values to ensure clean YAML output.
 
         T3's metadata keys are written only under ``extensions['t3']``, never at the top level.
+        The cause of the status is written with them if there is one.
         Blocks other tools hold in ``extensions`` are written alongside it.
 
         Args:
@@ -516,6 +531,8 @@ class T3Reaction(ARCReaction):
             "product_keys": self.product_keys,
             "is_pressure_dependent": self.is_pressure_dependent,
         }
+        if self.status_cause is not None:
+            extensions[T3_EXTENSION_NAME][T3_STATUS_CAUSE_KEY] = self.status_cause
         return data
 
     @classmethod
