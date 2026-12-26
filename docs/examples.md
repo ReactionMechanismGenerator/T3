@@ -220,7 +220,7 @@ measurements, reporting per-point log-errors and RMSE.
 
 - `global_observables: ['IDT']` for IDT-based SA
 - `idt_criterion: max_dOHdt` (configurable: `max_dTdt`, `max_radical_dt`)
-- `idt_sa_method: adjoint` (`brute_force` or `adjoint` for Cantera built-in SA)
+- `idt_sa_method: brute_force` (or `forward` for Cantera built-in SA)
 - `experimental_idt_path` pointing to a YAML file with experimental data
 - Legacy experimental YAML with citation and T/P/phi/idt fields remains supported
 - `experimental_idt_v1.yaml` shows direct per-point states, explicit units, SMILES

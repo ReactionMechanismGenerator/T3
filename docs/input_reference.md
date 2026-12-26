@@ -129,14 +129,16 @@ t3:
                               # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
-                                # 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)
+                                # 'forward': Cantera built-in forward SA (one simulation per condition,
+                                #   whose cost grows with the number of reactions and species)
+                                # 'adjoint': deprecated alias of 'forward', runs the same method and warns
     idt_sa_top_rop_reactions: 50  # optional, brute-force IDT SA only: perturb, at each working point,
                                   # only the N reactions with the largest |net rate of progress| at the
                                   # ignition of the unperturbed run. T3 picks them for each point in each
                                   # iteration, and re-runs a reaction only at the points that picked it.
                                   # 0 perturbs no reaction. default: None (all reactions).
                                   # Must be an integer >= 0 when given; booleans are refused, and so is
-                                  # setting it together with idt_sa_method: adjoint.
+                                  # setting it together with idt_sa_method: forward.
     idt_sa_top_rop_species: 20  # optional, the same for species enthalpies: the N species with the
                                 # largest sum of |net rate of progress| over the reactions that hold
                                 # them as a reactant or a product (a third-body collider does not count).
