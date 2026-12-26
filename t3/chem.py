@@ -545,7 +545,11 @@ class T3Reaction(ARCReaction):
         reaction_dict, t3_kwargs = take_t3_metadata(reaction_dict, T3_REACTION_METADATA_KEYS)
         if 'rmg_reaction_family' in reaction_dict:
             t3_kwargs['rmg_reaction_family'] = reaction_dict.pop('rmg_reaction_family')
-        obj = cls(**t3_kwargs, **reaction_dict)
+        # ARCReaction.__init__() takes neither the family fields that as_dict() writes nor species given as
+        # dictionaries. ARCReaction.from_dict() reads both.
+        init_args = (set(inspect.signature(ARCReaction.__init__).parameters) | cls._T3_ONLY_KWARGS) \
+            - {'r_species', 'p_species'}
+        obj = cls(**t3_kwargs, **{key: value for key, value in reaction_dict.items() if key in init_args})
         ARCReaction.from_dict(obj, reaction_dict, species_list=species_list)
 
         return obj

@@ -2938,3 +2938,37 @@ def test_remaining_max_t3_walltime(minimal_project_directory):
     assert 2990 < t3._remaining_max_t3_walltime_s() <= 3000
     t3.t0 = datetime.datetime.now() - datetime.timedelta(hours=2)
     assert t3._remaining_max_t3_walltime_s() < 0
+
+
+RATE_SMILES = {'H': '[H]', 'CH4': 'C', 'H2': '[H][H]', 'CH3': '[CH3]', 'OH': '[OH]', 'H2O': 'O',
+               'C2H5': 'C[CH2]', 'C2H4': 'C=C'}
+
+
+def make_reaction(label: str, **kwargs) -> T3Reaction:
+    """Return a reaction of species of ``RATE_SMILES`` from its label."""
+    r_species, p_species = ([T3Species(label=spc, smiles=RATE_SMILES[spc]) for spc in side.split(' + ')]
+                            for side in label.split(' <=> '))
+    return T3Reaction(r_species=r_species, p_species=p_species, **kwargs)
+
+
+def test_arc_verdict_stored_reactions_are_loaded(minimal_project_directory):
+    """A restart gives back the reactions that T3 stored, on the species that T3 stored."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory, {})
+    t3.add_reaction(make_reaction('H + CH4 <=> H2 + CH3'), reasons='asked')
+    t3.add_reaction(make_reaction('C2H5 <=> C2H4 + H', is_pressure_dependent=True, ts_label='T3PDep_network4_2_TS9'),
+                    reasons='asked')
+    t3.dump_species_and_reactions()
+    restarted, _ = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    restarted.restart()
+    assert list(restarted.reactions) == [0, 1]
+
+    def stored_fields(reaction: T3Reaction) -> dict:
+        return {name: value for name, value in reaction.as_dict().items() if name not in ('r_species', 'p_species')}
+
+    for key, reaction in restarted.reactions.items():
+        assert stored_fields(reaction) == stored_fields(t3.reactions[key])
+        for side in ('r_species', 'p_species'):
+            assert {species.label for species in getattr(reaction, side)} == \
+                {species.label for species in getattr(t3.reactions[key], side)}
+        assert all(any(species is stored for stored in restarted.species.values())
+                   for species in reaction.r_species + reaction.p_species)
