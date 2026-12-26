@@ -6,7 +6,6 @@ t3 tests test_cantera_jsr module
 """
 
 import os
-import shutil
 
 import cantera as ct
 import numpy as np
@@ -22,9 +21,10 @@ import t3.simulate.cantera_jsr as jsr_module
 
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
-JSR_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'jsr_test')
 JSR_NH3_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'jsr_nh3_test')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
+# Each test gets its own copy of the folders and models named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def _make_jsr(observable_list=None, project_directory=None):
@@ -590,20 +590,3 @@ def test_jsr_nh3_sa_thermo_keys_match_model():
     for obs, params in sa_dict['thermo'][0].items():
         for spc_key in params:
             assert spc_key in model_species
-
-
-# ---------------------------------------------------------------------------
-# Cleanup
-# ---------------------------------------------------------------------------
-
-def teardown_module():
-    """Remove project directories created during these unit tests."""
-    for d in (JSR_TEST_DIR, JSR_NH3_DIR):
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    if os.path.isdir(log_archive):
-        shutil.rmtree(log_archive, ignore_errors=True)
-    for f in (os.path.join(TEST_DIR, 't3.log'),):
-        if os.path.isfile(f):
-            os.remove(f)

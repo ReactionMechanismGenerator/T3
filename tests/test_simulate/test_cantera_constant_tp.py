@@ -9,6 +9,7 @@ import os
 import shutil
 
 import numpy as np
+import pytest
 from arc.common import read_yaml_file
 
 from t3.chem import T3Reaction
@@ -22,6 +23,8 @@ from t3.simulate.factory import simulate_factory
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
 MINIMAL_DATA_DIR = os.path.join(TEST_DATA_BASE_PATH, 'minimal_data')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
+# Each test gets its own copy of the shared project folder and of the NH3 model; MINIMAL_DATA_DIR stays shared.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def test_set_up_no_sa():
@@ -377,15 +380,12 @@ def teardown_module():
     Safety net that removes any artifacts the tests in this module may have
     left behind, even if a test failed mid-run before its inline cleanup.
     """
-    for path in [os.path.join(TEST_DIR, 'log_archive'),
-                 os.path.join(MINIMAL_DATA_DIR, 'iteration_1', 'SA'),
+    for path in [os.path.join(MINIMAL_DATA_DIR, 'iteration_1', 'SA'),
                  os.path.join(MINIMAL_DATA_DIR, 'iteration_1', 'PDep_SA'),
-                 os.path.join(MINIMAL_DATA_DIR, 'log_archive'),
-                 NH3_SA_TEST_DIR]:
+                 os.path.join(MINIMAL_DATA_DIR, 'log_archive')]:
         if os.path.isdir(path):
             shutil.rmtree(path, ignore_errors=True)
-    for file in [os.path.join(TEST_DIR, 't3.log'),
-                 os.path.join(MINIMAL_DATA_DIR, 't3.log')]:
+    for file in [os.path.join(MINIMAL_DATA_DIR, 't3.log')]:
         if os.path.isfile(file):
             os.remove(file)
 

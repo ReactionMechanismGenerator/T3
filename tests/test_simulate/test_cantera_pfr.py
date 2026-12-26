@@ -6,7 +6,6 @@ t3 tests test_cantera_pfr module
 """
 
 import os
-import shutil
 from unittest import mock
 
 import cantera as ct
@@ -28,20 +27,8 @@ PFR_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'pfr_test')
 PFR_NH3_CHAIN_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'pfr_nh3_chain_test')
 
 
-@pytest.fixture(autouse=True)
-def _own_folders(tmp_path, monkeypatch):
-    """
-    Give each test its own copy of the folders and models named above, below its ``tmp_path``.
-    An adapter writes and removes a backup next to the model it is given, and T3 writes its log
-    into the project directory, so tests that share a folder can disturb each other.
-    """
-    own_test_dir = tmp_path / 'cantera_simulator_test'
-    shutil.copytree(TEST_DIR, own_test_dir, ignore=shutil.ignore_patterns('t3.log', 'log_archive'))
-    own_nh3_model = shutil.copy(NH3_MODEL_PATH, tmp_path)
-    monkeypatch.setitem(globals(), 'TEST_DIR', str(own_test_dir))
-    monkeypatch.setitem(globals(), 'NH3_MODEL_PATH', str(own_nh3_model))
-    monkeypatch.setitem(globals(), 'PFR_TEST_DIR', str(tmp_path / 'pfr_test'))
-    monkeypatch.setitem(globals(), 'PFR_NH3_CHAIN_DIR', str(tmp_path / 'pfr_nh3_chain_test'))
+# Each test gets its own copy of the folders and models named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def _make_pfr(observable_list=None):
@@ -652,17 +639,17 @@ def _lagrangian_outlet(T, time):
     """
     The state of T3's Lagrangian reactor at exactly the given residence time [s].
 
-    ``simulate()`` stops at the first solver step past the requested time. Half of the given time is
-    therefore requested, and the same reactor network is then advanced to the given time.
+    The adapter only makes the reactor, which then goes from time 0 to the given time, so this does not rest on where
+    ``simulate()`` ends.
 
     Returns:
         tuple: The time that the reactor network reports [s], and the mole fractions.
     """
     adapter = _make_pfr()
-    _set_conditions(adapter, [T], time / 2)
-    with mock.patch.object(pfr_module, 'METHOD', 'lagrangian'):
-        adapter.simulate()
-    assert adapter.cantera_simulation.time < time
+    _set_conditions(adapter, [T], time)
+    condition = adapter.conditions[0]
+    adapter.reinitialize_simulation(T0=condition.T0.value_si, P0=condition.P0.value_si, X0=condition.mol_frac)
+    assert adapter.cantera_simulation.time == 0
     adapter.cantera_simulation.advance(time)
     assert adapter.cantera_simulation.time == pytest.approx(time, rel=1e-9, abs=0)
     return adapter.cantera_simulation.time, adapter.cantera_reactor.thermo.X

@@ -9,7 +9,6 @@ hardcoded axial temperature profile.
 """
 
 import os
-import shutil
 
 import cantera as ct
 import numpy as np
@@ -29,6 +28,8 @@ import t3.simulate.cantera_pfr_t_profile as tprof_module
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
 TPROF_NH3_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'pfr_tprof_nh3_test')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
+# Each test gets its own copy of the folders and models named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def _make_tprof(observable_list=None, project_directory=None):
@@ -713,19 +714,3 @@ def test_nh3_sa_request_runs():
                 assert np.all(np.isfinite(arr))
     finally:
         tprof_module.T_INLET, tprof_module.T_OUTLET = original
-
-
-# ---------------------------------------------------------------------------
-# Cleanup
-# ---------------------------------------------------------------------------
-
-def teardown_module():
-    """Remove project directories created during these unit tests."""
-    if os.path.isdir(TPROF_NH3_DIR):
-        shutil.rmtree(TPROF_NH3_DIR, ignore_errors=True)
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    if os.path.isdir(log_archive):
-        shutil.rmtree(log_archive, ignore_errors=True)
-    log_file = os.path.join(TEST_DIR, 't3.log')
-    if os.path.isfile(log_file):
-        os.remove(log_file)
