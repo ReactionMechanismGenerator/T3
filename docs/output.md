@@ -77,3 +77,4 @@ python ~/Code/T3/T3.py input.yml
 ```
 
 T3 will scan for `iteration_*` folders and continue from the latest completed iteration.
+This includes the last RMG run, the one that T3 does after the final iteration to put the latest calculations into the model.

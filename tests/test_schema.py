@@ -107,6 +107,20 @@ def test_t3_options_schema():
         T3Options(shared_library_name='lib@name')
 
 
+def test_max_rmg_walltime_default():
+    """The default of the RMG time budget is a visible 6 hours; no limit has to be asked for."""
+    assert T3Options().max_RMG_walltime == '00:06:00:00'
+    assert T3Options(max_RMG_walltime='00:00:00:00').max_RMG_walltime == '00:00:00:00'
+
+
+@pytest.mark.parametrize('text', ['', '5', '02:00:00', 'x00:02:00:00', '00:02:00:00x', '1:00:02:00:00',
+                                  '-1:02:00:00', '00:02:00:00\n'])
+def test_max_rmg_walltime_refuses_a_text_that_is_not_a_time(text):
+    """The whole text has to be 'DD:HH:MM:SS', not only a part of it."""
+    with pytest.raises(ValidationError):
+        T3Options(max_RMG_walltime=text)
+
+
 def test_t3options_flux_diagram_defaults():
     from t3.schema import T3Options
     opts = T3Options()
@@ -246,6 +260,16 @@ def test_t3_sensitivity_schema():
         T3Sensitivity(top_SA_reactions=-1)
 
 
+def test_max_idt_refusal_fraction():
+    """The largest share of refused IDT working points: 1 (never fails) by default, any finite number from 0 to 1."""
+    assert T3Sensitivity().max_idt_refusal_fraction == 1
+    for fraction in (0, 0.35, 1):
+        assert T3Sensitivity(max_idt_refusal_fraction=fraction).max_idt_refusal_fraction == fraction
+    for bad_fraction in (-0.01, 1.01, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(max_idt_refusal_fraction=bad_fraction)
+
+
 def test_idt_criterion_enum():
     """Test IDTCriterionEnum values, defaults, and validation."""
     assert IDTCriterionEnum.max_dOHdt.value == 'max_dOHdt'
@@ -293,6 +317,24 @@ def test_idt_sa_method_enum():
     # Rejects invalid method
     with pytest.raises(ValidationError):
         T3Sensitivity(idt_sa_method='finite_difference')
+
+
+@pytest.mark.parametrize('key', ['idt_sa_top_rop_reactions', 'idt_sa_top_rop_species'])
+def test_t3_sensitivity_idt_sa_top_rop(key):
+    """The top-rate-of-progress keys default to None, accept strict integers >= 0, and refuse the adjoint method."""
+    assert getattr(T3Sensitivity(), key) is None
+    for value in (None, 0, 5):
+        assert getattr(T3Sensitivity(**{key: value}), key) == value
+        assert getattr(T3Sensitivity(**{key: value, 'idt_sa_method': 'brute_force'}), key) == value
+    for value in (True, False, -1, 2.0, '5'):
+        with pytest.raises(ValidationError) as error:
+            T3Sensitivity(**{key: value})
+        assert [entry['loc'] for entry in error.value.errors()] == [(key,)]
+        assert error.value.errors()[0]['type'] != 'extra_forbidden'
+    for value in (0, 5):
+        with pytest.raises(ValidationError, match=f'{key}.*adjoint'):
+            T3Sensitivity(**{key: value, 'idt_sa_method': 'adjoint'})
+    assert T3Sensitivity(**{key: None, 'idt_sa_method': 'adjoint'}).idt_sa_method == IDTSAMethodEnum.adjoint
 
 
 def test_t3_sensitivity_save_sa_yaml():

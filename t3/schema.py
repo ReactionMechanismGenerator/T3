@@ -50,7 +50,7 @@ class T3Options(BaseModel):
     fit_missing_GAV: bool = False
     max_T3_iterations: Annotated[int, Field(gt=0)] = 10
     max_RMG_exceptions_allowed: Annotated[int, Field(ge=0)] | None = 10
-    max_RMG_walltime: Annotated[str, Field(pattern=r'\d+:\d\d:\d\d:\d\d')] = '00:00:00:00'
+    max_RMG_walltime: Annotated[str, Field(pattern=r'^\d+:\d\d:\d\d:\d\d$')] = '00:06:00:00'  # zeros mean no limit
     max_T3_walltime: Annotated[str, Field(pattern=r'\d+:\d\d:\d\d:\d\d')] | None = None
     max_rmg_processes: Annotated[int, Field(ge=1)] | None = None
     max_rmg_iterations: Annotated[int, Field(ge=1)] | None = None
@@ -462,9 +462,16 @@ class T3Sensitivity(BaseModel):
     P_list: list[Annotated[float, Field(gt=0)]] | None = None
     idt_criterion: IDTCriterionEnum = IDTCriterionEnum.max_dOHdt
     idt_sa_method: IDTSAMethodEnum = IDTSAMethodEnum.brute_force
+    # Brute-force IDT SA perturbs, at each working point, only this many parameters of each kind, ranked by their rate
+    # of progress at ignition; None is all. `strict=True` refuses `true`, which would otherwise validate as 1.
+    idt_sa_top_rop_reactions: Annotated[int, Field(ge=0, strict=True)] | None = None
+    idt_sa_top_rop_species: Annotated[int, Field(ge=0, strict=True)] | None = None
     # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
     # A horizon ending between two heat-release stages is not detected; set it well above the longest expected IDT.
     max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+    # An IDT simulation fails when more than this fraction of its working points is refused; 1 never fails. It is the
+    # default because points that do not ignite are the right answer on a cold or low-pressure grid.
+    max_idt_refusal_fraction: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 1.0
     delta_h: Annotated[float, Field(gt=0)] = 0.1
     delta_k: Annotated[float, Field(gt=0, lt=1)] = 0.05
     adaptive_perturbation: bool = False
@@ -533,6 +540,16 @@ class T3Sensitivity(BaseModel):
                 raise ValueError(f'The ME methods list must not contain repetitions, got {value}')
             normalized.append(method)
         return normalized
+
+    @model_validator(mode='after')
+    def check_idt_sa_top_rop(self) -> T3Sensitivity:
+        """Refuse the top-rate-of-progress keys with the adjoint IDT SA, which perturbs nothing."""
+        if self.idt_sa_method == IDTSAMethodEnum.adjoint:
+            for key in ('idt_sa_top_rop_reactions', 'idt_sa_top_rop_species'):
+                if getattr(self, key) is not None:
+                    raise ValueError(f'{key} applies to brute-force IDT SA only, it cannot be set together with '
+                                     f'idt_sa_method: adjoint. Got {key} = {getattr(self, key)}.')
+        return self
 
 
 class T3Uncertainty(BaseModel):

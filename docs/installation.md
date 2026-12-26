@@ -77,12 +77,15 @@ cd T3
 make install
 ```
 
-This creates `rmg_env` from `devtools/rmg_env.yml`, creates `t3_env`, clones
-ARC into the parent folder if it is not already there and compiles it, and
-installs a custom updated version of PyRDL. Last, it runs
-`devtools/check_rmg_env.py`, which stops the install with a list of failures
-if `rmg_env` does not match `devtools/rmg_env.yml` (see
-[Keep `RMG_PATH` unset](#keep-rmg_path-unset)).
+This creates `rmg_env` from `devtools/rmg_env.yml`, creates `t3_env` (PyRDL,
+which ARC needs, is one of its conda packages), clones ARC into the parent
+folder if it is not already there, creates `arc_env`, and runs ARC's own
+`make install-all`. Last, it runs `devtools/check_rmg_env.py`, which stops the
+install with a list of failures if `rmg_env` does not match
+`devtools/rmg_env.yml` (see [Keep `RMG_PATH` unset](#keep-rmg_path-unset)).
+
+A step that fails stops the install with a non-zero exit code, and the
+`Error:` line at the end says which step it was.
 
 
 ### Option 2: Manual installation
@@ -98,19 +101,22 @@ git clone https://github.com/ReactionMechanismGenerator/T3.git
 git clone https://github.com/ReactionMechanismGenerator/ARC.git
 ```
 
+If you already have an ARC folder next to T3, keep it and skip the second clone.
+
+If `make install` stopped at its `git pull` in the ARC folder and sent you here,
+T3, `rmg_env` and `t3_env` are in place already. If that pull stopped on a merge
+conflict, first undo it in the ARC folder with `git merge --abort` (or `git
+rebase --abort`); any other failed pull left the files there as they were. Skip
+the clones and the steps that create these two environments. Run `conda activate
+t3_env`, then follow "Compile ARC extensions", "Create the ARC conda environment
+and install ARC's tools" and "Set environment variables", in this order.
+
 #### Create the T3 conda environment
 
 ```bash
 cd ~/Code/T3
 mamba env create -f environment.yml
 conda activate t3_env
-```
-
-#### Install PyRDL (required by ARC)
-
-```bash
-cd ~/Code/ARC
-bash devtools/install_pyrdl.sh t3_env
 ```
 
 #### Compile ARC extensions
@@ -142,6 +148,25 @@ mamba env create -f devtools/rmg_env.yml
     ```bash
     mamba install -n rmg_env "conda-forge::numdifftools>=0.9.41"
     ```
+
+#### Create the ARC conda environment and install ARC's tools
+
+ARC runs its external tools in environments of their own. Create `arc_env`,
+then let ARC install the tools:
+
+```bash
+cd ~/Code/ARC
+mamba env create -f environment.yml
+conda activate arc_env
+make install-all
+```
+
+If you already have an `arc_env`, run `mamba env update -n arc_env -f
+environment.yml` in place of the `create` line.
+
+Do this after `rmg_env` exists: `make install-all` may change the packages in
+it, and if there is none it creates one that is not pinned by T3. Some of the
+tools are large, and the first one that fails stops the installation.
 
 #### Set environment variables
 

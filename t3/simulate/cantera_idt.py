@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import traceback
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from enum import Enum
 
@@ -192,16 +193,26 @@ class CanteraIDT(SimulateAdapter):
         self.experimental_smiles_advice: dict[str, str] = dict()  # What to do about a SMILES that is not mapped.
         # The detection of every point of the nominal run (simulate()), keyed by (r, φ, P, T).
         self.detections: dict[tuple, Detection] = dict()
+        # What simulate() logged on the refused points of the nominal run, None when no point was refused.
+        self.refusal_summary: str | None = None
+        # The parameters brute-force SA perturbs at each point that ignited in the nominal run, by descending rate of
+        # progress: sa_selection[(r, φ, P, T)][token] = [index, ...]. None when neither idt_sa_top_rop key is set,
+        # and until simulate() has run.
+        self.sa_selection: dict[tuple, dict[str, list[int]]] | None = None
 
         sensitivity = self.t3.get('sensitivity', {})
         self.idt_criterion = sensitivity.get('idt_criterion', 'max_dOHdt')
         self.idt_sa_method = sensitivity.get('idt_sa_method', 'brute_force')
+        self.idt_sa_top_rop = {'thermo': sensitivity.get('idt_sa_top_rop_species', None),
+                               'kinetics': sensitivity.get('idt_sa_top_rop_reactions', None)}
         self.delta_h = sensitivity.get('delta_h', DELTA_H)
         self.delta_k = sensitivity.get('delta_k', DELTA_K)
         self.adaptive_perturbation = sensitivity.get('adaptive_perturbation', False)
         self.experimental_idt_path = sensitivity.get('experimental_idt_path', None)
         # The integration horizon of every IDT trace, seconds: production, brute-force and adjoint SA, prescan.
         self.max_idt = sensitivity.get('max_idt', 1.0)
+        # The largest share of refused working points of the nominal run that is accepted.
+        self.max_idt_refusal_fraction = sensitivity.get('max_idt_refusal_fraction', 1.0)
 
         self.set_up()
         self.radical_label = self.determine_radical_label()
@@ -231,13 +242,40 @@ class CanteraIDT(SimulateAdapter):
     def simulate(self):
         """
         Simulate the mechanism and compute ignition delay times for every working point.
+        If points were refused, one warning gives their number and the file that lists them (:attr:`refusal_summary`).
         """
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
         detections: dict[tuple, Detection] = dict()
+        selection = dict() if any(top is not None for top in self.idt_sa_top_rop.values()) else None
         self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
-                                                                   detections=detections)
+                                                                   detections=detections, selection=selection)
         self.detections = detections
+        self.sa_selection = selection
+        self.refusal_summary = self._summarize_refused_points()
+        if self.refusal_summary is not None:
+            # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
+            (self.logger or py_logger).warning(self.refusal_summary)
+
+    @property
+    def refused_points_path(self) -> str:
+        """The path of the file that lists the refused points."""
+        return os.path.join(self.paths['figs'], 'idt_refused_points.yaml')
+
+    def _summarize_refused_points(self) -> str | None:
+        """
+        Return one line on the refused points of the nominal run: their number and the file that lists them.
+        ``None`` when no point was refused.
+        """
+        points = len(self.detections)
+        refused = sum(detection.refusal is not None for detection in self.detections.values())
+        if not refused:
+            return None
+        if refused == points:
+            return (f'No IDT point was computed: no ignition was detected at any of the {points} IDT working points. '
+                    f'They are listed in {self.refused_points_path}.')
+        return (f'No ignition was detected at {refused} of {points} IDT working points; they have no IDT. '
+                f'They are listed in {self.refused_points_path}.')
 
     def simulate_idt_for_all_reactors(self,
                                       save_yaml: bool = True,
@@ -245,6 +283,7 @@ class CanteraIDT(SimulateAdapter):
                                       energy: str = 'on',
                                       max_idt: float | None = None,
                                       detections: dict | None = None,
+                                      selection: dict | None = None,
                                       ) -> dict:
         """
         Simulate every (reactor, T, P, φ) working point and return a nested IDT dictionary.
@@ -260,7 +299,8 @@ class CanteraIDT(SimulateAdapter):
           share the same length.
 
         Args:
-            save_yaml (bool): Whether to dump the resulting dict to ``figs/idt_dict.yaml``.
+            save_yaml (bool): Whether to dump the resulting dict to ``figs/idt_dict.yaml``, and the refused points
+                to ``figs/idt_refused_points.yaml`` (written with an empty list when there are none).
             save_fig (bool): Whether to draw IDT(1000/T) plots.
             energy (str): Cantera reactor energy mode (``'on' / 'off' / 'off after ignition'``).
             max_idt (float, optional): Hard upper bound on simulation time, seconds; ``sensitivity.max_idt``
@@ -268,26 +308,70 @@ class CanteraIDT(SimulateAdapter):
             detections (dict, optional): Filled, when given, with each point's :class:`Detection` keyed by
                 ``(r, φ, P, T)``. :meth:`simulate` passes it so that the nominal IDTs and their detections are
                 set together.
+            selection (dict, optional): Filled, when given, as :attr:`sa_selection`; passed by :meth:`simulate` only.
 
         Returns:
             dict: ``reactor_idt_dict[r][φ][P][T] = idt_seconds`` (or ``None`` on failure).
+
+        Raises:
+            RuntimeError: If the share of refused points is above ``sensitivity.max_idt_refusal_fraction``. The
+                files are written first.
         """
         max_idt = self._horizon(max_idt)
         reactor_idt_dict, point_detections = self.detect_idt_for_all_reactors(save_fig=save_fig, energy=energy,
-                                                                              max_idt=max_idt)
+                                                                              max_idt=max_idt, selection=selection)
         for (r, phi, P, T), detection in point_detections.items():
             report_detection(detection, point=f'reactor {r}, T={T} K, P={P} bar, phi={phi}', max_idt=max_idt)
         if detections is not None:
             detections.update(point_detections)
+        refused_points_path = None
         if save_yaml:
             os.makedirs(self.paths['figs'], exist_ok=True)
             save_yaml_file(os.path.join(self.paths['figs'], 'idt_dict.yaml'), reactor_idt_dict)
+            refused_points_path = self.refused_points_path
+            save_yaml_file(refused_points_path, self._describe_refused_points(point_detections))
+        self._check_refused_share(point_detections, refused_points_path)
         return reactor_idt_dict
+
+    def _describe_refused_points(self, detections: dict[tuple, Detection]) -> dict:
+        """
+        Return the content of ``idt_refused_points.yaml``: the number of points, of refused points, the limit in
+        use, and per refused point its condition (T in K, P in bar, φ keyed as in the IDT dict) and its reason.
+
+        Args:
+            detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
+        """
+        refused_points = [{'reactor': r, 'T': T, 'P': P, 'phi': phi,
+                           'refusal_name': detection.refusal.name,
+                           'refusal': detection.refusal.value,
+                           'horizon_ended': detection.horizon_ended}
+                          for (r, phi, P, T), detection in detections.items() if detection.refusal is not None]
+        return {'points': len(detections), 'refused': len(refused_points),
+                'max_idt_refusal_fraction': self.max_idt_refusal_fraction, 'refused_points': refused_points}
+
+    def _check_refused_share(self, detections: dict[tuple, Detection], refused_points_path: str | None) -> None:
+        """
+        Fail the simulation when the share of refused points is above :attr:`max_idt_refusal_fraction`.
+
+        Args:
+            detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
+            refused_points_path (str | None): The file that lists the refused points, ``None`` if none was written.
+        """
+        refused = sum(detection.refusal is not None for detection in detections.values())
+        if refused and refused / len(detections) > self.max_idt_refusal_fraction:
+            listed = f' The refused points are listed in {refused_points_path}.' if refused_points_path else ''
+            message = (f'No ignition was detected at {refused} of {len(detections)} IDT working points, above the limit '
+                       f'of {self.max_idt_refusal_fraction} set by sensitivity.max_idt_refusal_fraction.{listed}')
+            # The error stops T3, so t3.log has to say why before it is raised.
+            (self.logger or py_logger).error(message)
+            raise RuntimeError(message)
 
     def detect_idt_for_all_reactors(self,
                                     save_fig: bool = True,
                                     energy: str = 'on',
                                     max_idt: float | None = None,
+                                    points: set | None = None,
+                                    selection: dict | None = None,
                                     ) -> tuple[dict, dict]:
         """
         Simulate every working point, as :meth:`simulate_idt_for_all_reactors` does, without logging any
@@ -298,6 +382,9 @@ class CanteraIDT(SimulateAdapter):
             save_fig (bool): Whether to draw IDT(1000/T) plots.
             energy (str): Cantera reactor energy mode.
             max_idt (float, optional): Hard upper bound on simulation time, seconds; :attr:`max_idt` when omitted.
+            points (set, optional): The ``(r, φ, P, T)`` keys to simulate; every working point when omitted. A
+                point left out has no entry in either returned dict.
+            selection (dict, optional): Filled, when given, as :attr:`sa_selection`.
 
         Returns:
             tuple[dict, dict]: ``reactor_idt_dict[r][φ][P][T]`` (the IDT in seconds, or ``None``), and the
@@ -327,8 +414,10 @@ class CanteraIDT(SimulateAdapter):
             idt_dict: dict = dict()
             for args in combinations:
                 (_, T, P, _, phi, *_) = args
-                idt, detection = self._detect_point(*args)
                 key_phi = phi if phi is not None else 0
+                if points is not None and (r, key_phi, P, T) not in points:
+                    continue
+                idt, detection = self._detect_point(*args, selection=selection)
                 idt_dict.setdefault(key_phi, {}).setdefault(P, {})[T] = idt
                 detections[(r, key_phi, P, T)] = detection
             if len(T_list) >= 3 and save_fig:
@@ -465,12 +554,14 @@ class CanteraIDT(SimulateAdapter):
                       energy: str = 'on',
                       max_idt: float | None = None,
                       apparatus: str | None = None,
+                      selection: dict | None = None,
                       ) -> tuple[float | None, Detection]:
         """
         Integrate one working point and run the shared detection on its trace, logging nothing.
 
         Takes the arguments of :meth:`simulate_idt_for_a_point`, in the order of a
-        :meth:`_build_combinations` tuple.
+        :meth:`_build_combinations` tuple. When ``selection`` is given and the point ignited, the point's
+        :meth:`_rank_parameters_by_rop` is stored in it under ``(r, φ, P, T)``, while the trace exists.
 
         Returns:
             tuple[float | None, Detection]: The IDT in seconds (``None`` when refused) and the detection.
@@ -480,12 +571,39 @@ class CanteraIDT(SimulateAdapter):
         time_history = self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
                                              apparatus=apparatus)
         radical = self._select_idt_radical(time_history)
-        return detect_idt(time_history=time_history,
-                          radical_label=radical,
-                          criterion=self.idt_criterion,
-                          figs_path=self.paths['figs'],
-                          fig_name=fig_name if save_fig else None,
-                          )
+        idt, detection = detect_idt(time_history=time_history,
+                                    radical_label=radical,
+                                    criterion=self.idt_criterion,
+                                    figs_path=self.paths['figs'],
+                                    fig_name=fig_name if save_fig else None,
+                                    )
+        if selection is not None and detection.index is not None:
+            selection[(r, phi if phi is not None else 0, p, t)] = \
+                self._rank_parameters_by_rop(time_history, detection.index)
+        return idt, detection
+
+    def _rank_parameters_by_rop(self, time_history: ct.SolutionArray, index: int) -> dict[str, list[int]]:
+        """
+        Return the parameters that carry the most flux at one sample of a trace, the largest first.
+
+        Reactions rank by ``|net rate of progress|``. Species rank by its sum over the reactions that hold them as a
+        reactant or a product, each reaction counted once whatever the stoichiometry; a third-body collider is
+        neither. On a tie the lower index wins. Each list is cut at the kind's ``idt_sa_top_rop`` value.
+
+        Args:
+            time_history (ct.SolutionArray): The trace.
+            index (int): The sample, the ignition one (:attr:`Detection.index`).
+
+        Returns:
+            dict[str, list[int]]: The species indices under ``'thermo'``, the reaction indices under ``'kinetics'``.
+        """
+        reaction_flux = np.abs(time_history[index].net_rates_of_progress)
+        species_flux = np.zeros(self.num_ct_species)
+        for flux, reaction in zip(reaction_flux, self.model.reactions()):
+            for label in set(reaction.reactants) | set(reaction.products):
+                species_flux[self.spc_identifier_lookup[label]] += flux
+        return {token: np.argsort(-flux, kind='stable')[:self.idt_sa_top_rop[token]].tolist()
+                for token, flux in (('thermo', species_flux), ('kinetics', reaction_flux))}
 
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
         """Create the Cantera reactor for IDT simulation. Subclasses override this."""
@@ -735,17 +853,44 @@ class CanteraIDT(SimulateAdapter):
                 int(sens.get('max_sa_workers', 24)),
                 bool(sens.get('save_sa_yaml', True)))
 
+    def _sa_executor(self, max_workers: int) -> cf.Executor:
+        """Return what runs the brute-force tasks: a process pool, or this process if ``max_workers`` is 1."""
+        if max_workers == 1:
+            return _InProcessExecutor()
+        try:
+            return cf.ProcessPoolExecutor(max_workers=max_workers)
+        except (OSError, NotImplementedError) as e:
+            raise self._pool_error(max_workers, e) from e
+
+    def _pool_error(self, max_workers: int, cause: Exception) -> RuntimeError:
+        """Log that the process pool cannot be used, and return the error to raise: it stops T3, so t3.log says why."""
+        message = (f'The brute-force IDT sensitivity analysis could not use a pool of {max_workers} worker processes: '
+                   f'{cause!r}. Set sensitivity.max_sa_workers to 1 to run it without a pool.')
+        (self.logger or py_logger).error(message)
+        return RuntimeError(message)
+
     def _get_sa_coefficients_brute_force(self) -> dict | None:
         """
         Brute-force IDT sensitivity analysis: for every species enthalpy and every
         reaction rate coefficient, perturb a copy of the mechanism and re-run all working
-        points in a worker process. Then collapse to ``dlnIDT / dX`` coefficients and keep
-        only the top ``top_SA_*`` of each.
+        points in a worker process, or in this process if ``max_sa_workers`` is 1. Then
+        collapse to ``dlnIDT / dX`` coefficients and keep only the top ``top_SA_*`` of each.
+        With an ``idt_sa_top_rop_*`` key set, a parameter is re-run only at the points whose
+        :attr:`sa_selection` holds it, and not at all if none does.
+        Only :meth:`simulate` makes that selection, so it is called when a key is set and there is none,
+        also when the ignition delays are already there.
         """
         top_SA_species, top_SA_reactions, max_workers, save_yaml = self._sa_opts()
         if self.logger is not None:
-            self.logger.info(f'Running brute-force IDT SA using {max_workers} workers...')
-        if not self.reactor_idt_dict:
+            where = f'using {max_workers} workers' if max_workers > 1 else 'in this process'
+            self.logger.info(f'Running brute-force IDT SA {where}...')
+        limited = any(top is not None for top in self.idt_sa_top_rop.values())
+        selection_missing = limited and self.sa_selection is None
+        if selection_missing and self.reactor_idt_dict:
+            py_logger.warning('Brute-force IDT SA is limited by idt_sa_top_rop_reactions or idt_sa_top_rop_species, but '
+                              'the ignition delays at hand did not come from simulate(), so no parameters were chosen. '
+                              'T3 simulates the points again to choose them, and replaces these ignition delays.')
+        if selection_missing or not self.reactor_idt_dict:
             self.simulate()
 
         # Adaptive perturbation: scale delta_h relative to |H298|
@@ -759,6 +904,14 @@ class CanteraIDT(SimulateAdapter):
         sa_refusals: dict[str, dict[int, dict]] = {'thermo': dict(), 'kinetics': dict()}
         tasks = ([('thermo', i) for i in range(self.num_ct_species)]
                  + [('kinetics', i) for i in range(self.num_ct_reactions)])
+        task_points: dict[tuple, set] | None = None  # The points each task re-runs; None is all points for all tasks.
+        if self.sa_selection is not None:
+            task_points = dict()
+            for point, chosen in self.sa_selection.items():
+                for token, indices in chosen.items():
+                    for index in indices:
+                        task_points.setdefault((token, index), set()).add(point)
+            tasks = [task for task in tasks if task in task_points]
         os.makedirs(self.paths['SA'], exist_ok=True)
 
         total_tasks = len(tasks)
@@ -768,7 +921,7 @@ class CanteraIDT(SimulateAdapter):
         # per-species sizing, or a halved delta on retry).
         task_deltas: dict[tuple, float] = dict()
 
-        with cf.ProcessPoolExecutor(max_workers=max_workers) as executor:
+        with self._sa_executor(max_workers) as executor:
             # Compute per-species adaptive delta_h if enabled
             adaptive_delta_h_map: dict[int, float] = dict()
             if self.adaptive_perturbation:
@@ -777,23 +930,27 @@ class CanteraIDT(SimulateAdapter):
                     adaptive_delta_h_map[i] = max(delta_h, 0.001 * abs(h298))
 
             def _submit(task_, dh_, dk_):
-                return executor.submit(worker,
-                                       task_,
-                                       self.paths['cantera annotated'],
-                                       self.paths['SA'],
-                                       self.t3,
-                                       self.paths,
-                                       self.rmg,
-                                       self.logger,
-                                       max_idt=self.max_idt,
-                                       delta_h=dh_,
-                                       delta_k=dk_,
-                                       atol=self.atol,
-                                       rtol=self.rtol,
-                                       sa_atol=self.sa_atol,
-                                       sa_rtol=self.sa_rtol,
-                                       adapter_class=type(self),
-                                       )
+                try:
+                    return executor.submit(worker,
+                                           task_,
+                                           self.paths['cantera annotated'],
+                                           self.paths['SA'],
+                                           self.t3,
+                                           self.paths,
+                                           self.rmg,
+                                           self.logger,
+                                           max_idt=self.max_idt,
+                                           delta_h=dh_,
+                                           delta_k=dk_,
+                                           atol=self.atol,
+                                           rtol=self.rtol,
+                                           sa_atol=self.sa_atol,
+                                           sa_rtol=self.sa_rtol,
+                                           adapter_class=type(self),
+                                           points=None if task_points is None else task_points[task_],
+                                           )
+                except (OSError, EOFError, RuntimeError) as e:  # Of the pool only: a task's own is in its future.
+                    raise self._pool_error(max_workers, e) from e
 
             future_to_task = dict()
             for task in tasks:
@@ -835,6 +992,8 @@ class CanteraIDT(SimulateAdapter):
                     succeeded += 1
                     unperturbed += not result.perturbed
                     task_deltas[task] = retry_delta_h if task[0] == 'thermo' else retry_delta_k
+                except BrokenProcessPool as e2:
+                    raise self._pool_error(max_workers, e2) from e2
                 except Exception as e2:
                     failed += 1
                     if self.logger is not None:
@@ -853,6 +1012,7 @@ class CanteraIDT(SimulateAdapter):
                                          task_deltas=task_deltas,
                                          refusals=sa_refusals,
                                          dropped=dropped,
+                                         task_points=task_points,
                                          )
         report = summarize_brute_force_sa(idt_sa_dict=idt_sa_dict_all,
                                           dropped=dropped,
@@ -861,7 +1021,12 @@ class CanteraIDT(SimulateAdapter):
                                           tasks={'total': total_tasks, 'returned': succeeded, 'failed': failed,
                                                  'retried': retried, 'unperturbed': unperturbed},
                                           max_idt=self.max_idt,
+                                          selection=self.sa_selection,
+                                          returned_tasks=set(task_deltas),
+                                          num_parameters=self.num_ct_species + self.num_ct_reactions,
                                           )
+        if self.sa_selection is not None:
+            report['selection'] = self._describe_sa_selection()
         log_brute_force_sa_report(report)
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict_all,
                                                    top_species=top_SA_species,
@@ -871,6 +1036,21 @@ class CanteraIDT(SimulateAdapter):
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT report'], content=report)
         return self.idt_sa_dict
+
+    def _describe_sa_selection(self) -> dict:
+        """
+        Return the report's ``selection`` block: both key values, and per ignited point the chosen reactions and
+        species, the largest rate of progress first, or ``'all'`` for a kind that is not restricted.
+        """
+        top_species, top_reactions = self.idt_sa_top_rop['thermo'], self.idt_sa_top_rop['kinetics']
+        points = list()
+        for (r, phi, p, t), chosen in self.sa_selection.items():
+            points.append({'reactor': r, 'phi': phi, 'P': p, 'T': t,
+                           'reactions': 'all' if top_reactions is None else
+                           [{'index': i, 'equation': self.model.reaction(i).equation} for i in chosen['kinetics']],
+                           'species': 'all' if top_species is None else
+                           [{'index': i, 'name': self.model.species(i).name} for i in chosen['thermo']]})
+        return {'idt_sa_top_rop_reactions': top_reactions, 'idt_sa_top_rop_species': top_species, 'points': points}
 
     def _simulate_idt_adjoint_sa(self,
                                  r: int,
@@ -1552,6 +1732,18 @@ class CanteraIDT(SimulateAdapter):
         return {'idt': idts, 'idt_index': list(range(len(idts)))}
 
 
+class _InProcessExecutor(cf.Executor):
+    """Runs each task in this process when it is submitted, for a brute-force SA with one worker."""
+
+    def submit(self, fn, /, *args, **kwargs) -> cf.Future:
+        future = cf.Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as e:
+            future.set_exception(e)
+        return future
+
+
 def worker(task: tuple,
            model_path: str,
            work_dir: str,
@@ -1567,6 +1759,7 @@ def worker(task: tuple,
            sa_atol: float = 1e-6,
            sa_rtol: float = 1e-4,
            adapter_class: type[CanteraIDT] = CanteraIDT,
+           points: set | None = None,
            ) -> WorkerResult:
     """
     Worker function (must be picklable for ProcessPoolExecutor) that perturbs a single
@@ -1582,6 +1775,8 @@ def worker(task: tuple,
     ``adapter_class`` is the class of the adapter that submits the task, so that the perturbed
     run uses the same reactor type as the baseline run. It defaults to ``CanteraIDT`` and must
     be importable by its qualified name, to pickle.
+
+    ``points`` holds the ``(r, φ, P, T)`` keys to rerun, the whole grid when ``None``.
     """
     if not isinstance(task, tuple) or len(task) != 2:
         raise ValueError(f'Task must be a tuple of length 2, got: {task}')
@@ -1609,7 +1804,7 @@ def worker(task: tuple,
             ct_idt_adapter = adapter_class(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
                                            atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
             idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
-                                                                              max_idt=max_idt)
+                                                                              max_idt=max_idt, points=points)
             refusals = {key: (detection.refusal, detection.horizon_ended)
                         for key, detection in detections.items() if detection.refusal is not None}
             return WorkerResult(idt=idt_dict, refusals=refusals, perturbed=True)
@@ -2196,6 +2391,7 @@ def compute_idt_sa(reactor_idt_dict: dict,
                    task_deltas: dict[tuple, float] | None = None,
                    refusals: dict | None = None,
                    dropped: dict | None = None,
+                   task_points: dict[tuple, set] | None = None,
                    ) -> dict:
     """
     Convert raw perturbed-IDT samples into normalized SA coefficients:
@@ -2216,6 +2412,9 @@ def compute_idt_sa(reactor_idt_dict: dict,
     ``'unperturbed'`` or the worker's ``(Refusal, horizon_ended)`` read from
     ``refusals[token][index][(r, phi, P, T)]`` (``None`` if ``refusals`` does not hold it).
 
+    When ``task_points`` is given, it maps ``(token, index)`` to the ``(r, phi, P, T)`` points the task was selected
+    for. At any other point the pair was not selected: it is no miss, so it is not recorded in ``dropped``.
+
     Returns a dict shaped ``{kind: {'IDT': {r: {phi: {P: {T: {param_index: coeff}}}}}}}``.
     """
     idt_sa_dict: dict = dict()
@@ -2232,6 +2431,8 @@ def compute_idt_sa(reactor_idt_dict: dict,
                         if idt is None or idt == 0:
                             continue
                         for index, perturbed_idt_data in perturbed_idt_dict[token]['IDT'].items():
+                            if task_points is not None and (r, phi, p, t) not in task_points.get((token, index), ()):
+                                continue
                             try:
                                 perturbed_idt_value = perturbed_idt_data[r][phi][p][t]
                             except (KeyError, TypeError):
@@ -2258,6 +2459,9 @@ def summarize_brute_force_sa(idt_sa_dict: dict,
                              nominal_detections: dict,
                              tasks: dict,
                              max_idt: float,
+                             selection: dict | None = None,
+                             returned_tasks: set | None = None,
+                             num_parameters: int | None = None,
                              ) -> dict:
     """
     Build the brute-force SA run report: what was computed, what is missing, and why.
@@ -2267,6 +2471,17 @@ def summarize_brute_force_sa(idt_sa_dict: dict,
     *dropped* when the detection refused the perturbed trace, and *unperturbed* when the task's parameter
     could not be perturbed.
 
+    With a ``selection``, ``coefficients`` gains ``not_selected`` and, over all parameters and all points that ignited
+    in the nominal run, ``reported + dropped + unperturbed + not_selected + lost == num_parameters × ignited points``.
+    Each term counts (parameter, point) pairs:
+
+    - ``reported``: the coefficients in ``idt_sa_dict``;
+    - ``dropped`` and ``unperturbed``: the entries of ``dropped``, by reason; all are selected pairs;
+    - ``not_selected``: at each ignited point, the parameters its selection does not hold, whether they ran at
+      another point or were not submitted at all;
+    - ``lost``: the selected points of each task that failed for good. The report does not hold this term, only the
+      number of such tasks, ``tasks['failed']``.
+
     Args:
         idt_sa_dict (dict): :func:`compute_idt_sa`'s result.
         dropped (dict): The ``dropped`` channel :func:`compute_idt_sa` filled.
@@ -2275,6 +2490,10 @@ def summarize_brute_force_sa(idt_sa_dict: dict,
             from it is reported with an unknown reason.
         tasks (dict): The task counts: ``total``, ``returned``, ``failed``, ``retried``, ``unperturbed``.
         max_idt (float): The integration horizon of the run, seconds.
+        selection (dict, optional): :attr:`CanteraIDT.sa_selection`; ``None`` when no parameter was left out.
+        returned_tasks (set, optional): The ``(token, index)`` of every returned task; needed with ``selection``, for
+            each point's ``of``: the tasks that were selected for that point and returned.
+        num_parameters (int, optional): The number of species and reactions; needed with ``selection``.
 
     Returns:
         dict: The report, as written to ``SA/sa_idt_report.yaml``. Plain types only.
@@ -2306,14 +2525,21 @@ def summarize_brute_force_sa(idt_sa_dict: dict,
             horizon_ended += bool(reason is not None and reason[1])
         n_dropped += sum(reasons.values())
         n_unperturbed += unperturbed
+        of = tasks['returned'] if selection is None else \
+            sum((token, index) in returned_tasks
+                for token, indices in selection[(r, phi, p, t)].items() for index in indices)
         dropped_by_point.append({'reactor': r, 'phi': phi, 'P': p, 'T': t, 'dropped': sum(reasons.values()),
-                                 'unperturbed': unperturbed, 'of': tasks['returned'], 'reasons': reasons,
+                                 'unperturbed': unperturbed, 'of': of, 'reasons': reasons,
                                  'horizon_ended': horizon_ended})
+    coefficients = {'reported': reported, 'dropped': n_dropped, 'unperturbed': n_unperturbed}
+    if selection is not None:
+        coefficients['not_selected'] = sum(num_parameters - sum(len(indices) for indices in chosen.values())
+                                           for chosen in selection.values())
     return {'method': 'brute_force',
             'max_idt': max_idt,
             'tasks': dict(tasks),
             'points': points,
-            'coefficients': {'reported': reported, 'dropped': n_dropped, 'unperturbed': n_unperturbed},
+            'coefficients': coefficients,
             'points_without_nominal_idt': no_nominal_idt,
             'dropped_by_point': dropped_by_point,
             }
@@ -2323,7 +2549,8 @@ def log_brute_force_sa_report(report: dict) -> None:
     """
     Log a brute-force SA report at the frequency of the run, never of the perturbation: one task line, one
     coefficient line, one warning per working point that lost a coefficient to a refusal, and one warning when
-    more than ``SA_UNRELIABLE_FRACTION`` of the coefficients are missing.
+    more than ``SA_UNRELIABLE_FRACTION`` of the coefficients are missing. A pair that was not selected is neither
+    missing nor part of the total.
 
     Args:
         report (dict): :func:`summarize_brute_force_sa`'s report.
@@ -2334,9 +2561,10 @@ def log_brute_force_sa_report(report: dict) -> None:
     no_idt = report['points_without_nominal_idt']
     reasons = '; '.join(f"T={point['T']} K: {point['refusal']}{', horizon ended' if point['horizon_ended'] else ''}"
                         for point in no_idt)
+    not_selected = f", {coefficients['not_selected']} not selected" if 'not_selected' in coefficients else ''
     py_logger.info(f"SA coefficients: {coefficients['reported']} reported, {coefficients['dropped']} dropped, "
-                   f"{coefficients['unperturbed']} unperturbed; {len(no_idt)} of {report['points']} points have no "
-                   f"nominal IDT{f' ({reasons})' if no_idt else ''}.")
+                   f"{coefficients['unperturbed']} unperturbed{not_selected}; {len(no_idt)} of {report['points']} "
+                   f"points have no nominal IDT{f' ({reasons})' if no_idt else ''}.")
     for point in report['dropped_by_point']:
         if not point['dropped']:
             continue
@@ -2345,8 +2573,8 @@ def log_brute_force_sa_report(report: dict) -> None:
         py_logger.warning(f"Brute-force SA at reactor {point['reactor']}, T={point['T']} K, P={point['P']} bar, "
                           f"phi={point['phi']}: {point['dropped']} of {point['of']} coefficients dropped ({clauses}; "
                           f"horizon ended {point['horizon_ended']}){advice}.")
-    total = sum(coefficients.values())
     missing = coefficients['dropped'] + coefficients['unperturbed']
+    total = coefficients['reported'] + missing
     if total > 0 and missing / total > SA_UNRELIABLE_FRACTION:
         py_logger.warning(f'SA results may be unreliable (>{SA_UNRELIABLE_FRACTION:.0%} of coefficients missing: '
                           f'{missing}/{total} = {100 * missing / total:.1f}%, {coefficients["dropped"]} dropped and '

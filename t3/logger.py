@@ -283,6 +283,23 @@ class Logger(object):
             self.log(f'{key}: {reaction.qm_label} '
                      f'(status: {reaction.t3_status})')
 
+    def log_idt_refusals_summary(self,
+                                 summaries: dict[int, str],
+                                 ):
+        """
+        Log a summary of the IDT working points without a detected ignition, at any verbosity. Log nothing if there
+        are none.
+
+        Args:
+            summaries (Dict[int, str]): One line of text per T3 iteration that had such points.
+        """
+        if not summaries:
+            return
+        self.log('\n\nIDT Points Without Ignition:\n'
+                 '----------------------------', level='always')
+        for iteration, summary in summaries.items():
+            self.log(f'Iteration {iteration}: {summary}', level='always')
+
     def log_unconverged_species_and_reactions(self,
                                               species_keys: list[int],
                                               species_dict: dict[int, T3Species],

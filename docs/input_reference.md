@@ -41,7 +41,16 @@ t3:
     max_T3_iterations: 10  # optional, maximum T3 iterations, default: 10
     max_RMG_exceptions_allowed: 10  # optional, maximum number of times RMG is allowed to crash,
                                     # default: 10
-    max_RMG_walltime: '00:02:00:00'  # optional, format is 'DD:HH:MM:SS', default: '00:00:00:00'
+    max_RMG_walltime: '00:02:00:00'  # optional, the time budget of one RMG run, format is
+                                     # 'DD:HH:MM:SS', default: '00:06:00:00' (6 hours). It gives two
+                                     # limits. RMG stops itself before the budget ends, by 5% of it
+                                     # but at least 10 min and at most 20% of it, to have time to
+                                     # write its model. T3 kills an 'incore' RMG run 15 min after
+                                     # the budget ends (a budget under 15 min: at twice the budget).
+                                     # If a stopped run left no model, T3 ends with the error
+                                     # RMGStoppedWithoutModelError. '00:00:00:00' means no limit.
+                                     # Exception: a 'local' (queue) RMG run has no limit if this
+                                     # argument is not set; T3 has no timer of its own there.
     max_T3_walltime: '01:00:00:00'  # optional, format is 'DD:HH:MM:SS', default: None
     max_rmg_processes: null  # optional, maximum number of processes for RMG multiprocessing,
                              # default: None
@@ -104,7 +113,9 @@ t3:
     top_SA_reactions: 10  # optional, used per observable to determine rates to calculate as well as
                           # thermo of species participating in these reactions, default: 10
     max_sa_workers: 24  # optional, max worker processes for brute-force SA in the Cantera IDT
-                        # adapter (one perturbation per worker), default: 24
+                        # adapter (one perturbation per worker), default: 24.
+                        # 1 runs them one by one in T3's own process, without a process pool
+                        # (for a container or sandbox that refuses one)
     T_list: [800, 1000, 1200]  # optional, explicit temperature list for SA runs (overrides
                                # range-based generation), Units: K, default: None
     P_list: [1, 10]  # optional, explicit pressure list for SA runs (overrides range-based
@@ -119,12 +130,36 @@ t3:
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
                                 # 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)
+    idt_sa_top_rop_reactions: 50  # optional, brute-force IDT SA only: perturb, at each working point,
+                                  # only the N reactions with the largest |net rate of progress| at the
+                                  # ignition of the unperturbed run. T3 picks them for each point in each
+                                  # iteration, and re-runs a reaction only at the points that picked it.
+                                  # 0 perturbs no reaction. default: None (all reactions).
+                                  # Must be an integer >= 0 when given; booleans are refused, and so is
+                                  # setting it together with idt_sa_method: adjoint.
+    idt_sa_top_rop_species: 20  # optional, the same for species enthalpies: the N species with the
+                                # largest sum of |net rate of progress| over the reactions that hold
+                                # them as a reactant or a product (a third-body collider does not count).
+                                # 0 perturbs no species. default: None (all species).
+                                # Same restrictions as above.
+                                # With either key set, points that do not ignite in the unperturbed run
+                                # are not re-run, and SA/sa_idt_report.yaml lists what was selected.
     max_idt: 1.0  # optional, integration horizon of every IDT trace (production and both SA
                   # methods), Units: s, default: 1.0. A point whose trace ends while the
                   # mixture is still heating is refused with a warning; raise this to resolve it.
                   # A horizon ending between two heat-release stages is not detected and can
                   # report the first stage as the ignition, so set this well above the
                   # longest expected IDT.
+    max_idt_refusal_fraction: 1.0  # optional, from 0 to 1, default: 1, which never fails. The run fails
+                                   # when the share of IDT working points without a detected ignition is
+                                   # above this limit. The share is taken of all IDT working points of one
+                                   # IDT simulation, which is one T3 iteration, not of the whole run.
+                                   # The default is 1 because such points can be the right answer: of 25
+                                   # temperatures from 650 to 1800 K, stoichiometric n-heptane in air at
+                                   # 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s.
+                                   # Figures/idt_refused_points.yaml of the iteration lists each of these
+                                   # points with its condition and reason, also when there is none, and
+                                   # t3.log gives their number after the simulation and at its end.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,

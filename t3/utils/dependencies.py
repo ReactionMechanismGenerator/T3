@@ -14,7 +14,7 @@ def check_dependencies():
     except ImportError:
         missing.append(
             ('py_rdl',
-             'Required by ARC. Install with `make install-pyrdl` from the T3 repo, '
+             'Required by ARC. Install with `conda install -n t3_env danagroup::py-rdl`, '
              'or `pip install git+https://github.com/rareylab/RingDecomposerLib.git#subdirectory=src/Python`.')
         )
 
