@@ -699,7 +699,7 @@ def test_chain_converges_to_lagrangian():
 
     for spc, i in chain.spc_identifier_lookup.items():
         if x_lag[i] > 1e-6:  # only compare non-trace species
-            np.testing.assert_allclose(x_chain[i], x_lag[i], rtol=0.05,
+            np.testing.assert_allclose(x_chain[i], x_lag[i], rtol=0.01,
                                        err_msg=f'Chain/Lagrangian mismatch for {spc}')
 
 
@@ -796,7 +796,7 @@ def test_chain_converges_to_lagrangian_for_each_condition():
         assert any(abs(x_lag[chain.spc_identifier_lookup[label]] / x_in - 1) > 0.05
                    for label, x_in in chain.conditions[i].mol_frac.items() if x_in > 0)
         major = x_lag > 1e-6
-        np.testing.assert_allclose(x_chain[major], x_lag[major], rtol=0.05,
+        np.testing.assert_allclose(x_chain[major], x_lag[major], rtol=0.01,
                                    err_msg=f'Chain/Lagrangian mismatch at {T} K')
 
     alone = run_chain(temperatures[1:])

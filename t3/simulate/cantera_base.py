@@ -19,6 +19,7 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
+from t3.utils.cantera_network import step_within
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -347,13 +348,15 @@ class CanteraBase(SimulateAdapter):
     def integrate(self, condition) -> Iterator[None]:
         """
         Integrate the reactor network of one condition: a generator that yields at each sample to store.
+        The samples are the solver's own steps, and the last one is at the reaction time.
         A subclass overrides it to end by another rule than the reaction time.
 
         Args:
             condition: A Cantera condition object.
         """
-        while self.cantera_simulation.time < condition.reaction_time.value_si:
-            self.cantera_simulation.step()
+        end = condition.reaction_time.value_si
+        while self.cantera_simulation.time < end:
+            step_within(self.cantera_simulation, end)
             yield
 
     def simulate(self):
@@ -615,9 +618,7 @@ class CanteraBase(SimulateAdapter):
                 raise ValueError(f'Invalid criteria: {criteria}')
 
             found = False
-            while self.cantera_simulation.time < condition.reaction_time.value_si:
-                self.cantera_simulation.step()
-
+            for _ in self.integrate(condition):
                 if criteria == 'mol_frac':
                     x1 = self.model.X[spc_index]
                 else:

@@ -95,6 +95,18 @@ def _set_inlet(gas, mix, T, P):
     gas.TPX = T, P * 1e5, {_full_name(gas, label): x for label, x in mix.items()}
 
 
+def _own_batch(gas, mix, T, P, times, rtol=1e-10, atol=1e-26):
+    """The mole fractions of a batch reactor at constant T and P [bar] at the given times, one row per time."""
+    _set_inlet(gas, mix, T, P)
+    network = ct.ReactorNet([ct.IdealGasConstPressureReactor(gas, energy='off', clone=False)])
+    network.rtol, network.atol, network.max_steps = rtol, atol, 10 ** 6
+    rows = list()
+    for time in times:
+        network.advance(time)
+        rows.append(gas.X)
+    return np.array(rows)
+
+
 def _own_jsr(gas, mix, T, P, residence_time, n_residence_times=100, rtol=1e-11, atol=1e-24):
     """
     A stirred reactor at constant T after a number of residence times. ``gas`` is its content afterwards.
@@ -129,6 +141,71 @@ def _rate_differences(gas, simulate, reactions):
         with np.errstate(divide='ignore', invalid='ignore'):
             differences.append(np.log(up / down) / (2 * np.log(1.01)))
     return np.array(differences)
+
+
+# ---------------------------------------------------------------------------
+# The last sample at the requested time
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('method, observables', [('CanteraConstantTP', ['H']), ('CanteraConstantTP', []),
+                                                 ('CanteraConstantHP', []), ('CanteraConstantUV', []),
+                                                 ('CanteraPFR', ['H']), ('CanteraPFR', [])])
+@pytest.mark.parametrize('time', [5, 0.0123])
+def test_last_sample_is_at_the_requested_time(tmp_path, method, observables, time):
+    """
+    The last time is the requested one. All samples before it, coefficients included, are those of the solver's own steps.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, observables, time=time, atol=1e-12)
+    adapter = _make_adapter(t3, observables, method)
+    adapter.simulate()
+    times = np.array(adapter.all_data[0][0].data)
+    assert times[-1] == pytest.approx(time, rel=1e-9)
+    assert np.all(np.diff(times) > 0)
+
+    condition = adapter.conditions[0]
+    adapter.reinitialize_simulation(T0=1000, P0=1e5, X0=condition.mol_frac)
+    step_times, step_mole_fractions, step_coefficients = list(), list(), list()
+    while adapter.cantera_simulation.time < time:
+        step_times.append(adapter.cantera_simulation.step())
+        step_mole_fractions.append(adapter.cantera_reactor.thermo.X)
+        if observables:  # Reaction 3 alone; its row is raw, so take the same out of the adapter's results.
+            step_coefficients.append(adapter.cantera_simulation.sensitivity('H(3)', 2)
+                                     - _non_inert_change(adapter, step_mole_fractions[-1])[2])
+    assert len(times) == len(step_times)  # The last step passes the end, and is taken back to it.
+    assert step_times[-1] > time
+    np.testing.assert_array_equal(times[:-1], step_times[:-1])
+    mole_fractions = np.column_stack([species.data for species in adapter.all_data[0][1][2:]])
+    np.testing.assert_array_equal(mole_fractions[:-1], step_mole_fractions[:-1])
+    if observables:
+        coefficients = adapter.get_sa_coefficients()['kinetics'][0]['H(3)'][3]
+        np.testing.assert_allclose(coefficients[:-1], step_coefficients[:-1], rtol=1e-12)
+
+
+def test_end_time_within_the_first_step(tmp_path):
+    """A mixture in which nothing reacts: the solver's first step would pass the requested time."""
+    adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, {'N2': 1.0}, time=1e-6))
+    adapter.simulate()
+    assert adapter.all_data[0][0].data == pytest.approx([1e-6], rel=1e-9)
+    np.testing.assert_allclose(_mole_fractions(adapter).max(), 1)
+
+
+def _non_inert_change(adapter, mole_fractions):
+    """The sum of x_i d ln(w_i) / d ln(k) over the species that are not inert: from mass to mole fractions."""
+    inert = np.isin(adapter.model.species_names, adapter.inert_list)
+    return np.where(inert, 0, mole_fractions) @ adapter.cantera_simulation.sensitivities()[-adapter.num_ct_species:]
+
+
+@pytest.mark.parametrize('model, mix, name', [(H2_MODEL, H2_MIX, 'H(3)'), (NH3_MODEL, NH3_MIX, 'H(24)')])
+def test_last_coefficients_are_those_of_the_requested_time(tmp_path, model, mix, name):
+    """Each last coefficient above 0.01 agrees to 1 % with the finite difference at the requested time."""
+    t3, adapter = _run_sa(tmp_path, model, mix, ['H'], atol=1e-12)
+    last = np.array([t3.sa_dict['kinetics'][0][name][j + 1][-1] for j in range(adapter.num_ct_reactions)])
+    leading = np.flatnonzero(np.abs(last) > 0.01)
+    assert len(leading) >= 5
+    gas = ct.Solution(t3.paths['cantera annotated'])
+    expected = _rate_differences(gas, lambda: _own_batch(gas, mix, 1000, 1, [5])[0], leading)[:, gas.species_index(name)]
+    np.testing.assert_allclose(last[leading], expected, rtol=0.01, atol=1e-4)
+    np.testing.assert_allclose(_mole_fractions(adapter), _own_batch(gas, mix, 1000, 1, [5])[0], rtol=1e-5, atol=1e-13)
 
 
 # ---------------------------------------------------------------------------
