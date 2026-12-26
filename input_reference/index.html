@@ -914,8 +914,11 @@ together for reference purposes.</p>
 <span class="w">      </span><span class="c1"># note: 'solvent' is only allowed in liquid phase simulations</span>
 
 <span class="w">  </span><span class="c1"># fuel / oxidizer / diluent roles (used by the IDT adapter and the equivalence-ratio sweep)</span>
-<span class="w">  </span><span class="c1"># When 'role' is set, the species concentrations are recomputed per phi from the fuel</span>
+<span class="w">  </span><span class="c1"># For the ignition delay, the species concentrations are recomputed per phi from the fuel</span>
 <span class="w">  </span><span class="c1"># concentration, the oxidizer's stoichiometric demand, and the diluent_to_oxidizer_ratio.</span>
+<span class="w">  </span><span class="c1"># RMG, the sensitivity adapters, and the flux diagram take 'concentration', so every species with</span>
+<span class="w">  </span><span class="c1"># a role needs one (T3 refuses the input otherwise, and gives the amounts for each phi).</span>
+<span class="w">  </span><span class="c1"># The equivalence_ratios set the mixtures of the ignition delay only.</span>
 <span class="w">  </span><span class="c1"># Exactly one species must carry role='fuel'. Multiple oxidizers / diluents are allowed;</span>
 <span class="w">  </span><span class="c1"># oxidizer_fraction must sum to 1 across oxidizers when more than one oxidizer is given.</span>
 <span class="w">  </span><span class="c1">#</span>
@@ -923,7 +926,7 @@ together for reference purposes.</p>
 <span class="w">  </span><span class="c1">#   equivalence_ratios       — only on role='fuel'    (required for fuel)</span>
 <span class="w">  </span><span class="c1">#   oxidizer_fraction        — only on role='oxidizer'</span>
 <span class="w">  </span><span class="c1">#   diluent_to_oxidizer_ratio — only on role='diluent'</span>
-<span class="w">  </span><span class="c1"># Example below: an NH3 fuel in an O2/N2O oxidizer diluted with N2:</span>
+<span class="w">  </span><span class="c1"># Example below: an NH3 fuel in an O2/N2O oxidizer diluted with N2, with the amounts of phi = 1.0:</span>
 <span class="w">  </span><span class="c1">#</span>
 <span class="w">  </span><span class="c1"># species:</span>
 <span class="w">  </span><span class="c1">#   - label: NH3</span>
@@ -933,18 +936,22 @@ together for reference purposes.</p>
 <span class="w">  </span><span class="c1">#     equivalence_ratios: [0.5, 1.0, 1.5]  # required on the fuel, drives the phi sweep</span>
 <span class="w">  </span><span class="c1">#   - label: O2</span>
 <span class="w">  </span><span class="c1">#     smiles: '[O][O]'</span>
+<span class="w">  </span><span class="c1">#     concentration: 0.6</span>
 <span class="w">  </span><span class="c1">#     role: oxidizer</span>
 <span class="w">  </span><span class="c1">#     oxidizer_fraction: 0.8  # fraction of total oxidizer demand carried by this oxidizer</span>
 <span class="w">  </span><span class="c1">#   - label: N2O</span>
 <span class="w">  </span><span class="c1">#     smiles: 'N#[N+][O-]'</span>
+<span class="w">  </span><span class="c1">#     concentration: 0.3</span>
 <span class="w">  </span><span class="c1">#     role: oxidizer</span>
 <span class="w">  </span><span class="c1">#     oxidizer_fraction: 0.2</span>
 <span class="w">  </span><span class="c1">#   - label: N2</span>
 <span class="w">  </span><span class="c1">#     adjlist: |</span>
 <span class="w">  </span><span class="c1">#       1 N u0 p1 c0 {2,T}</span>
 <span class="w">  </span><span class="c1">#       2 N u0 p1 c0 {1,T}</span>
+<span class="w">  </span><span class="c1">#     concentration: 3.384</span>
 <span class="w">  </span><span class="c1">#     role: diluent</span>
-<span class="w">  </span><span class="c1">#     diluent_to_oxidizer_ratio: 3.76  # default 3.76 (air-like); set to 0 for an undiluted mixture</span>
+<span class="w">  </span><span class="c1">#     diluent_to_oxidizer_ratio: 3.76  # default 3.76 (air-like); must be above 0. For an undiluted</span>
+<span class="w">  </span><span class="c1">#                                      # mixture, leave the diluent out</span>
 
 <span class="w">  </span><span class="c1"># reactors (List[dict]) (a required block)</span>
 <span class="w">  </span><span class="c1"># reactor type: 'gas batch constant T P' or 'liquid batch constant T V'</span>
