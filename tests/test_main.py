@@ -3317,3 +3317,69 @@ def test_arc_verdict_stored_reactions_are_loaded(minimal_project_directory):
                 {species.label for species in getattr(t3.reactions[key], side)}
         assert all(any(species is stored for stored in restarted.species.values())
                    for species in reaction.r_species + reaction.p_species)
+
+
+def restart_after_arc(project_directory: str,
+                      monkeypatch,
+                      status: T3Status,
+                      marker: str = 'valid',
+                      max_iterations: int = 4,
+                      ) -> tuple[list, list, str]:
+    """
+    Stop T3 after it processed the ARC run of iteration 1, and restart it.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        status (T3Status): The state in which ARC's results leave the one species.
+        marker (str): The end marker that the restart finds, 'valid', 'empty' or 'absent'.
+        max_iterations (int): The limit on the number of iterations.
+
+    Returns:
+        tuple[list, list, str]: The RMG runs and the ARC runs of the restarted T3, and the text of its ``t3.log``.
+    """
+    t3, _ = _build_t3_with_rmg_folders(project_directory, {1: COMPLETED_RMG_RUN})
+    t3.species = {0: make_ho2(T3Status.PENDING)}
+    write_arc_run(t3, species={'s0_HO2': status != T3Status.FAILED},
+                  thermo_failures={'s0_HO2': NO_THERMO} if status == T3Status.SKIPPED else None)
+    t3.process_arc_run()
+    assert t3.species[0].t3_status == status
+    if marker == 'empty':
+        with open(t3.paths['ARC finalization marker'], 'w') as f:
+            f.write('')
+    elif marker == 'absent':
+        os.remove(t3.paths['ARC finalization marker'])
+
+    restarted, rmg_runs = build_t3_for_loop(project_directory, max_iterations=max_iterations)
+    asked = stand_in_for_arc(restarted, species={})
+    error, log = _execute(restarted, monkeypatch)
+    assert error is None
+    return rmg_runs, asked, log
+
+
+RESTART_AFTER_ARC_LINE = 'Restarting T3 from iteration 1: RMG and ARC ended and the results of ARC were taken, ' \
+                         'going on at the RMG run of iteration 2.'
+
+
+@pytest.mark.parametrize('status', [T3Status.CONVERGED, T3Status.SKIPPED, T3Status.FAILED])
+def test_arc_verdict_restart_after_arc_goes_on_at_rmg(minimal_project_directory, monkeypatch, status):
+    """The results of ARC that were taken before the stop get into a model."""
+    rmg_runs, asked, log = restart_after_arc(minimal_project_directory, monkeypatch, status)
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert log.count(RESTART_AFTER_ARC_LINE) == 1
+
+
+def test_arc_verdict_restart_after_arc_of_the_last_iteration(minimal_project_directory, monkeypatch):
+    """After the last iteration that is allowed, the restart does the final RMG run."""
+    rmg_runs, asked, log = restart_after_arc(minimal_project_directory, monkeypatch, T3Status.CONVERGED, max_iterations=1)
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert log.count(RESTART_AFTER_ARC_LINE) == 1
+    assert log.count('T3 iteration 2 (just generating a model using RMG):') == 1
+
+
+@pytest.mark.parametrize('marker', ['absent', 'empty'])
+def test_arc_verdict_restart_without_an_end_marker(minimal_project_directory, monkeypatch, marker):
+    """Without a valid end marker the folder may be of an older T3, and the restart is as it was."""
+    rmg_runs, asked, log = restart_after_arc(minimal_project_directory, monkeypatch, T3Status.CONVERGED, marker=marker)
+    assert (rmg_runs, asked) == ([], [])
+    assert 'Restarting T3 from iteration 1: skipping RMG.' in log

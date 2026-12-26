@@ -913,6 +913,8 @@ class T3:
         """
         Restart T3 by looking for existing iteration folders.
         Restarts ARC if it ran and did not terminate.
+        Goes on at the RMG run of the next iteration if RMG and ARC of the latest one ended and the end marker
+        says that the results of ARC were taken, so that these results get into a model.
         Sets ``self.iteration`` to the latest existing iteration, also when the returned number is the next one.
 
         Returns:
@@ -955,10 +957,13 @@ class T3:
         # marker alone would re-finalize every project completed before this feature existed,
         # re-appending RMG library entries and advancing the iteration under them. The sidecar is
         # the positive evidence that finalization has something to rescue; without one there are no
-        # artifacts to capture, and the pre-existing behavior is preserved exactly.
-        finalize_arc = not run_rmg and not restart_rmg and not restart_arc \
-            and arc_began and arc_terminated and self.has_pending_ts_join() \
-            and not self.check_arc_finalization_complete()
+        # artifacts to capture, and an iteration without a valid marker is replayed as it always was.
+        # A valid marker does say that this iteration is over: T3 stopped before the next RMG run began,
+        # so the entries that this ARC run added to the libraries are in no model yet. Replaying the
+        # iteration would not start that RMG run if no species asks for more calculations.
+        rmg_and_arc_ended = rmg_terminated and arc_began and arc_terminated
+        arc_results_taken = rmg_and_arc_ended and self.check_arc_finalization_complete()
+        finalize_arc = rmg_and_arc_ended and not arc_results_taken and self.has_pending_ts_join()
 
         if run_rmg:
             self.logger.info(f"RMG has not run for iteration {i_max}. Preparing to start RMG.")
@@ -973,7 +978,9 @@ class T3:
                              f"capture) did not complete. Preparing to finalize.")
 
         text = 'restarting RMG' if restart_rmg else 'running RMG' if run_rmg \
-            else 'restarting ARC' if restart_arc else 'finalizing ARC' if finalize_arc else 'skipping RMG'
+            else 'restarting ARC' if restart_arc else 'finalizing ARC' if finalize_arc \
+            else f'RMG and ARC ended and the results of ARC were taken, going on at the RMG run of ' \
+                 f'iteration {i_max + 1}' if arc_results_taken else 'skipping RMG'
         self.logger.info(f"\nRestarting T3 from iteration {i_max}: {text}.")
 
         if restart_arc:
@@ -981,6 +988,10 @@ class T3:
             run_rmg, restart_rmg = True, False
         elif finalize_arc:
             i_max = self.handle_arc_finalization_restart(i_max)
+            run_rmg, restart_rmg = True, False
+        elif arc_results_taken:
+            i_max += 1
+            self.set_paths(iteration=i_max)
             run_rmg, restart_rmg = True, False
 
         return i_max, run_rmg, restart_rmg

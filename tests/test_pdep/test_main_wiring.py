@@ -1515,7 +1515,7 @@ class TestProcessArcRunFinalizationWiring(object):
 
     def test_restart_does_not_double_capture_when_marker_already_present(self, tmp_path, monkeypatch):
         """Once finalization has already completed for an iteration (marker present),
-        restart() must not re-run it: not incrementing the iteration, and not invoking capture a
+        restart() must go on at the RMG run of the next iteration, and must not invoke capture a
         second time (ARC deletes calcs/statmech/kinetics/ on its next rate pass, so a second
         capture attempt after that point would find nothing, or -- if it ran before ARC's next
         pass -- would be pure repeated, unnecessary work)."""
@@ -1531,7 +1531,7 @@ class TestProcessArcRunFinalizationWiring(object):
 
         result = t3.restart()
 
-        assert result == (1, False, False)
+        assert result == (2, True, False)
         assert capture_calls == [], 'capture must not be invoked again once the marker is present'
 
     def test_marker_is_not_written_if_capture_fails_partway(self, tmp_path, monkeypatch):
