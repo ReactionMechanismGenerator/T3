@@ -28,6 +28,22 @@ PFR_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'pfr_test')
 PFR_NH3_CHAIN_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'pfr_nh3_chain_test')
 
 
+@pytest.fixture(autouse=True)
+def _own_folders(tmp_path, monkeypatch):
+    """
+    Give each test its own copy of the folders and models named above, below its ``tmp_path``.
+    An adapter writes and removes a backup next to the model it is given, and T3 writes its log
+    into the project directory, so tests that share a folder can disturb each other.
+    """
+    own_test_dir = tmp_path / 'cantera_simulator_test'
+    shutil.copytree(TEST_DIR, own_test_dir, ignore=shutil.ignore_patterns('t3.log', 'log_archive'))
+    own_nh3_model = shutil.copy(NH3_MODEL_PATH, tmp_path)
+    monkeypatch.setitem(globals(), 'TEST_DIR', str(own_test_dir))
+    monkeypatch.setitem(globals(), 'NH3_MODEL_PATH', str(own_nh3_model))
+    monkeypatch.setitem(globals(), 'PFR_TEST_DIR', str(tmp_path / 'pfr_test'))
+    monkeypatch.setitem(globals(), 'PFR_NH3_CHAIN_DIR', str(tmp_path / 'pfr_nh3_chain_test'))
+
+
 def _make_pfr(observable_list=None):
     """Helper to construct a CanteraPFR adapter using the minimal example model."""
     t3 = run_minimal(project_directory=TEST_DIR)
@@ -622,36 +638,171 @@ def test_chain_cumulative_residence_time():
     np.testing.assert_allclose(times[-1], total_time, rtol=0.1)
 
 
-@pytest.mark.xfail(strict=True,
-                   reason='The chain method updates the shared upstream phase without syncing the '
-                          'Reservoir, so every cell is fed the original inlet and the chain stays '
-                          'unreacted once the reactor runs at its declared pressure.')
+def _set_conditions(adapter, temperatures, reaction_time):
+    """Replace the conditions of an adapter: one per temperature [K], all with one reaction time [s]."""
+    reference = adapter.conditions[0]
+    adapter.generate_conditions([reference.reactor_type],
+                                ([reaction_time], 's'),
+                                [reference.mol_frac],
+                                (temperatures, 'K'),
+                                ([reference.P0.value_si], 'Pa'))
+
+
+def _lagrangian_outlet(T, time):
+    """
+    The state of T3's Lagrangian reactor at exactly the given residence time [s].
+
+    ``simulate()`` stops at the first solver step past the requested time. Half of the given time is
+    therefore requested, and the same reactor network is then advanced to the given time.
+
+    Returns:
+        tuple: The time that the reactor network reports [s], and the mole fractions.
+    """
+    adapter = _make_pfr()
+    _set_conditions(adapter, [T], time / 2)
+    with mock.patch.object(pfr_module, 'METHOD', 'lagrangian'):
+        adapter.simulate()
+    assert adapter.cantera_simulation.time < time
+    adapter.cantera_simulation.advance(time)
+    assert adapter.cantera_simulation.time == pytest.approx(time, rel=1e-9, abs=0)
+    return adapter.cantera_simulation.time, adapter.cantera_reactor.thermo.X
+
+
+def _print_outlets(chain, condition_index, lagrangian_time, x_lagrangian):
+    """Print the two outlets that are compared at one condition, each with its residence time."""
+    condition = chain.conditions[condition_index]
+    chain_time = chain.all_data[condition_index][0].data[-1]
+    x_chain = _mole_fraction_profiles(chain, condition_index)[-1]
+    fractions = ', '.join(f'{label}: {x_lagrangian[i]:.6e} / {x_chain[i]:.6e}'
+                          for label, i in chain.spc_identifier_lookup.items()
+                          if label.split('(')[0] in ('H2', 'O2', 'H2O'))
+    major = x_lagrangian > 1e-6
+    largest = np.max(np.abs(x_chain[major] / x_lagrangian[major] - 1))
+    print(f'T = {condition.T0.value_si} K, requested time = {condition.reaction_time.value_si} s, '
+          f'Lagrangian time = {lagrangian_time:.12g} s, chain time = {chain_time:.12g} s; '
+          f'mole fractions, Lagrangian / chain: {fractions}; largest relative difference = {largest:.4e}')
+
+
 def test_chain_converges_to_lagrangian():
     """
     With enough cells, the chain method should converge to the Lagrangian solution.
-    Compare final species mole fractions.
+    Compare the mole fractions at the residence time that the chain reports for its last cell.
     """
-    adapter_lag = _make_pfr()
-    with mock.patch.object(pfr_module, 'METHOD', 'lagrangian'):
-        adapter_lag.simulate()
-    # Get final mole fractions from Lagrangian
-    lag_data = adapter_lag.all_data[0][1]
-    lag_final = {lag_data[2 + s].label: lag_data[2 + s].data[-1]
-                 for s in range(adapter_lag.num_ct_species)}
-
-    adapter_chain = _make_pfr()
+    chain = _make_pfr()
     with mock.patch.object(pfr_module, 'METHOD', 'chain'), \
          mock.patch.object(pfr_module, 'N_CELLS', 200):
-        adapter_chain.simulate()
-    chain_data = adapter_chain.all_data[0][1]
-    chain_final = {chain_data[2 + s].label: chain_data[2 + s].data[-1]
-                   for s in range(adapter_chain.num_ct_species)}
+        chain.simulate()
+    x_chain = _mole_fraction_profiles(chain)[-1]
+    lagrangian_time, x_lag = _lagrangian_outlet(T=chain.conditions[0].T0.value_si,
+                                                time=chain.all_data[0][0].data[-1])
+    _print_outlets(chain, 0, lagrangian_time, x_lag)
 
-    for spc, x_lag in lag_final.items():
-        x_chain = chain_final[spc]
-        if x_lag > 1e-6:  # only compare non-trace species
-            np.testing.assert_allclose(x_chain, x_lag, rtol=0.05,
+    for spc, i in chain.spc_identifier_lookup.items():
+        if x_lag[i] > 1e-6:  # only compare non-trace species
+            np.testing.assert_allclose(x_chain[i], x_lag[i], rtol=0.05,
                                        err_msg=f'Chain/Lagrangian mismatch for {spc}')
+
+
+def _mole_fraction_profiles(adapter, condition_index=0):
+    """The stored mole fractions of one condition, as an (n_points x n_species) array."""
+    condition_data = adapter.all_data[condition_index][1]
+    return np.column_stack([condition_data[2 + s].data for s in range(adapter.num_ct_species)])
+
+
+def _solve_stirred_cell(model_path, inlet_TPX, outlet_P, volume, mass_flow_rate, atol, rtol):
+    """
+    Solve one isothermal stirred cell to steady state with Cantera alone.
+    Each of the three reactors has its own ``Solution``, so none can see the state of another.
+    """
+    inlet_gas, cell_gas, outlet_gas = (ct.Solution(model_path) for _ in range(3))
+    inlet_gas.TPX = inlet_TPX
+    cell_gas.TPX = inlet_TPX
+    outlet_gas.TPX = inlet_TPX[0], outlet_P, inlet_TPX[2]
+    cell = ct.IdealGasReactor(cell_gas, energy='off', volume=volume)
+    mfc = ct.MassFlowController(ct.Reservoir(inlet_gas), cell, mdot=mass_flow_rate)
+    ct.PressureController(cell, ct.Reservoir(outlet_gas), primary=mfc, K=1e-12)
+    sim = ct.ReactorNet([cell])
+    sim.atol, sim.rtol = atol, rtol
+    sim.advance_to_steady_state()
+    return cell.thermo.X
+
+
+def test_chain_feeds_each_cell_the_previous_outlet():
+    """
+    The inlet of each cell is the outlet of the cell before it: a stirred cell that is solved
+    independently with that inlet gives the outlet that the chain stored.
+    """
+    n_cells = 5
+    adapter = _make_pfr()
+    with mock.patch.object(pfr_module, 'METHOD', 'chain'), \
+         mock.patch.object(pfr_module, 'N_CELLS', n_cells):
+        adapter.simulate()
+    temperatures, pressures = (gd.data for gd in adapter.all_data[0][1][:2])
+    outlets = _mole_fraction_profiles(adapter)
+    assert len(outlets) == n_cells
+
+    # The gas must react along the chain, else any inlet would pass.
+    first, last = outlets[0], outlets[-1]
+    major = first > 1e-6
+    assert np.max(np.abs(last[major] / first[major] - 1)) > 0.01, \
+        'The first and the last cell have the same outlet'
+
+    condition = adapter.conditions[0]
+    model_path = adapter.paths['cantera annotated']
+    P0 = condition.P0.value_si
+    gas = ct.Solution(model_path)
+    gas.TPX = condition.T0.value_si, P0, condition.mol_frac
+    velocity = pfr_module.LENGTH / condition.reaction_time.value_si
+    mass_flow_rate = gas.density * velocity * pfr_module.AREA
+    cell_volume = pfr_module.AREA * pfr_module.LENGTH / n_cells
+
+    for n in range(1, n_cells):
+        expected = _solve_stirred_cell(model_path=model_path,
+                                       inlet_TPX=(temperatures[n - 1], pressures[n - 1], outlets[n - 1]),
+                                       outlet_P=P0,
+                                       volume=cell_volume,
+                                       mass_flow_rate=mass_flow_rate,
+                                       atol=adapter.atol,
+                                       rtol=adapter.rtol)
+        major = expected > 1e-6
+        np.testing.assert_allclose(outlets[n][major], expected[major], rtol=1e-4,
+                                   err_msg=f'Cell {n + 1} was not fed the outlet of cell {n}')
+
+
+def test_chain_converges_to_lagrangian_for_each_condition():
+    """
+    With several conditions in one run, the chain agrees with the Lagrangian method at each of them,
+    both at the residence time that the chain reports for its last cell, and a condition does not
+    depend on the one that was run before it.
+    """
+    def run_chain(temperatures):
+        adapter = _make_pfr()
+        _set_conditions(adapter, temperatures, adapter.conditions[0].reaction_time.value_si)
+        with mock.patch.object(pfr_module, 'METHOD', 'chain'), \
+             mock.patch.object(pfr_module, 'N_CELLS', 200):
+            adapter.simulate()
+        assert len(adapter.all_data) == len(temperatures)
+        return adapter
+
+    temperatures = [1000.0, 1020.0]
+    chain = run_chain(temperatures)
+
+    for i, T in enumerate(temperatures):
+        assert chain.all_data[i][1][0].data[-1] == pytest.approx(T)
+        x_chain = _mole_fraction_profiles(chain, i)[-1]
+        lagrangian_time, x_lag = _lagrangian_outlet(T=T, time=chain.all_data[i][0].data[-1])
+        _print_outlets(chain, i, lagrangian_time, x_lag)
+        # The gas must react at this condition, else the inlet itself would pass.
+        assert any(abs(x_lag[chain.spc_identifier_lookup[label]] / x_in - 1) > 0.05
+                   for label, x_in in chain.conditions[i].mol_frac.items() if x_in > 0)
+        major = x_lag > 1e-6
+        np.testing.assert_allclose(x_chain[major], x_lag[major], rtol=0.05,
+                                   err_msg=f'Chain/Lagrangian mismatch at {T} K')
+
+    alone = run_chain(temperatures[1:])
+    np.testing.assert_allclose(chain.all_data[1][0].data, alone.all_data[0][0].data, rtol=1e-6)
+    np.testing.assert_allclose(_mole_fraction_profiles(chain, 1), _mole_fraction_profiles(alone),
+                               rtol=1e-6, atol=chain.atol)
 
 
 def test_chain_with_different_n_cells():
@@ -834,16 +985,3 @@ def test_pfr_nh3_chain():
     for i in range(n_cells):
         x_sum = sum(condition_data[2 + s].data[i] for s in range(adapter.num_ct_species))
         np.testing.assert_allclose(x_sum, 1.0, atol=1e-10)
-
-
-def teardown_module():
-    """Clean up test artifacts."""
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    if os.path.isdir(log_archive):
-        shutil.rmtree(log_archive, ignore_errors=True)
-    for f in [os.path.join(TEST_DIR, 't3.log')]:
-        if os.path.isfile(f):
-            os.remove(f)
-    for d in [PFR_TEST_DIR, PFR_NH3_CHAIN_DIR]:
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
