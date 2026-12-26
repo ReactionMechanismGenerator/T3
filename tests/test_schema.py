@@ -833,6 +833,19 @@ def test_rmg_reactors_schema():
         RMGSpecies(conditions_per_iteration=0)
 
 
+@pytest.mark.parametrize('volume', [[1, 10], [1]])
+def test_liquid_reactor_refuses_a_volume_range(volume):
+    """A volume range of a liquid reactor should be refused, all of its points would be the same RMG run"""
+    with pytest.raises(ValidationError, match='RMG takes the volume from the concentrations'):
+        RMGReactor(type='liquid batch constant T V', T=300, V=volume)
+
+
+def test_liquid_reactor_accepts_one_volume_or_none():
+    """A liquid reactor may have one volume, or none"""
+    assert RMGReactor(type='liquid batch constant T V', T=300, V=1).V == 1
+    assert RMGReactor(type='liquid batch constant T V', T=300).V is None
+
+
 def test_rmg_model_schema():
     """Test creating an instance of RMGModel"""
     rmg_model = RMGModel(core_tolerance=[0.05, 0.01],

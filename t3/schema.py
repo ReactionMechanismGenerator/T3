@@ -789,10 +789,13 @@ class RMGReactor(BaseModel):
     @classmethod
     def check_v(cls, value, info: ValidationInfo):
         """RMGReactor.V validator"""
+        reactor_type = info.data.get('type')
+        if reactor_type and 'liquid' in reactor_type and isinstance(value, list):
+            raise ValueError(f'A volume range cannot be specified for a liquid-phase reactor: RMG takes the volume '
+                             f'from the concentrations, so all points of the range would be the same run. Got: {value}.')
         if isinstance(value, list) and len(value) < 2:
             raise ValueError(f'When specifying the volume as a list, at least two values are required,\n'
                              f'got {len(value)} values: {value}.')
-        reactor_type = info.data.get('type')
         if reactor_type and 'liquid' in reactor_type and value is None:
             raise ValueError('The reactor volume must be specified for a liquid-phase reactor.')
         if reactor_type and 'gas' in reactor_type and value is not None:

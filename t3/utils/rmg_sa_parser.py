@@ -20,8 +20,10 @@ import re
 
 import numpy as np
 
-from t3.common import get_chem_to_rmg_rxn_index_map
 
+# Regex for the name of an SA file: sensitivity_{reactor_index}_SPC_{species_index}.csv
+# RMG uses the species index -1 for a species without an index.
+_FILE_NAME_RE = re.compile(r'sensitivity_(\d+)_SPC_(-?\d+)\.csv')
 
 # Regex for parsing SA column headers.
 # Matches: dln[ObsLabel(ID)]/dln[k123]  or  dln[ObsLabel(ID)]/dG[SpcLabel(ID)]
@@ -112,21 +114,39 @@ def parse_rmg_sa_csvs(solver_dir: str) -> dict:
                     ``sensitivity_*.csv`` files.
 
     Returns:
-        A raw dict with keys ``'time'``, ``'kinetics'``, ``'thermo'``
-        (flat format, not yet per-condition lists).  Kinetics keys are
-        RMG 1-based reaction indices (int).
+        A raw dict with the key ``'conditions'``: a list with one entry per
+        condition (reactor), in numeric order, each a dict with keys
+        ``'time'``, ``'kinetics'``, ``'thermo'``.  Kinetics keys are the
+        reaction numbers of the headers (int): the places of the reactions
+        in the Chemkin file, from 1.
+
+    Raises:
+        ValueError: If the condition of a sensitivity file cannot be told
+                    from its name.
     """
+    if not os.path.isdir(solver_dir):
+        return {'conditions': []}
+
+    paths_by_condition: dict[int, list[str]] = {}
+    for csv_file in sorted(os.listdir(solver_dir)):
+        if 'sensitivity' not in csv_file or not csv_file.endswith('.csv'):
+            continue
+        match = _FILE_NAME_RE.fullmatch(csv_file)
+        if match is None:
+            raise ValueError(f'Cannot tell the condition of the sensitivity file {csv_file} in {solver_dir}, '
+                             f'expected a name like sensitivity_<condition>_SPC_<species index>.csv')
+        paths_by_condition.setdefault(int(match.group(1)), []).append(os.path.join(solver_dir, csv_file))
+
+    return {'conditions': [_parse_condition_csvs(paths_by_condition[condition])
+                           for condition in sorted(paths_by_condition)]}
+
+
+def _parse_condition_csvs(csv_paths: list[str]) -> dict:
+    """Parse and merge the RMG SA CSV files of a single condition, one per observable."""
     result: dict[str, dict] = {'time': [], 'kinetics': {}, 'thermo': {}}
 
-    if not os.path.isdir(solver_dir):
-        return result
-
-    csv_files = sorted(f for f in os.listdir(solver_dir)
-                       if 'sensitivity' in f and f.endswith('.csv'))
-
     time_set = False
-    for csv_file in csv_files:
-        csv_path = os.path.join(solver_dir, csv_file)
+    for csv_path in csv_paths:
         time_data, kinetics, thermo = parse_rmg_sa_csv(csv_path)
 
         if not time_set and time_data:
@@ -148,9 +168,7 @@ def parse_rmg_sa_csvs(solver_dir: str) -> dict:
     return result
 
 
-def rmg_sa_csvs_to_sa_dict(solver_dir: str,
-                            chem_annotated_path: str | None = None,
-                            ) -> dict:
+def rmg_sa_csvs_to_sa_dict(solver_dir: str) -> dict:
     """Parse RMG SA CSVs and return a standardized per-condition sa_dict.
 
     This is the main entry point for converting RMG CSV output into the
@@ -160,34 +178,17 @@ def rmg_sa_csvs_to_sa_dict(solver_dir: str,
     Args:
         solver_dir: Path to the ``solver/`` directory containing
                     ``sensitivity_*.csv`` files.
-        chem_annotated_path: Optional path to ``chem_annotated.inp``.
-                             When provided, RMG reaction indices in the
-                             CSV headers are mapped to Chemkin indices.
 
     Returns:
         A dict with keys ``'time'``, ``'kinetics'``, ``'thermo'``,
-        each value being a list with one entry (single condition).
+        each value being a list with one entry per condition.  Kinetics
+        keys are the places of the reactions in the Chemkin file, from 1.
     """
-    raw = parse_rmg_sa_csvs(solver_dir)
-
-    # Optionally remap reaction indices from RMG numbering to Chemkin numbering
-    if chem_annotated_path and os.path.isfile(chem_annotated_path):
-        chem_to_rmg = get_chem_to_rmg_rxn_index_map(chem_annotated_path)
-        rmg_to_chem = {v: k for k, v in chem_to_rmg.items()}
-        remapped_kinetics: dict[str, dict[int, np.ndarray]] = {}
-        for obs, params in raw['kinetics'].items():
-            remapped_kinetics[obs] = {}
-            for rmg_idx, values in params.items():
-                chem_idx = rmg_to_chem.get(rmg_idx, rmg_idx)
-                remapped_kinetics[obs][chem_idx] = np.array(values)
-        kinetics = remapped_kinetics
-    else:
-        kinetics = {obs: {idx: np.array(v) for idx, v in params.items()}
-                    for obs, params in raw['kinetics'].items()}
-
-    thermo = {obs: {spc: np.array(v) for spc, v in params.items()}
-              for obs, params in raw['thermo'].items()}
-
-    time_data = np.array(raw['time'])
-
-    return {'time': [time_data], 'kinetics': [kinetics], 'thermo': [thermo]}
+    sa_dict: dict[str, list] = {'time': [], 'kinetics': [], 'thermo': []}
+    for condition in parse_rmg_sa_csvs(solver_dir)['conditions']:
+        sa_dict['time'].append(np.array(condition['time']))
+        sa_dict['kinetics'].append({obs: {number: np.array(v) for number, v in params.items()}
+                                    for obs, params in condition['kinetics'].items()})
+        sa_dict['thermo'].append({obs: {spc: np.array(v) for spc, v in params.items()}
+                                  for obs, params in condition['thermo'].items()})
+    return sa_dict
