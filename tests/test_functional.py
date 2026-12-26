@@ -17,6 +17,7 @@ from t3.chem import T3Species
 from t3.common import TEST_DATA_BASE_PATH
 from t3.runners.rmg_runner import backup_rmg_files
 from t3.utils.dependencies import check_dependencies
+from t3.utils.rmg_shim import parse_rmg_library
 
 
 def test_no_t3_no_qm():
@@ -93,9 +94,44 @@ def test_computing_thermo():
                      ]:
         assert expected in log_text, f"Expected '{expected}' not found in t3.log"
 
-    # Check species convergence line (key number depends on global counter, so use regex)
-    assert re.search(r'\d+: s\d+_C3H7 "C\[CH\]C" \(status: Converged\)', log_text), \
-        "Expected a converged 2-propyl species line in t3.log"
+    # Check species status line (key number depends on global counter, so use regex).
+    match = re.search(r'\d+: (s\d+_C3H7) "C\[CH\]C" \(status: (\w+)\)', log_text)
+    assert match is not None, "Expected a 2-propyl species line in t3.log"
+    label, status = match.groups()
+
+    # What ARC does with this species depends on its version: it leaves the species out of its thermo library,
+    # writes an entry and marks it, or writes an entry without a mark. The status must agree with ARC's own files.
+    arc_output_directory = os.path.join(functional_test_directory, 'iteration_1', 'ARC', 'output')
+    library_path = os.path.join(arc_output_directory, 'RMG libraries', 'thermo', 'functional_2_thermo.py')
+    entry_labels = list()
+    if os.path.isfile(library_path):
+        with open(library_path, 'r') as f:
+            entry_labels = [entry.label for entry in parse_rmg_library(f.read()).entries]
+    output_path = os.path.join(arc_output_directory, 'output.yml')
+    records = read_yaml_file(path=output_path)['species'] if os.path.isfile(output_path) else list()
+    record = next((record for record in records if record['label'] == label), dict())
+    is_marked = record.get('aec_method_mismatch') is not None \
+        or record.get('conformer_verified') is False \
+        or bool(record.get('conformer_change_pending'))
+    if label not in entry_labels:
+        branch, expected_status = 'left out', 'Skipped'
+        expected_warning = rf'The thermo of species {label} is not refined: ARC left it out .+ \((.+)\)\.'
+    elif is_marked:
+        branch, expected_status = 'marked', 'Skipped'
+        expected_warning = rf'The thermo of species {label} is not counted as refined: ARC marked it .+ \((.+)\)\.'
+    else:
+        branch, expected_status, expected_warning = 'refined', 'Converged', None
+    warnings = [line for line in log_text.splitlines() if f'The thermo of species {label} is not' in line]
+    print(f'ARC and the thermo of {label}: {branch}; T3 status: {status}; warnings: {warnings}')
+    assert status == expected_status
+    if expected_warning is None:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        warning_match = re.search(expected_warning, warnings[0])
+        assert warning_match is not None
+        assert not is_marked or warning_match.group(1) != 'cause unknown'
+
     # 1-propyl enters the first five species of the thermo SA only at a pressure far below the declared 1 bar.
     assert not re.search(r'\d+: \S+ "\[CH2\]CC" \(status: ', log_text), \
         "Unexpected 1-propyl species line in t3.log"

@@ -1,12 +1,18 @@
 """
-Read ARC's per-species detail file (``<ARC project>/output/status.yml``) for the failure report.
+Read what ARC recorded about each species: why it failed (``<ARC project>/output/status.yml``), and
+whether its thermo may be relied on (``<ARC project>/output/output.yml``).
 
-This is a reporting path only: nothing here may raise or influence the T3 workflow.
+The failure causes are for reporting only. The thermo marks also decide whether T3 counts a species
+as refined. Nothing here may raise.
 """
 
 import os
 
 import yaml
+
+
+# The fields of a species record in ARC's output.yml that can mark its thermo as not reliable.
+THERMO_MARK_FIELDS = ('aec_method_mismatch', 'conformer_verified', 'conformer_change_pending')
 
 
 def read_arc_failure_causes(path: str,
@@ -78,3 +84,111 @@ def _describe_entry(label: str,
     if unreadable:
         return f'cause unavailable: {" and ".join(unreadable)} not readable in ARC status file'
     return 'ARC recorded no incomplete job type and no error'
+
+
+def read_arc_thermo_marks(path: str) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """
+    Read which species ARC marked as having a thermo that is not reliable, and why.
+
+    The function never raises. A file or a field that cannot be read is no mark; the returned text
+    names it. ARC versions that do not write these fields at all are thus supported.
+
+    Args:
+        path (str): The path to ARC's ``output/output.yml``.
+
+    Returns:
+        tuple[dict[str, str], dict[str, str], str | None]:
+            - The marks: the causes, joined by ``'; '``, per label of a marked species.
+            - The cause per label of a species for which ARC's thermo step failed.
+            - One line that says what could not be read, ``None`` if everything was read.
+    """
+    marks, thermo_failures = dict(), dict()
+    if not os.path.isfile(path):
+        return marks, thermo_failures, _describe_unread_marks(f'the file {path} was not found')
+    try:
+        with open(path, 'r') as f:
+            content = yaml.safe_load(f)
+    except Exception as e:
+        return marks, thermo_failures, _describe_unread_marks(f'could not parse {path} ({type(e).__name__})')
+    records = content.get('species') if isinstance(content, dict) else None
+    if not isinstance(records, list):
+        return marks, thermo_failures, _describe_unread_marks(f'{path} has no list of species')
+
+    missing_fields, malformed_records = set(), 0
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get('label'), str):
+            malformed_records += 1
+            continue
+        missing_fields.update(field for field in THERMO_MARK_FIELDS if field not in record)
+        causes = _describe_thermo_marks(record)
+        if causes:
+            marks[record['label']] = '; '.join(causes)
+        failure = record.get('statmech_failure')
+        if isinstance(failure, dict) and failure.get('step') == 'thermo':
+            thermo_failures[record['label']] = _join_cause('ARC computed no thermo', failure.get('cause'))
+
+    unread = list()
+    if missing_fields:
+        unread.append(f'species records in {path} lack '
+                      f'{", ".join(field for field in THERMO_MARK_FIELDS if field in missing_fields)}')
+    if malformed_records:
+        unread.append(f'{malformed_records} species record(s) in {path} have no label or are not a mapping')
+    return marks, thermo_failures, _describe_unread_marks('; '.join(unread)) if unread else None
+
+
+def _describe_thermo_marks(record: dict) -> list[str]:
+    """
+    Describe each mark of one species record of ARC's ``output.yml``.
+
+    Args:
+        record (dict): The species record.
+
+    Returns:
+        list[str]: One cause per mark, empty if the record has no mark.
+    """
+    causes = list()
+    mismatch = record.get('aec_method_mismatch')
+    if mismatch is not None:
+        if isinstance(mismatch, dict) and 'sp_method' in mismatch and 'aec_method' in mismatch:
+            methods = f'{mismatch["sp_method"]} and {mismatch["aec_method"]}'
+        else:
+            methods = repr(mismatch)
+        causes.append(f'the energy and the atom energies are of two methods: {methods}')
+    if record.get('conformer_verified') is False:  # None means that nothing checked it, which is no mark.
+        causes.append(_join_cause('a lower conformer is known and was not reached',
+                                  record.get('conformer_verified_cause')))
+    pending = record.get('conformer_change_pending')
+    if isinstance(pending, (int, float)) and pending > 0:
+        causes.append('a lower conformer was found and never judged')
+    return causes
+
+
+def _join_cause(description: str,
+                cause: object,
+                ) -> str:
+    """
+    Add the cause that ARC recorded, if any, to a description, on one line.
+
+    Args:
+        description (str): What happened.
+        cause (object): The recorded cause; an empty one or ``None`` is left out.
+
+    Returns:
+        str: The description with the cause.
+    """
+    cause = ' '.join(str(cause).split()) if cause is not None else ''
+    return f'{description}: {cause}' if cause else description
+
+
+def _describe_unread_marks(reason: str) -> str:
+    """
+    Get the line that T3 logs when it could not read all of ARC's thermo marks.
+
+    Args:
+        reason (str): What is missing.
+
+    Returns:
+        str: The line.
+    """
+    return f"Could not read all of ARC's marks on the thermo of species: {reason}. " \
+           f"What is missing counts as no mark, T3 then goes by ARC's thermo library only."

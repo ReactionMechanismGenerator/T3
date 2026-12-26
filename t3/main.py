@@ -125,9 +125,9 @@ from t3.runners.rmg_runner import (RMG_NO_WALLTIME,
 from t3.schema import InputBase, T3Options
 from t3.simulate.factory import simulate_factory
 from t3.utils.fix_cantera import fix_cantera
-from t3.utils.arc_status import read_arc_failure_causes
+from t3.utils.arc_status import read_arc_failure_causes, read_arc_thermo_marks
 from t3.utils.flux import generate_flux
-from t3.utils.libraries import append_to_rmg_libraries
+from t3.utils.libraries import append_to_rmg_libraries, find_covering_entries
 from t3.utils.writer import write_pdep_network_file, write_rmg_input_file
 from t3.utils.cantera_parser import load_cantera_yaml_file
 from t3.utils.uncertainty import is_this_reaction_uncertain
@@ -139,7 +139,8 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # it is recoverable, silently trusting a stale marker is not. Redoing is safe only because EVERY
 # step of process_arc_run() is individually idempotent, each for its own reason, not because of any
 # single guard: the capture is protected by the authoritative-capture check, the hybrid write is a
-# deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, and the RMG
+# deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, the check of
+# ARC's thermo marks and library reads files that stay and gives the same states, and the RMG
 # library append skips entries whose label is already in the destination (see
 # t3.utils.libraries.append_to_rmg_library, and the idempotency tests in
 # tests/test_utils/test_libraries.py). Bumping this version is only safe while that stays true of
@@ -159,6 +160,11 @@ ARC_FINALIZATION_MARKER_VERSION = 2
 # version -- older or newer -- fails the check and finalization is redone rather than skipped. The
 # closing parenthesis keeps the match exact: 'v2)' can never prefix-match a hypothetical 'v20)'.
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
+
+# The states of a species that T3 is done with: it is not computed again and asks for no further iteration.
+SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED)
+# The thermo methods that are estimates, for which T3 asks ARC to compute the thermo of a species.
+ESTIMATED_THERMO_METHODS = (ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML)
 
 
 class RMGRunStatus(NamedTuple):
@@ -1240,8 +1246,7 @@ class T3:
             for spc_ in arc_kwargs['species']:
                 spc = T3Species(species_dict=spc_) if isinstance(spc_, dict) else spc_
                 key = self.get_species_key(species=spc)
-                if key is not None \
-                        and all('no need to compute thermo' in reason for reason in self.species[key].reasons):
+                if key is not None and self._reasons_switch_thermo_off(self.species[key]):
                     spc.compute_thermo = False
                 species.append(spc)
             arc_kwargs['species'] = species
@@ -1278,10 +1283,65 @@ class T3:
                                          labels=[self.species[key].qm_label for key in species_keys])
         return {key: causes[self.species[key].qm_label] for key in species_keys}
 
+    @staticmethod
+    def _reasons_switch_thermo_off(species: T3Species) -> bool:
+        """
+        Whether the reasons for computing a species all say that its thermo is not needed.
+
+        Args:
+            species (T3Species): The species.
+
+        Returns:
+            bool: Whether ARC should not compute the thermo of this species.
+        """
+        return all('no need to compute thermo' in reason for reason in species.reasons)
+
+    def _judge_computed_thermo(self,
+                               arc_labels: dict[int, str],
+                               ) -> set[str]:
+        """
+        Set the status of species to ``T3Status.SKIPPED``, with a warning, if T3 asked for their thermo and ARC
+        left them out of its thermo library or marked their entry as not reliable. ARC reports success for these.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
+
+        Returns:
+            set[str]: The labels that ARC marked. Their entries must not reach the shared thermo library.
+        """
+        marks, thermo_failures, unread = read_arc_thermo_marks(
+            path=os.path.join(self.paths['ARC'], 'output', 'output.yml'))
+        judged = {key: label for key, label in arc_labels.items()
+                  if self.species[key].thermo_method in ESTIMATED_THERMO_METHODS
+                  and not self._reasons_switch_thermo_off(self.species[key])}
+        if judged:
+            if unread is not None:
+                self.logger.info(unread)
+            covering_entries = find_covering_entries(library_path=self.paths['ARC thermo lib'],
+                                                     molecules={label: self.species[key].mol
+                                                                for key, label in judged.items()},
+                                                     logger=self.logger)
+            for key, label in judged.items():
+                species, entry_label = self.species[key], covering_entries[label]
+                if entry_label is None:
+                    cause = '; '.join(causes[label] for causes in (marks, thermo_failures) if label in causes)
+                    self.logger.warning(f'The thermo of species {species.qm_label} is not refined: ARC left it out of '
+                                        f'its thermo library ({cause or "cause unknown"}). '
+                                        f'RMG will use its own estimate.')
+                elif entry_label in marks:
+                    self.logger.warning(f'The thermo of species {species.qm_label} is not counted as refined: ARC '
+                                        f'marked it in its thermo library ({marks[entry_label]}). It is kept in this '
+                                        f"project's library only, not in the shared library.")
+                else:
+                    continue
+                species.t3_status = T3Status.SKIPPED
+        return set(marks)
+
     def process_arc_run(self):
         """
         Process an ARC run.
         Sets the self.species[<key>]['converged'] and the self.rxns[<key>]['converged'] parameters.
+        A species whose thermo ARC left out of its library, or marked as not reliable, is not counted as converged.
 
         Todo:
             - Check for non-physical species in unconverged species.
@@ -1316,6 +1376,7 @@ class T3:
 
         unconverged_spc_keys, converged_spc_keys = list(), list()
         unconverged_rxn_keys, converged_rxn_keys = list(), list()
+        arc_labels = dict()
         if os.path.isfile(self.paths['ARC info']):
             content = read_yaml_file(path=self.paths['ARC info'])
             for species in content['species']:
@@ -1323,6 +1384,7 @@ class T3:
                 if key is not None:
                     if species['success']:
                         converged_spc_keys.append(key)
+                        arc_labels[key] = species['label']
                         self.species[key].t3_status = T3Status.CONVERGED
                     else:
                         unconverged_spc_keys.append(key)
@@ -1347,12 +1409,14 @@ class T3:
             iteration=self.iteration,
             species_causes=self._get_unconverged_species_causes(unconverged_spc_keys),
         )
+        marked_labels = self._judge_computed_thermo(arc_labels)
         if len(converged_spc_keys) or len(converged_rxn_keys):
             # we calculated something, add to thermo/kinetic library
             append_to_rmg_libraries(library_name=self.t3['options']['library_name'],
                                     shared_library_name=self.t3['options']['shared_library_name'],
                                     paths=self.paths,
-                                    logger=self.logger)
+                                    logger=self.logger,
+                                    not_shared=marked_labels)
 
         # clear the calculated objects from self.qm:
         self.qm['species'], self.qm['reactions'] = list(), list()
@@ -2167,7 +2231,7 @@ class T3:
         reaction_keys = list(set([key for key in reaction_keys if key is not None]))
 
         additional_calcs_required = bool(len(species_keys)) or bool(len(reaction_keys)) \
-            or any(spc.t3_status != T3Status.CONVERGED for spc in self.species.values())
+            or any(spc.t3_status not in SETTLED_SPECIES_STATUSES for spc in self.species.values())
 
         self.logger.info(f'Additional calculations required: {additional_calcs_required}\n')
         if len(species_keys):
@@ -3363,8 +3427,8 @@ class T3:
         """
         if species is None:
             return False
-        if species.t3_status != T3Status.CONVERGED \
-                and species.thermo_method in [ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML]:
+        if species.t3_status not in SETTLED_SPECIES_STATUSES \
+                and species.thermo_method in ESTIMATED_THERMO_METHODS:
             return True
         return False
 
