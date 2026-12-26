@@ -13,6 +13,7 @@ import math
 import cantera as ct
 import numpy as np
 from abc import abstractmethod
+from collections.abc import Iterator
 
 from t3.common import (convert_termination_time_to_seconds, get_observable_label_from_header,
                        get_parameter_from_header, remove_numeric_parentheses)
@@ -343,9 +344,22 @@ class CanteraBase(SimulateAdapter):
             self.cantera_simulation.atol_sensitivity = self.sa_atol
             self.cantera_simulation.rtol_sensitivity = self.sa_rtol
 
+    def integrate(self, condition) -> Iterator[None]:
+        """
+        Integrate the reactor network of one condition: a generator that yields at each sample to store.
+        A subclass overrides it to end by another rule than the reaction time.
+
+        Args:
+            condition: A Cantera condition object.
+        """
+        while self.cantera_simulation.time < condition.reaction_time.value_si:
+            self.cantera_simulation.step()
+            yield
+
     def simulate(self):
         """
         Simulate the mechanism and store all results to the all_data attribute.
+        If one condition ends with an error, ``all_data`` is empty.
         """
         if self.sensitive_species:
             self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}...')
@@ -355,6 +369,7 @@ class CanteraBase(SimulateAdapter):
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
         self.all_data = list()
+        all_data = list()
 
         for condition in self.conditions:
             # Set Cantera simulation conditions
@@ -369,11 +384,7 @@ class CanteraBase(SimulateAdapter):
             kinetic_sensitivity_data = []
             thermo_sensitivity_data = []
 
-            # Begin integration
-            while self.cantera_simulation.time < condition.reaction_time.value_si:
-
-                # Advance the state of the reactor network in time
-                self.cantera_simulation.step()
+            for _ in self.integrate(condition):
                 times.append(self.cantera_simulation.time)
                 temperature.append(self.cantera_reactor.T)
                 pressure.append(self.cantera_reactor.thermo.P)
@@ -480,7 +491,8 @@ class CanteraBase(SimulateAdapter):
                     )
                     thermodynamic_sensitivity_data.append(thermo_sensitivity_generic_data)
 
-            self.all_data.append((time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data))
+            all_data.append((time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data))
+        self.all_data = all_data
 
     def get_sa_coefficients(self):
         """

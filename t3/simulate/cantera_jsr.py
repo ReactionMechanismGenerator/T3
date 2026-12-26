@@ -10,11 +10,17 @@ the reactor contents are perfectly mixed at the same T and P, and the residence
 time tau (set from the reactor's ``termination_time``) determines the mass flow
 rate via ``mdot = m_reactor / tau``.
 
-The reactor is approached transiently from the inlet state and integrated
-forward in time over tau, recording the trajectory at every solver step.
+The reactor is integrated forward in time from the inlet state until it is at
+its steady state: in one whole residence time no mole fraction above 1e-9 moved
+by more than 1e-6 of it (:func:`t3.utils.cantera_network.steady_state_samples`).
+It usually takes 5 to 20 residence times.  The trajectory is recorded at every
+solver step.  A reactor without a steady state after 100 residence times, e.g.
+one that oscillates, is an error.
+
 Sensitivity analysis is supported and uses the standard ``CanteraBase``
 machinery (the JSR is an ``IdealGasReactor`` with the energy equation off,
-so the SA mass-fraction-to-mole-fraction correction applies unchanged).
+so the SA mass-fraction-to-mole-fraction correction applies unchanged).  The
+coefficients are those of the steady state, not of the way to it.
 
 Inspiration for the flow-network construction comes from
 ``set_jsr`` / ``run_jsr`` in ``t3/utils/flux.py`` (used for flux-based species
@@ -26,6 +32,7 @@ import cantera as ct
 
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
+from t3.utils.cantera_network import steady_state_samples
 
 
 # ---------------------------------------------------------------------------
@@ -49,9 +56,10 @@ class CanteraJSR(CanteraBase):
 
         mdot = m_reactor(0) / tau
 
-    The base-class :meth:`simulate` time loop integrates from t = 0 to tau,
-    capturing the transient approach to steady state and (optionally) the
-    sensitivity coefficients at every time point.
+    :meth:`integrate` goes from t = 0 to the steady state, which it finds at a
+    whole number of residence times, or raises an error after 100 of them.
+    ``all_data`` holds the transient approach to the steady state, and
+    :meth:`get_sa_coefficients` gives the coefficients of its last sample only.
 
     The reactor volume is controlled by the module-level :data:`VOLUME` constant.
     Because ``mdot`` is computed from the reactor mass, the steady-state
@@ -149,15 +157,43 @@ class CanteraJSR(CanteraBase):
 
     def simulate(self):
         """
-        Run the JSR transient simulation.
+        Run the JSR to its steady state at each condition.
 
         Resets the residence-time iterator and delegates to the base-class
         :meth:`CanteraBase.simulate` for the per-condition time loop and SA
         collection.  The base-class loop calls :meth:`reinitialize_simulation`
-        once per condition, which builds the JSR flow network described above.
+        once per condition, which builds the JSR flow network described above,
+        and then :meth:`integrate`.
+
+        Raises:
+            NoSteadyStateError: If a condition has no steady state after 100
+                residence times.  ``all_data`` is empty then.
         """
         self._reset_residence_time_iterator()
         super().simulate()
+
+    def integrate(self, condition):
+        """Integrate one condition to its steady state, see :func:`steady_state_samples`."""
+        yield from steady_state_samples(network=self.cantera_simulation,
+                                        phase=self.cantera_reactor.thermo,
+                                        residence_time=condition.reaction_time.value_si,
+                                        logger=self.logger)
+
+    def get_sa_coefficients(self):
+        """
+        Obtain the SA coefficients of the steady state.
+
+        Returns:
+            dict: As in :meth:`CanteraBase.get_sa_coefficients`, with the last sample alone: one time, and arrays of one
+                coefficient.  The largest coefficient over the whole run would be one of the start-up.
+        """
+        sa_dict = super().get_sa_coefficients()
+        sa_dict['time'] = [times[-1:] for times in sa_dict['time']]
+        for section in ('kinetics', 'thermo'):
+            sa_dict[section] = [{observable: {parameter: values[-1:] for parameter, values in coefficients.items()}
+                                 for observable, coefficients in condition_data.items()}
+                                for condition_data in sa_dict[section]]
+        return sa_dict
 
     def find_equilibrium(self, constrained_state_vars):
         """

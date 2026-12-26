@@ -118,8 +118,9 @@ def test_jsr_physics_and_profiles(hocho_simulation_data):
     assert almost_equal(profiles[keys[2]]['P'], 1.0e5, places=2)
     assert profiles[keys[0]]['T'] == 1000.0
     assert isinstance(profiles[keys[1]]['X'], dict)
-    assert almost_equal(profiles[keys[1]]['X']['CO(8)'], 7.53994e-6)
-    assert almost_equal(profiles[keys[1]]['X']['HOCHO(1)'], 0.99998358)
+    # The steady state, from Cantera alone.
+    assert almost_equal(profiles[keys[1]]['X']['CO(8)'], 0.0662054, places=6)
+    assert almost_equal(profiles[keys[1]]['X']['HOCHO(1)'], 0.7587960, places=6)
     assert len(profiles[keys[1]]['X']) == 152
     assert len(profiles[keys[1]]['ROPs']) == 152
     assert len(profiles[keys[1]]['ROPs']['H(3)']) == 842
@@ -527,10 +528,11 @@ def test_get_flux_graph(hocho_simulation_data):
             assert nodes_to_explore == {'H2(4)', '2 H3N2(6)', 'ammonia(9)', 'H(3)', 'H2N2(7)', '2 NH2(5)',
                                         'HN2(10)', 'N2(2)', 'NH2(5)', 'H3N2(6)'}
             assert almost_equal(min_rop, 5.14e-14, ratio=100)
-            assert almost_equal(max_rop, 20.3659, places=3)
-            assert list(flux_graph.keys()) == ['H4N2(1)', 'NH2(5)', 'HN2(10)', 'H(3)', 'H2N2(7)', 'H2(4)', 'ammonia(9)', 'H3N2(6)']
+            assert almost_equal(max_rop, 0.2197975, places=6)  # The steady state, from Cantera alone.
+            assert list(flux_graph.keys()) == ['H4N2(1)', 'NH2(5)', 'HN2(10)', 'N2(2)', 'H(3)', 'H2N2(7)', 'H2(4)', 'ammonia(9)',
+                                               'H3N2(6)']
             assert flux_graph['H4N2(1)']['H4N2(1) + NH2(5) <=> H3N2(6) + ammonia(9)'][0] == ['H3N2(6)', 'ammonia(9)']
-            assert almost_equal(flux_graph['H4N2(1)']['H4N2(1) + NH2(5) <=> H3N2(6) + ammonia(9)'][1], -1.0)
+            assert almost_equal(flux_graph['H4N2(1)']['H4N2(1) + NH2(5) <=> H3N2(6) + ammonia(9)'][1], -0.5039058, places=6)
         all_rop_values = list()
         for rxn_dict in flux_graph.values():
             for rxn, value in rxn_dict.items():

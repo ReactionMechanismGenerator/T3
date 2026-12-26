@@ -186,13 +186,11 @@ def test_time_starts_above_zero():
 
 
 def test_time_reaches_residence_time():
-    """The integration loop runs until the network time reaches the residence time."""
+    """The integration loop runs over the residence time, on to the steady state."""
     adapter = _make_jsr()
     residence_time = adapter.conditions[0].reaction_time.value_si
     adapter.simulate()
     times = adapter.all_data[0][0].data
-    # The base-class loop terminates when sim.time >= reaction_time, so the
-    # final recorded time must be at or beyond the residence time.
     assert times[-1] >= residence_time
 
 
@@ -535,11 +533,8 @@ def test_jsr_long_residence_time_approaches_batch_final_state():
                    for s in range(batch.num_ct_species)}
 
     # JSR at the same conditions, with the residence time = batch reaction time.
-    # simulate() integrates only to t = tau, so advance the network to steady state.
     jsr = _make_jsr()
     jsr.simulate()
-    tau = jsr.conditions[0].reaction_time.value_si
-    jsr.cantera_simulation.advance(20 * tau)
     jsr_final = dict(zip(jsr.model.species_names, jsr.cantera_reactor.thermo.X))
 
     compared = [spc for spc in batch_final if batch_final[spc] > 1e-3]
@@ -575,7 +570,7 @@ def test_jsr_nh3_with_sa():
     assert sa_dict is not None
     assert 'H(24)' in sa_dict['kinetics'][0]
     assert 'NH2(6)' in sa_dict['kinetics'][0]
-    assert len(sa_dict['time'][0]) > 5
+    assert len(sa_dict['time'][0]) == 1  # the steady state
     # Each kinetics observable has at least one reaction with non-trivial coefficient
     for obs in ['H(24)', 'NH2(6)']:
         params = sa_dict['kinetics'][0][obs]

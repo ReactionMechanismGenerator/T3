@@ -12,6 +12,7 @@ import pydot
 
 from arc.molecule.draw import MoleculeDrawer
 
+from t3.utils.cantera_network import steady_state_samples
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.libraries import load_rmg_species_dictionary_file
 
@@ -376,7 +377,6 @@ def set_jsr(gas: ct.Solution,
         downstream=stirred_reactor,
         mdot=stirred_reactor.mass / time,
     )
-    mfc.mass_flow_coeff = 1.0
     pr = ct.PressureController(
         upstream=stirred_reactor,
         downstream=exhaust,
@@ -544,11 +544,11 @@ def run_jsr(gas: ct.Solution,
             V: float = 100,
             a_tol: float = 1e-16,
             r_tol: float = 1e-10,
-            tau_tolerance: float = 0.005,
             ) -> dict[float, dict]:
     """
-    Run a JSR reactor with constant pressure, constant temperature, and constant volume.
-    This will address stiff equations in which small time steps are required.
+    Run a JSR with constant pressure, constant temperature, and constant volume to its steady state, once per residence time.
+    The steady state is the one of the JSR simulate adapter, see :func:`steady_state_samples`: in one whole residence time no
+    mole fraction above 1e-9 moved by more than 1e-6 of it. The start-up is not in the profiles.
 
     Args:
         gas (ct.Solution): The cantera Solution object.
@@ -559,41 +559,28 @@ def run_jsr(gas: ct.Solution,
         V (float, optional): The reactor volume in cm^3.
         a_tol (float, optional): The absolute tolerance for the simulation.
         r_tol (float, optional): The relative tolerance for the simulation.
-        tau_tolerance (float, optional): Cantera will solve JSR equations with step()
-                                         till tau * tolerance time, after that, it will 
-                                         solve them by advance(t_i).
 
     Returns:
-        dict: The T, P, X, and ROP profiles (values) at a specific time.
+        dict: The T, P, X, and ROP values at the steady state (values) of each residence time (keys).
+
+    Raises:
+        NoSteadyStateError: If the reactor has no steady state after 100 residence times.
     """
-    num_steps = 500
     profiles = dict()
     stoichiometry = get_rxn_stoichiometry(gas)
     for tau in times:
-        t = 0
-        dt = tau / num_steps
-        time_steps_array = np.arange(t, tau + dt, dt)  # the last number is tau
         network, reactor = set_jsr(gas=gas, time=tau, composition=composition, T=T, P=P, V=V, a_tol=a_tol, r_tol=r_tol)
-        while t <= tau * tau_tolerance:
-            network.step()
-            t = network.time
-        t = network.time
-        t, t_step_index = closest_bigger_number(time_steps_array, t)
-        while t_step_index < len(time_steps_array) - 1:  # till t =tau
-            rops = {spc.name: dict() for spc in gas.species()}
-            network.advance(t)
-            t_step_index += 1
-            t = time_steps_array[t_step_index]
-            cantera_reaction_rops = gas.net_rates_of_progress
-            for spc in gas.species():
-                for i, rxn in enumerate(gas.reactions()):
-                    if stoichiometry[spc.name][i]:
-                        if rxn.equation not in rops[spc.name].keys():
-                            rops[spc.name][rxn.equation] = 0
-                        rops[spc.name][rxn.equation] += cantera_reaction_rops[i] * stoichiometry[spc.name][i]
-            profile = {'P': gas.P, 'T': gas.T, 'X': {s.name: x for s, x in zip(gas.species(), gas.X)}, 'ROPs': rops}
-            if t == tau:
-                profiles[t] = profile
+        for _ in steady_state_samples(network=network, phase=gas, residence_time=tau):
+            pass
+        rops = {spc.name: dict() for spc in gas.species()}
+        cantera_reaction_rops = gas.net_rates_of_progress
+        for spc in gas.species():
+            for i, rxn in enumerate(gas.reactions()):
+                if stoichiometry[spc.name][i]:
+                    if rxn.equation not in rops[spc.name].keys():
+                        rops[spc.name][rxn.equation] = 0
+                    rops[spc.name][rxn.equation] += cantera_reaction_rops[i] * stoichiometry[spc.name][i]
+        profiles[tau] = {'P': gas.P, 'T': gas.T, 'X': {s.name: x for s, x in zip(gas.species(), gas.X)}, 'ROPs': rops}
     return profiles
 
 
