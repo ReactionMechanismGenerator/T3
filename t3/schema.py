@@ -15,7 +15,8 @@ from arc.common import read_yaml_file
 
 from t3.common import (DATA_BASE_PATH, METHOD_MAP, VALID_CHARS,
                        convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
-                       convert_volume_to_cubic_meters)
+                       convert_volume_to_cubic_meters, determine_concentrations_by_equivalence_ratios,
+                       format_mixture, format_mixtures_by_equivalence_ratio)
 from t3.simulate.factory import _registered_simulate_adapters
 
 
@@ -1144,6 +1145,40 @@ class RMG(BaseModel):
                 "(rmgpy/rmg/pdep.py:856-858, which asserts that at least one exists inside every "
                 "network update -- deep into the run, long after the input was accepted). Mark an "
                 "inert species (e.g. N2, Ar, He) with 'reactive: false', or remove the pdep section.")
+        return self
+
+    @model_validator(mode='after')
+    def check_mixture_has_amounts(self) -> RMG:
+        """
+        A mixture given by equivalence ratios also requires an amount for each species with a role.
+
+        The equivalence ratios set the mixtures of the ignition delay only. RMG, the sensitivity
+        adapters and the flux diagram read ``concentration``, which is 0 by default. Without this
+        check RMG silently gets a mixture with no oxidizer (or no diluent, or no fuel), and the
+        ignition delay is then computed on a model of another chemistry.
+        """
+        if not any(spc.role == SpeciesRoleEnum.fuel and spc.equivalence_ratios for spc in self.species):
+            return self
+        missing = [spc.label for spc in self.species if spc.role is not None and spc.concentration == 0]
+        if missing:
+            species = [spc.model_dump() for spc in self.species]
+            given = {spc.label: spc.concentration for spc in self.species if spc.concentration != 0}
+            try:
+                mixtures = determine_concentrations_by_equivalence_ratios(species)
+                advice = (f"The amounts of each equivalence ratio are:\n"
+                          f"{format_mixtures_by_equivalence_ratio(species, mixtures)}\n"
+                          f"RMG takes ONE mixture: pick one line, and write its amounts as the "
+                          f"'concentration' of each species.")
+            except Exception as e:  # The input is refused whatever the reason for having no amounts to suggest.
+                advice = (f"Write the 'concentration' of each species. T3 could not compute the amounts "
+                          f"of the equivalence ratios: {e}")
+            raise ValueError(
+                f"The mixture has species with a role but without an amount ('concentration' is 0): "
+                f"{', '.join(missing)}.\n"
+                f"T3 uses 'equivalence_ratios' for the ignition delay only. RMG, the sensitivity adapters and "
+                f"the flux diagram read 'concentration'.\n"
+                f"RMG would get this mixture: {format_mixture(given) or 'no species at all'}.\n"
+                f"{advice}")
         return self
 
     @model_validator(mode='after')
