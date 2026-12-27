@@ -245,6 +245,33 @@ def test_rates_and_trace_are_those_of_a_joined_file(tmp_path):
     assert np.array_equal(in_memory, of_file)
 
 
+def _time_of_rise(gas, T, P, X, rise):
+    """The time at which a constant-volume reactor is ``rise`` K over its start, interpolated between two solver samples."""
+    gas.TPX = T, P, X
+    network = ct.ReactorNet([ct.IdealGasReactor(gas, clone=False)])
+    network.rtol, network.atol = 1e-10, 1e-20
+    samples = [(0.0, T)]
+    while samples[-1][1] < T + rise:
+        assert samples[-1][0] < 10
+        samples.append((network.step(), gas.T))
+    times, temperatures = zip(*samples[-2:])
+    return float(np.interp(T + rise, temperatures, times))
+
+
+@pytest.mark.parametrize('T, P', [(1200.0, 1e6), (1600.0, 1e5)])
+def test_ignition_is_that_of_the_model_as_it_is(T, P):
+    """
+    The joining moves the ignition of stoichiometric methane in air by less than 1e-4 of its time, though the thermo has changed.
+    The level is a rise by 750 K, not the steepest rise, which is one of the solver's samples and moves by more than that.
+    """
+    plain, model = ct.Solution(CH4_MODEL), load_model(CH4_MODEL)
+    assert any(old.thermo.cp(old.thermo.coeffs[0] + 200) != new.thermo.cp(old.thermo.coeffs[0] + 200)
+               for old, new in zip(plain.species(), model.species()))
+    of_plain, of_joined = (_time_of_rise(gas, T, P, {'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': 7.52}, 750.0) for gas in (plain, model))
+    assert of_joined == pytest.approx(of_plain, rel=1e-4)
+    assert of_joined != of_plain
+
+
 def test_perturbed_model_is_joined_like_the_nominal_one(tmp_path):
     """The enthalpy shift of the brute-force sensitivity is in both halves, so it changes no jump: only h differs after the load."""
     nominal = load_model(NH3_MODEL)

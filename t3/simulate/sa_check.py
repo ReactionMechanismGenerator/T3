@@ -192,7 +192,7 @@ def _get_finite_differences(adapter: SimulateAdapter,
         with change:
             try:
                 mole_fractions.append(adapter.get_mole_fractions(condition, times))
-            except ct.CanteraError:  # E.g. at the temperature where the two polynomials of a species' thermo meet.
+            except ct.CanteraError:  # E.g. at a jump in a species' thermo that is over the limit of join_thermo().
                 return None
     with np.errstate(divide='ignore', invalid='ignore'):
         return (np.log(mole_fractions[0]) - np.log(mole_fractions[1])) / (2 * step)

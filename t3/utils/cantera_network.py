@@ -77,7 +77,7 @@ def check_solver_progress(times: list[float],
             the run crawls: see ``CRAWL_STEPS``.
     """
     if len(times) > STALL_STEPS and times[-1] - times[-1 - STALL_STEPS] < STALL_FRACTION * times[-1]:
-        # One known cause is a species whose thermo jumps at the temperature where its two polynomials meet.
+        # One known cause is a jump in a species' thermo that is over the limit of join_thermo().
         what = 'stands still'
         why = f'the last {STALL_STEPS} of them moved the time by less than {STALL_FRACTION:g} of it'
     elif end is not None and len(times) > CRAWL_STEPS and temperatures[-1] - temperatures[0] > CRAWL_MIN_RISE \

@@ -859,6 +859,63 @@ def test_forward_run_without_a_known_time(tmp_path, networks):
     assert _log_lines(t3, 'warning', '') == _log_lines(t3, 'info', 'steps after the ignition') == []
 
 
+class OneStallNetwork(REAL_NETWORK):
+    """A real network that, after ``stall_after`` steps, once moves the time by 1e-15 of it, and nothing else."""
+    def __init__(self, reactors):
+        super().__init__(reactors)
+        self.steps, self.stall_after = 0, None
+
+    def step(self):
+        if self.steps == self.stall_after:
+            self.stall_after = None
+            return self.time * (1 + 1e-15)
+        self.steps += 1
+        return super().step()
+
+
+def _run_forward_with_a_stall(tmp_path, stall_in=None, after=None):
+    """
+    As ``_run_forward`` for methane at 1600 K and 10 bar. The solver stands still once, in the first run (0, without
+    sensitivities) or in the second one (1, with them), after a number of steps. Returns the adapter, what the second run
+    returned, its network, and its point in the report.
+    """
+    made = list()
+
+    def make(reactors):
+        made.append(OneStallNetwork(reactors))
+        if len(made) - 1 == stall_in:
+            made[-1].stall_after = after
+        return made[-1]
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        _, adapter, _, result, run = _run_forward(tmp_path, made, CH4_MODEL, CH4_MIX, 1600, 10)
+    assert len(made) == 2 and run is made[1]
+    (point,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors'][0]['points']
+    return adapter, result, run, point
+
+
+def test_stall_after_the_steepest_rise_does_not_end_the_forward_run(tmp_path):
+    """
+    The solver stands still one sample after the steepest rise, where OH still rises: over that step it does not rise at all, but
+    the slope does not count, so the run goes on to the step at which it ends without the stall.
+    """
+    _, (idt, kinetics, thermo, plain), plain_run, _ = _run_forward_with_a_stall(tmp_path / 'plain')
+    assert plain_run.steps > plain.index + 3 and plain_run.time < 0.1
+    _, stalled, run, _ = _run_forward_with_a_stall(tmp_path / 'stalled', stall_in=1, after=plain.index + 2)
+    assert run.stall_after is None  # It did stand still.
+    assert (run.steps, run.time) == (plain_run.steps, plain_run.time)
+    assert stalled[:3] == (idt, kinetics, thermo) and stalled[3].index == plain.index
+
+
+@pytest.mark.parametrize('stall_in, passed_over', [(0, (2, 0)), (1, (0, 2))])
+def test_stalls_are_reported_for_the_run_that_had_them(tmp_path, stall_in, passed_over):
+    """A stall after 50 steps in the run without sensitivities, or in the one with them: the other one's record has none."""
+    adapter, result, _, point = _run_forward_with_a_stall(tmp_path, stall_in=stall_in, after=50)
+    (known,) = adapter.detections.values()
+    assert (known.passed_over, result[3].passed_over) == passed_over
+    assert point['refusal'] is None and point.get('samples_passed_over', 0) == passed_over[1]
+
+
 # ---------------------------------------------------------------------------
 # The last sample at the requested time
 # ---------------------------------------------------------------------------

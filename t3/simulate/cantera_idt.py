@@ -1137,7 +1137,8 @@ class CanteraIDT(SimulateAdapter):
         that time, its steepest rise so far lies there, and the slope of the watched series has fallen below
         :attr:`idt_sa_end_slope` of the steepest one. The known time is needed, since a cool flame gives a rise of its own
         before the ignition. The ignition sample is then the steepest rise of the same series, and the guards, which need
-        the rest of the trace, are not asked again: the point has passed them. A point that they refused is not run.
+        the rest of the trace, are not asked again: the point has passed them. A point that they refused is not run. The
+        samples at which the solver stood still are counted in this run, up to its end.
 
         Returns:
             (idt, kinetics_sa, thermo_sa, detection) where kinetics_sa and thermo_sa are dicts
@@ -1207,7 +1208,11 @@ class CanteraIDT(SimulateAdapter):
 
         radical = self._select_idt_radical(time_history)
         if ended:
-            detection = replace(known, index=int(rows.indices[series]))
+            # The guards were passed by the run without sensitivities, but the stalls are those of this run, up to its end.
+            trace = time_history.T if watches_temperature else time_history.X[:, watched_indices[series]]
+            passed_over, stall_was_steepest = _find_stalls(time_history.t, trace)
+            detection = replace(known, index=int(rows.indices[series]), passed_over=passed_over,
+                                stall_was_steepest=stall_was_steepest)
         else:
             detection = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
         if detection.index is None:
