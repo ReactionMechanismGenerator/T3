@@ -24,6 +24,10 @@ py_logger = logging.getLogger(__name__)
 THERMO_JUMP_FLOOR = 1e-10  # Up to here the two ranges meet already.
 THERMO_JUMP_LIMIT = 1e-2  # From here on the data of the species has a fault, which T3 does not hide.
 
+# A solver step under this part of the time is a stall, see slope_counts(). In the 2,000 traces of T3's ignition tests the
+# smallest step within five samples of an ignition is 4e-11 of its time.
+STALL_LIMIT = 1e-12
+
 # The criterion for the steady state of a stirred reactor, see steady_state_samples().
 STEADY_STATE_RTOL = 1e-6
 STEADY_STATE_MIN_MOLE_FRACTION = 1e-9
@@ -224,6 +228,37 @@ def load_model(path: str,
     if report:
         _report_joined_thermo(path, result, iteration_folder, logger)
     return model
+
+
+def slope_counts(time: float | np.ndarray,
+                 step_before: float | np.ndarray,
+                 step_after: float | np.ndarray,
+                 ) -> bool | np.ndarray:
+    """
+    Whether the slope at a sample counts in a search for the steepest rise, or the solver stood still there.
+
+    A solver that stands still, e.g. at a jump in the thermo, takes steps that are zero or next to it, and any rise over such a
+    step looks steeper than an ignition. So a slope counts if the smaller of the steps before and after its sample is above
+    zero and at least ``STALL_LIMIT`` times the time of the sample.
+
+    Args:
+        time (float | np.ndarray): The time of the sample.
+        step_before (float | np.ndarray): The time since the sample before it; infinite for the first sample.
+        step_after (float | np.ndarray): The time to the sample after it; infinite for the last sample.
+    """
+    smaller = np.minimum(np.abs(step_before), np.abs(step_after))
+    return (smaller > 0) & (smaller >= STALL_LIMIT * np.abs(time))
+
+
+def counting_samples(times: np.ndarray) -> np.ndarray:
+    """
+    For each sample of a trace, whether its slope counts, see :func:`slope_counts`.
+
+    Args:
+        times (np.ndarray): The sample times.
+    """
+    steps = np.diff(times)
+    return slope_counts(times, np.append(np.inf, steps), np.append(steps, np.inf))
 
 
 def step_within(network: ct.ReactorNet, end: float) -> None:

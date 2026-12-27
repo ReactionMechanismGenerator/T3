@@ -33,7 +33,7 @@ from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
 from t3.simulate.factory import register_simulate_adapter
-from t3.utils.cantera_network import check_solver_progress, load_model, no_thermo_report
+from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, no_thermo_report, slope_counts
 
 py_logger = logging.getLogger(__name__)
 
@@ -71,7 +71,7 @@ class Refusal(str, Enum):
     """
     Why the shared detection, :func:`find_idt_index`, reports no ignition for a trace.
 
-    One member per distinct clause. ``FEW_SAMPLES``, ``LATE_INDEX`` and ``BEFORE_1E_12_S`` serve every
+    One member per distinct clause. ``FEW_SAMPLES``, ``STALLED``, ``LATE_INDEX`` and ``BEFORE_1E_12_S`` serve every
     criterion, ``SMALL_RISE`` serves ``max_dTdt`` only, and the other members serve the radical criteria
     (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
     :func:`find_idt_index` checks them; a later clause may also hold.
@@ -83,6 +83,7 @@ class Refusal(str, Enum):
     SMALL_RISE = 'temperature rise under 50 K'
     NO_RADICAL_LABEL = 'no radical label'
     ALL_ZERO = 'all-zero trace'
+    STALLED = 'the solver stood still at every sample'
     LATE_INDEX = 'steepest rise in the last 10 samples'
     BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
     NO_GROWTH = 'peak under 100 times the first sample'
@@ -105,12 +106,18 @@ class Detection:
         watched (str | None): The species the criterion watched; ``None`` under ``max_dTdt``.
         peak (float | None): The watched species' peak mole fraction; ``None`` under ``max_dTdt`` and when the
             trace was refused before the species was read.
+        passed_over (int): The number of samples whose slope does not count because the solver stood still there
+            (:func:`t3.utils.cantera_network.slope_counts`).
+        stall_was_steepest (bool): One of them has a steeper rise of the watched quantity than every sample that
+            counts, so without the rule it would have been taken for the steepest rise.
     """
     index: int | None
     refusal: Refusal | None
     horizon_ended: bool
     watched: str | None
     peak: float | None
+    passed_over: int = 0
+    stall_was_steepest: bool = False
 
     def __post_init__(self):
         """Hold the record's one invariant: an index or a refusal, never both and never neither."""
@@ -352,6 +359,8 @@ class CanteraIDT(SimulateAdapter):
         """
         Return the content of ``idt_refused_points.yaml``: the number of points, of refused points, the limit in
         use, and per refused point its condition (T in K, P in bar, φ keyed as in the IDT dict) and its reason.
+        If the solver stood still at a sample of any point, refused or not, ``stalled_points`` lists each such point
+        with the number of its samples that were passed over; at a point that is not listed there was none.
 
         Args:
             detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
@@ -361,8 +370,13 @@ class CanteraIDT(SimulateAdapter):
                            'refusal': detection.refusal.value,
                            'horizon_ended': detection.horizon_ended}
                           for (r, phi, P, T), detection in detections.items() if detection.refusal is not None]
-        return {'points': len(detections), 'refused': len(refused_points),
-                'max_idt_refusal_fraction': self.max_idt_refusal_fraction, 'refused_points': refused_points}
+        content = {'points': len(detections), 'refused': len(refused_points),
+                   'max_idt_refusal_fraction': self.max_idt_refusal_fraction, 'refused_points': refused_points}
+        stalled_points = [{'reactor': r, 'T': T, 'P': P, 'phi': phi, **describe_stall(detection)}
+                          for (r, phi, P, T), detection in detections.items() if detection.passed_over]
+        if stalled_points:
+            content['stalled_points'] = stalled_points
+        return content
 
     def _check_refused_share(self, detections: dict[tuple, Detection], refused_points_path: str | None) -> None:
         """
@@ -1343,7 +1357,8 @@ class CanteraIDT(SimulateAdapter):
                 reactor_report['points'].append({'phi': key_phi, 'P': P, 'T': T, 'idt': idt,
                                                  'idt_species': detection.watched,
                                                  'refusal': None if detection.refusal is None else detection.refusal.value,
-                                                 'horizon_ended': detection.horizon_ended})
+                                                 'horizon_ended': detection.horizon_ended,
+                                                 **describe_stall(detection)})
                 if idt is None:
                     horizon = (f'; the trace ended while the mixture was still heating at max_idt = {self.max_idt:g} s, '
                                f'raise sensitivity.max_idt' if detection.horizon_ended else '')
@@ -1526,7 +1541,7 @@ class CanteraIDT(SimulateAdapter):
                 return False
             excess = float(np.interp(event, times, temperatures - reference_temperatures))
             return math.isfinite(excess) and excess > 1.0
-        peak = int(np.argmax(np.gradient(trace, times) if criterion_type in
+        peak = int(np.argmax(_counting_gradient(times, trace) if criterion_type in
                              ('d/dt max', 'd/dt max extrapolated') else trace))
         excess = float(temperatures[peak] - reference_temperatures[peak])
         return math.isfinite(excess) and excess > 1.0
@@ -1630,6 +1645,9 @@ class CanteraIDT(SimulateAdapter):
                     )
                     detection_times = time_history.t
                 trace, _ = self._experimental_target_trace(time_history, target)
+                passed_over, stall_was_steepest = _find_stalls(detection_times, trace)
+                if passed_over:
+                    comparison.update({'samples_passed_over': passed_over, 'stall_was_steepest': stall_was_steepest})
                 simulated_idt = compute_source_defined_idt(
                     detection_times,
                     trace,
@@ -1967,18 +1985,52 @@ def get_electron_count(species: ct.Species) -> int:
     return round(electrons - species.charge)
 
 
-def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int:
+def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int | None:
     """
     Return the index of the steepest rise of ``values`` over ``times``: the argmax of the forward difference
-    quotient, with a zero time step replaced by the smallest positive float.
+    quotient over the samples that count, or ``None`` if the solver stood still at every one
+    (:func:`t3.utils.cantera_network.slope_counts`).
 
     Args:
         times (np.ndarray): The sample times, at least two.
         values (np.ndarray): The sampled quantity, one value per time.
     """
-    dt = np.diff(times)
-    dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-    return int(np.argmax(np.diff(values) / dt))
+    counting = np.flatnonzero(counting_samples(times)[:-1])
+    if not len(counting):
+        return None
+    return int(counting[np.argmax(np.diff(values)[counting] / np.diff(times)[counting])])
+
+
+def _find_stalls(times: np.ndarray, values: np.ndarray) -> tuple[int, bool]:
+    """
+    Return the number of samples at which the solver stood still, and whether one of them has a steeper rise of ``values`` than
+    every sample that counts.
+
+    Args:
+        times (np.ndarray): The sample times, at least two.
+        values (np.ndarray): The sampled quantity, one value per time.
+    """
+    stalled = ~counting_samples(times)
+    if not stalled.any():
+        return 0, False
+    with np.errstate(divide='ignore', invalid='ignore'):
+        slopes = np.diff(values) / np.diff(times)
+    index = _steepest_rise_index(times, values)
+    steepest = 0 if index is None else slopes[index]
+    return int(np.count_nonzero(stalled)), bool(np.any(slopes[stalled[:-1]] > steepest))
+
+
+def _counting_gradient(times: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """
+    Return ``np.gradient`` of ``values`` over ``times``, and minus infinity at each sample at which the solver stood still.
+
+    Args:
+        times (np.ndarray): The sample times, at least two.
+        values (np.ndarray): The sampled quantity, one value per time.
+    """
+    with np.errstate(divide='ignore', invalid='ignore'):
+        slopes = np.gradient(values, times)
+    return np.where(counting_samples(times), slopes, -np.inf)
 
 
 class SteepestRiseRows:
@@ -1987,8 +2039,8 @@ class SteepestRiseRows:
     that the coefficients of every other sample can go.
 
     The steepest rise is the one of :func:`_steepest_rise_index`: the slope between samples ``i`` and ``i + 1`` belongs
-    to ``i``, the first maximum wins, a NaN wins over any number, and a zero time step counts as the smallest positive
-    float. There is no slope before the second sample; until then ``indices`` is 0 and ``rows`` is empty.
+    to ``i``, the first maximum wins, a NaN wins over any number, and a slope at which the solver stood still does not count.
+    Until there is a slope that counts, ``indices`` is 0 and ``rows`` is empty.
 
     Args:
         n_series (int): The number of series; with 0, nothing is kept.
@@ -2002,9 +2054,10 @@ class SteepestRiseRows:
         self.indices: np.ndarray = np.zeros(n_series, dtype=int)
         self.rows: dict[int, np.ndarray] = dict()
         self._slopes: np.ndarray | None = None  # The steepest slope of each series so far.
-        self._last_slopes: np.ndarray | None = None  # The slope of each series between the last two samples.
+        self._last_slopes: np.ndarray | None = None  # The last slope of each series that counts.
         # The last sample: its index, time, values and row.
         self._last: tuple[int, float, np.ndarray, np.ndarray] | None = None
+        self._last_step = np.inf  # The time between the last sample and the one before it.
 
     def update(self, time: float, values: np.ndarray, row: np.ndarray) -> None:
         """
@@ -2020,7 +2073,10 @@ class SteepestRiseRows:
             return
         last_index, last_time, last_values, last_row = self._last
         self._last = (last_index + 1, time, values, row)
-        slopes = (values - last_values) / ((time - last_time) or np.finfo(float).tiny)
+        last_step, self._last_step = self._last_step, time - last_time
+        if not slope_counts(last_time, last_step, self._last_step):
+            return
+        slopes = (values - last_values) / self._last_step
         self._last_slopes = slopes
         if self._slopes is None:
             self._slopes = slopes
@@ -2065,7 +2121,7 @@ def _is_late_index(index: int, n_samples: int) -> bool:
     The late-index rule: whether a steepest-rise index falls within the last 10 samples of a trace.
 
     Args:
-        index (int): The steepest-rise index, as :func:`_steepest_rise_index` returns it.
+        index (int): The steepest-rise index that :func:`_steepest_rise_index` found.
         n_samples (int): The number of samples in the trace.
     """
     return index > n_samples - 10
@@ -2089,13 +2145,13 @@ def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
         time_history (ct.SolutionArray): The trace, with a ``t`` extra column.
 
     Returns:
-        bool: False for a trace of fewer than two samples.
+        bool: False for a trace of fewer than two samples, and for one at whose every sample the solver stood still.
     """
     times, temperatures = time_history.t, time_history.T
     if len(times) < 2:
         return False
-    late = _is_late_index(_steepest_rise_index(times, temperatures), len(times))
-    return bool(late and temperatures[-1] > temperatures[0])
+    index = _steepest_rise_index(times, temperatures)
+    return bool(index is not None and _is_late_index(index, len(times)) and temperatures[-1] > temperatures[0])
 
 
 def find_idt_index(time_history: ct.SolutionArray,
@@ -2121,12 +2177,12 @@ def find_idt_index(time_history: ct.SolutionArray,
         in this order:
 
         - every criterion: fewer than two samples.
-        - ``max_dTdt``: the steepest rise falls within the last 10 samples (late index);
-          it falls before 1e-12 s; the temperature at that sample is under 50 K above
-          the initial one.
-        - radical criteria: no radical label; an all-zero trace; late index; before
-          1e-12 s; the peak is under 100 times the first sample (growth clause); the
-          peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor);
+        - ``max_dTdt``: the solver stood still at every sample; the steepest rise falls
+          within the last 10 samples (late index); it falls before 1e-12 s; the
+          temperature at that sample is under 50 K above the initial one.
+        - radical criteria: no radical label; an all-zero trace; the solver stood still
+          at every sample; late index; before 1e-12 s; the peak is under 100 times the
+          first sample (growth clause); the peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor);
           the trace ended while the mixture was still heating (``horizon_ended``). The
           last clause is physical and independent of the watched species: a completed
           ignition puts the steepest temperature rise at the ignition, not at the end of
@@ -2135,34 +2191,44 @@ def find_idt_index(time_history: ct.SolutionArray,
           ignition at 2.827 s).
 
         ``horizon_ended`` is computed on every trace of two or more samples, under every criterion.
+        The slopes at which the solver stood still are passed over, and the guards judge the steepest
+        of the others.
     """
     times = time_history.t
     watched = None if criterion == 'max_dTdt' else radical_label
     if len(times) < 2:
         return Detection(index=None, refusal=Refusal.FEW_SAMPLES, horizon_ended=False, watched=watched, peak=None)
     horizon_ended = trace_ended_heating(time_history)
+    passed_over, stall_was_steepest = _find_stalls(times, time_history.T)
 
     def refused(refusal: Refusal, peak: float | None = None) -> Detection:
-        return Detection(index=None, refusal=refusal, horizon_ended=horizon_ended, watched=watched, peak=peak)
+        return Detection(index=None, refusal=refusal, horizon_ended=horizon_ended, watched=watched, peak=peak,
+                         passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 
     if criterion == 'max_dTdt':
         T_data = time_history.T
         idt_index = _steepest_rise_index(times, T_data)
+        if idt_index is None:
+            return refused(Refusal.STALLED)
         if _is_late_index(idt_index, len(times)):
             return refused(Refusal.LATE_INDEX)
         if float(times[idt_index]) < 1e-12:
             return refused(Refusal.BEFORE_1E_12_S)
         if T_data[idt_index] - T_data[0] < 50:  # less than 50K rise → no real ignition
             return refused(Refusal.SMALL_RISE)
-        return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=None, peak=None)
+        return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=None, peak=None,
+                         passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 
     if radical_label is None:
         return refused(Refusal.NO_RADICAL_LABEL)
     concentration = np.asarray(time_history.X[:, time_history.species_index(radical_label)], dtype=np.float64)
     if all(c == 0 for c in concentration):
         return refused(Refusal.ALL_ZERO, peak=0.0)
+    passed_over, stall_was_steepest = _find_stalls(times, concentration)
     idt_index = _steepest_rise_index(times, concentration)
     peak = float(max(concentration))
+    if idt_index is None:
+        return refused(Refusal.STALLED, peak=peak)
     if _is_late_index(idt_index, len(times)):
         return refused(Refusal.LATE_INDEX, peak=peak)
     if float(times[idt_index]) < 1e-12:
@@ -2173,7 +2239,20 @@ def find_idt_index(time_history: ct.SolutionArray,
         return refused(Refusal.BELOW_RADICAL_FLOOR, peak=peak)
     if horizon_ended:
         return refused(Refusal.HORIZON_ENDED, peak=peak)
-    return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=watched, peak=peak)
+    return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=watched, peak=peak,
+                     passed_over=passed_over, stall_was_steepest=stall_was_steepest)
+
+
+def describe_stall(detection: Detection) -> dict:
+    """
+    Return what the record of a point says on the samples that were passed over; empty when there are none.
+
+    Args:
+        detection (Detection): The detection of the point.
+    """
+    if not detection.passed_over:
+        return dict()
+    return {'samples_passed_over': detection.passed_over, 'stall_was_steepest': detection.stall_was_steepest}
 
 
 def describe_refusal(detection: Detection) -> str:
@@ -2204,13 +2283,18 @@ def report_detection(detection: Detection, point: str, max_idt: float) -> None:
       refused it, and the advice to raise ``sensitivity.max_idt``;
     - otherwise, a trace refused by the radical floor, since a very dilute mixture can truly ignite below it.
 
-    Any other refusal logs one info line; an ignition logs nothing.
+    Any other refusal logs one info line; an ignition logs nothing. A point at which samples were passed over because the
+    solver stood still logs one more info line.
 
     Args:
         detection (Detection): The detection of one working point.
         point (str): The working point, for the message (``'T=800.0 K, P=10.0 bar, phi=1.0'``).
         max_idt (float): The integration horizon the trace was run to, seconds.
     """
+    if detection.passed_over:
+        steepest = ' One of them had the steepest rise of the trace.' if detection.stall_was_steepest else ''
+        py_logger.info(f'The solver stood still at {point}: {detection.passed_over} samples were passed over in the search '
+                       f'for the ignition.{steepest}')
     if detection.refusal is not None and detection.horizon_ended:
         clause = '' if detection.refusal is Refusal.HORIZON_ENDED else f'; {describe_refusal(detection)}'
         py_logger.warning(f'No ignition within max_idt = {max_idt:g} s at {point}: the trace ended while the '
@@ -2340,9 +2424,11 @@ def compute_source_defined_idt(times,
     maximum numerical slope intersects the pre-ignition baseline, defined as
     the target's initial value. Species target traces are mole fractions;
     pressure and temperature retain Cantera's native Pa and K units.
+    A slope at which the solver stood still does not count
+    (:func:`t3.utils.cantera_network.slope_counts`).
 
     Args:
-        times: Strictly increasing trace times in seconds.
+        times: Trace times in seconds, which never fall and are not all the same.
         values: Target values at the corresponding times.
         criterion_type: One of ``d/dt max``, ``max``, ``1/2 max``, or
             ``d/dt max extrapolated``.
@@ -2359,7 +2445,8 @@ def compute_source_defined_idt(times,
             or len(times_array) < 2
             or not np.all(np.isfinite(times_array))
             or not np.all(np.isfinite(values_array))
-            or np.any(np.diff(times_array) <= 0)):
+            or np.any(np.diff(times_array) < 0)
+            or times_array[0] == times_array[-1]):
         return None
 
     peak_index = int(np.argmax(values_array))
@@ -2382,9 +2469,9 @@ def compute_source_defined_idt(times,
         fraction = (threshold - values_array[lower]) / value_delta
         return float(times_array[lower] + fraction * (times_array[upper] - times_array[lower]))
 
-    slopes = np.gradient(values_array, times_array)
+    slopes = _counting_gradient(times_array, values_array)
     slope_index = int(np.argmax(slopes))
-    slope = float(slopes[slope_index])
+    slope = float(slopes[slope_index])  # Minus infinity if no slope counts.
     if not math.isfinite(slope) or slope <= 0:
         return None
     if criterion_type == 'd/dt max':
@@ -2410,6 +2497,7 @@ def source_defined_idt_is_resolved(times,
     a boundary peak's settled-tail check. A fixed sample count can cover only a
     fraction of a millisecond when solver steps cluster at the horizon, despite the
     trace still rising. Fixed-grid, history-free traces retain their existing behavior.
+    The end rate is read at the last samples at which the solver did not stand still.
     """
     criterion_type = getattr(criterion_type, 'value', criterion_type)
     target = getattr(target, 'value', target)
@@ -2433,15 +2521,21 @@ def source_defined_idt_is_resolved(times,
             trace_duration = float(times_array[-1] - times_array[0])
             if not math.isfinite(trace_duration) or trace_duration <= 0:
                 return False
-            slopes = np.gradient(values_array, times_array)
+            slopes = _counting_gradient(times_array, values_array)
+            slopes = slopes[slopes > -np.inf]
+            if not len(slopes):
+                return False
             tail_slope = float(np.max(np.abs(slopes[-tail_length:])))
             return (float(np.ptp(tail)) <= plateau_tolerance
                     and tail_slope * trace_duration <= plateau_tolerance)
         return peak_index < len(values_array) - 1 or float(np.ptp(tail)) <= plateau_tolerance
 
-    slopes = np.gradient(values_array, times_array)
+    slopes = _counting_gradient(times_array, values_array)
     slope_index = int(np.argmax(slopes))
     peak_slope = abs(float(slopes[slope_index]))
+    slopes = slopes[slopes > -np.inf]
+    if not len(slopes):
+        return False
     tail_slope = float(np.max(np.abs(slopes[-tail_length:])))
     return slope_index < len(values_array) - tail_length and tail_slope <= max(peak_slope * 0.1,
                                                                                 np.finfo(float).eps)

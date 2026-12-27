@@ -19,7 +19,7 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import check_solver_progress, load_model, step_within
+from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, step_within
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -581,11 +581,13 @@ class CanteraBase(SimulateAdapter):
     def get_idt_by_T(self):
         """
         Finds the ignition point by approximating dT/dt as a first order forward difference
-        and then finds the point of maximum slope.
+        and then finds the point of maximum slope. A slope at which the solver stood still does not count
+        (:func:`t3.utils.cantera_network.slope_counts`).
 
         Returns:
             idt_dict (dict): Dictionary whose keys are 'idt' and 'idt_index' and whose values are lists of
-                             the ignition delay time in seconds and index at which idt occurs respectively.
+                             the ignition delay time in seconds and index at which idt occurs respectively;
+                             both are None for a condition that has no slope that counts.
         """
         idt_dict = {'idt': list(),
                     'idt_index': list(),
@@ -594,10 +596,14 @@ class CanteraBase(SimulateAdapter):
             time, data_list, reaction_sensitivity_data, thermodynamic_sensitivity_data = condition_data
             T_data = data_list[0]
 
-            dt = np.diff(time.data)
-            dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-            dTdt = np.diff(T_data.data) / dt
-            valid = np.isfinite(dTdt)
+            counting = counting_samples(np.asarray(time.data))[:-1]  # The last sample has no forward difference.
+            if len(counting) and not counting.any():
+                idt_dict['idt_index'].append(None)
+                idt_dict['idt'].append(None)
+                continue
+            with np.errstate(divide='ignore', invalid='ignore'):
+                dTdt = np.diff(T_data.data) / np.diff(time.data)
+            valid = np.isfinite(dTdt) & counting
             if valid.any():
                 masked = np.where(valid, dTdt, -np.inf)
                 idx = int(np.argmax(masked))

@@ -200,6 +200,9 @@ t3:
                                    # Figures/idt_refused_points.yaml of the iteration lists each of these
                                    # points with its condition and reason, also when there is none, and
                                    # t3.log gives their number after the simulation and at its end.
+                                   # The file also has stalled_points if the solver stood still in time at
+                                   # some point: the samples there are passed over in the search for the
+                                   # ignition, and their number is given for each such point.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,
