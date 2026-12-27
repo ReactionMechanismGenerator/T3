@@ -467,6 +467,8 @@ class T3:
         sa_dict (dict): Dictionary with keys of `kinetics`, `thermo`, and `time`.
         idt_refusal_summaries (Dict[int, str]): What was logged on the IDT working points without a detected ignition,
                                                 keyed by T3 iteration. An iteration without such points has no entry.
+        named_pending_labels (set): The QM labels of the pending species and reactions that a warning of this T3 run
+                                    already named.
     """
 
     def __init__(self,
@@ -483,6 +485,7 @@ class T3:
         self.sa_dict = None
         self.sa_dict_idt = None
         self.idt_refusal_summaries = dict()
+        self.named_pending_labels = set()
         self.sa_observables = list()
         self.t0 = datetime.datetime.now()  # initialize the timer as datetime object
 
@@ -2471,7 +2474,8 @@ class T3:
             self.executed_networks - via self.determine_species_from_pdep_network()
 
         Returns:
-            bool: Whether additional calculations are required.
+            bool: Whether additional calculations are required, that is, whether a species or a reaction is queued for
+                  ARC now. An entry that is pending from before and that nothing queues does not count.
         """
         species_keys, reaction_keys, coll_vio_spc_keys, coll_vio_rxn_keys = list(), list(), list(), list()
         rxn_idt_keys: list[int] | None = None
@@ -2537,15 +2541,31 @@ class T3:
         species_keys = list(set([key for key in species_keys if key is not None]))
         reaction_keys = list(set([key for key in reaction_keys if key is not None]))
 
-        additional_calcs_required = bool(len(species_keys)) or bool(len(reaction_keys)) \
-            or any(spc.t3_status not in SETTLED_SPECIES_STATUSES for spc in self.species.values())
+        # Only what is queued now counts: an ARC run without a species and without a reaction computes nothing, and
+        # writes over an ended ARC run in the same folder.
+        additional_calcs_required = bool(self.qm['species'] or self.qm['reactions'])
 
         self.logger.info(f'Additional calculations required: {additional_calcs_required}\n')
+        if not additional_calcs_required:
+            self._warn_about_pending_entries()
         if len(species_keys):
             self.logger.log_species_to_calculate(species_keys, self.species)
         if len(reaction_keys):
             self.logger.log_reactions_to_calculate(reaction_keys, self.reactions)
         return additional_calcs_required
+
+    def _warn_about_pending_entries(self) -> None:
+        """
+        Name the species and reactions that are still pending although nothing is queued for ARC. T3 queues only
+        entries that are new in its store, so these are not computed. Each is named once in a T3 run.
+        """
+        labels = [entry.qm_label for entry in list(self.species.values()) + list(self.reactions.values())
+                  if entry.t3_status == T3Status.PENDING and entry.qm_label not in self.named_pending_labels]
+        if labels:
+            self.named_pending_labels.update(labels)
+            self.logger.warning(f'These species and reactions were asked for before, were not computed, and are not '
+                                f'queued again: {", ".join(labels)}. What can be done about it is in the '
+                                f'documentation of the output, under "Restarting a project".')
 
     def determine_species_based_on_sa(self) -> list[int]:
         """

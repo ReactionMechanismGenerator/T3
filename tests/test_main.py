@@ -3212,16 +3212,18 @@ def test_arc_verdict_failed_species_ends_the_loop(minimal_project_directory, mon
     assert (asked, rmg_runs) == (expected_asked, expected_rmg_runs)
 
 
-def test_arc_verdict_pending_species_asks_for_arc(minimal_project_directory, monkeypatch):
-    """A species that is still pending does ask for ARC."""
+def test_arc_verdict_pending_species_that_nothing_queues_does_not_ask_for_arc(minimal_project_directory, monkeypatch):
+    """A species that is pending from before and that nothing queues starts no ARC run, and T3 says so."""
     t3, rmg_runs = build_t3_for_loop(minimal_project_directory)
     t3.species = {0: make_ho2(T3Status.PENDING)}
     asked = stand_in_for_arc(t3, species={'s0_HO2': True})
-    error, _ = _execute(t3, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
     assert error is None
-    assert len(asked) == 1
-    assert [iteration for iteration, _ in rmg_runs] == [1, 2]
-    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert asked == []
+    assert [iteration for iteration, _ in rmg_runs] == [1]
+    assert t3.species[0].t3_status == T3Status.PENDING
+    warnings = [line for line in log.splitlines() if line.startswith('WARNING')]
+    assert len(warnings) == 1 and 'not queued again: s0_HO2.' in warnings[0]
 
 
 def execute_mixed_run(project_directory: str, monkeypatch) -> tuple[T3, str]:
@@ -3278,6 +3280,7 @@ def test_arc_verdict_end_block_at_an_early_end(minimal_project_directory, monkey
     t3.idt_refusal_summaries = {1: 'one point'}
     stand_in_for_arc(t3, species={})
     if end == 'time limit':
+        t3.rmg['model']['core_tolerance'] = [0.1, 0.01]  # with one, the loop would end before the time check
         t3.t3['options']['max_T3_walltime'] = '00:00:01:00'
         t3.t0 = datetime.datetime.now() - datetime.timedelta(hours=1)
     elif end == 'time limit in a step':
@@ -4221,3 +4224,84 @@ def test_arc_again_after_a_corrected_setting(minimal_project_directory, monkeypa
     assert rmg_runs == [(2, False)]
     assert get_states(second) == {label: (T3Status.CONVERGED, None) for label in ('s0_HO2', 's1_H2O2')}
     assert warnings_and_errors(log) == []
+
+
+NOT_QUEUED_AGAIN_WARNING = 'were asked for before, were not computed, and are not queued again'
+
+
+def test_no_empty_arc_run_over_an_ended_one(minimal_project_directory, monkeypatch):
+    """Pending entries that nothing queues start no ARC run, which would write over the ended one of an older T3."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(first)
+
+    def read_arc_folder() -> dict[str, bytes]:
+        content = dict()
+        for folder, _, names in os.walk(first.paths['ARC']):
+            for name in names:
+                with open(os.path.join(folder, name), 'rb') as f:
+                    content[os.path.join(folder, name)] = f.read()
+        return content
+
+    arc_files = read_arc_folder()
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert (rmg_runs, arc_runs) == ([], [])
+    assert len(arc_files) > 4 and read_arc_folder() == arc_files
+    warnings = [line for line in warnings_and_errors(log) if NOT_QUEUED_AGAIN_WARNING in line]
+    assert len(warnings) == 1
+    assert all(label in warnings[0] for label in ASKED_SPECIES + [f', {ASKED_RXN}'])
+    assert end_block(log) == ['Not refined (5); RMG uses its own estimate unless the cause says otherwise:'] \
+        + [f'{label} (status: Pending, cause: not computed before T3 ended)' for label in ASKED_SPECIES + [ASKED_RXN]]
+
+
+def test_no_empty_arc_run_for_a_species_that_arc_left_out(minimal_project_directory, monkeypatch):
+    """A species that ARC says nothing about starts no further ARC run, and is named once in all iterations."""
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, species={'s0_HO2': True})
+    t3.t3['options']['all_core_species'] = True
+    t3.rmg['model']['core_tolerance'] = [0.1, 0.05, 0.01]
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert [iteration for iteration, _ in arc_runs] == [1]
+    assert get_states(t3) == {'s0_HO2': (T3Status.CONVERGED, None), 's1_H2O2': (T3Status.PENDING, None)}
+    warnings = warnings_and_errors(log)
+    assert len(warnings) == 1
+    assert NOT_QUEUED_AGAIN_WARNING in warnings[0] and 's1_H2O2' in warnings[0] and 's0_HO2' not in warnings[0]
+    assert rmg_runs == [(1, False), (2, False), (3, False)]
+
+
+@pytest.mark.parametrize('final_run_done', [False, True])
+def test_no_empty_arc_run_but_a_full_one_without_stored_states(minimal_project_directory, monkeypatch, final_run_done):
+    """
+    What the documentation says a user can do for pending entries: without the two files of the stored states, T3 asks
+    for all that it selects from the latest model. After the final RMG run it also takes one more iteration.
+    """
+    def start(max_iterations: int, **arc_run) -> tuple[T3, list, list]:
+        t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch, max_iterations=max_iterations)
+        asked = []
+        arc_runs = replace_arc_class(t3, monkeypatch, asked=asked, **arc_run)
+        # The SA selects one reaction. Its species are asked for with it.
+        t3.rmg['species'][0]['SA_observable'] = True
+        t3.species_requires_refinement = mock.Mock(return_value=False)
+        t3.determine_species_based_on_sa = list
+        t3.determine_reactions_based_on_sa = lambda: [t3.add_reaction(make_reaction(REFINED_RXN), reasons='SA')]
+        error, _ = _execute(t3, monkeypatch)
+        assert error is None
+        return t3, [iteration for iteration, _ in arc_runs], asked
+
+    limit = 1 if final_run_done else 4
+    t3, arc_runs, _ = start(limit, species={label: label != 's1_CH4' for label in ASKED_SPECIES[:3]}, reactions={},
+                            rates=None)
+    assert arc_runs == [1]
+    states = {label: status for label, (status, _) in get_states(t3).items()}
+    assert states == {'s0_OH': T3Status.CONVERGED, 's1_CH4': T3Status.FAILED, 's2_H2O': T3Status.CONVERGED,
+                      's3_CH3': T3Status.PENDING, ASKED_RXN: T3Status.PENDING}
+    assert start(limit)[1] == []
+
+    for name in ('species.yml', 'reactions.yml'):
+        os.remove(os.path.join(minimal_project_directory, name))
+    if final_run_done:
+        assert start(limit)[1] == []
+    t3, arc_runs, asked = start(2 if final_run_done else limit)
+    assert (arc_runs, asked) == ([2], [ALL_ASKED])
+    assert get_states(t3) == ALL_ASKED_CONVERGED

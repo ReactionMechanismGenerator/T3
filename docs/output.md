@@ -87,3 +87,6 @@ Do not remove the two marker files from an iteration folder.
 
 If T3 stops while ARC is still being set up, before any job is submitted, there is no `arc_started.marker` and no warning about this start; T3 asks for the same species and reactions again at the next start.
 If T3 stops after it started ARC and before ARC wrote its *restart.yml*, the next start of T3 starts this ARC run again from *ARC/input.yml* and logs a warning: jobs that were submitted before T3 stopped may run a second time on the server.
+
+T3 does not ask again for a species or a reaction that it asked for before and that ARC did not compute (its status stays *Pending*); it names each of them in a warning, and starts ARC only if there is something new to compute.
+To have them computed, remove both *species.yml* and *reactions.yml* from the project folder and start T3 again: T3 then forgets the status of every species and reaction, also of those that were computed or that failed, and asks ARC for all that it selects from the latest model; if T3 already did its last RMG run, also raise `max_T3_iterations`.
