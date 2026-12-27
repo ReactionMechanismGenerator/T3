@@ -42,6 +42,7 @@ from t3.main import (T3,
                      get_species_label_by_structure)
 from t3.runners import rmg_runner as rmg_runner_module
 from t3.simulate.factory import simulate_factory
+from t3.utils.arc_status import NOTHING_RECORDED
 from t3.utils.rmg_shim import (Arrhenius,
                                Entry,
                                Library,
@@ -3554,6 +3555,13 @@ def cut_file(path: str, before: str):
         f.write(content[:content.rindex(before)])
 
 
+def empty_file(path: str):
+    """Leave a file without content."""
+    assert os.path.getsize(path)
+    with open(path, 'w'):
+        pass
+
+
 def remove_arc_folder_but_its_log(t3: T3):
     """Remove all that ARC wrote but its log file."""
     shutil.rmtree(os.path.join(t3.paths['ARC'], 'output'))
@@ -3574,6 +3582,16 @@ def remove_arc_folder_but_its_log(t3: T3):
                  os.path.join('thermo', 'T3_minimal_example.py'), id='thermo library cut'),
     pytest.param(lambda t3: os.remove(os.path.join(t3.paths['ARC kinetics lib'], 'reactions.py')),
                  os.path.join('kinetics', 'reactions.py'), id='reactions.py removed'),
+    pytest.param(lambda t3: cut_file(t3.paths['ARC info'], before=' true'), 'T3_minimal_example_info.yml',
+                 id='info file cut after its last key'),
+    pytest.param(lambda t3: cut_file(t3.paths['ARC info'], before='ue\n'), 'T3_minimal_example_info.yml',
+                 id='info file cut in its last value'),
+    pytest.param(lambda t3: empty_file(os.path.join(t3.paths['ARC kinetics lib'], 'reactions.py')),
+                 os.path.join('kinetics', 'reactions.py'), id='reactions.py empty'),
+    pytest.param(lambda t3: cut_file(os.path.join(t3.paths['ARC kinetics lib'], 'reactions.py'), before='n='),
+                 os.path.join('kinetics', 'reactions.py'), id='reactions.py cut in an entry'),
+    pytest.param(lambda t3: empty_file(t3.paths['ARC thermo lib']), os.path.join('thermo', 'T3_minimal_example.py'),
+                 id='thermo library empty'),
 ])
 def test_restart_of_an_older_t3_project_without_all_files_of_arc(minimal_project_directory, monkeypatch, damage, named_file):
     """If the results of ARC cannot be taken again, nothing is, T3 says why, and goes on at the next RMG run."""
@@ -3597,6 +3615,112 @@ def test_restart_of_an_older_t3_project_without_all_files_of_arc(minimal_project
     assert warnings[0].startswith("WARNING: The results of ARC's run of iteration 1 could not be taken again: ")
     assert os.path.join('iteration_1', 'ARC') in warnings[0] and named_file in warnings[0]
     assert 'the states are those that the older T3 stored, without the checks that were added since' in warnings[0]
+
+
+MARKED_SPC = 's0_H'
+
+
+def get_arc_output_path(t3: T3) -> str:
+    """Return the path of ARC's ``output.yml``."""
+    return os.path.join(t3.paths['ARC'], 'output', 'output.yml')
+
+
+def build_project_with_a_marked_species(project_directory: str) -> dict[str, tuple]:
+    """
+    Write the project of ``build_project_of_an_older_t3()`` as a T3 of version 3 left it if ARC marked the thermo of one
+    species: this species is skipped without a cause, and its entry is in the project's library only.
+
+    Args:
+        project_directory (str): The per-test project directory.
+
+    Returns:
+        dict[str, tuple]: The stored states, see ``get_states()``.
+    """
+    build_project_of_an_older_t3(project_directory, marker='', left_out=False)
+    t3, _, _ = reopen_project(project_directory)
+    t3.load_species_and_reactions()
+    shutil.rmtree(os.path.join(project_directory, 'shared'))
+    arc_output = read_yaml_file(get_arc_output_path(t3))
+    assert arc_output['species'][0]['label'] == MARKED_SPC
+    arc_output['species'][0].update(PENDING_CHANGE)
+    save_yaml_file(path=get_arc_output_path(t3), content=arc_output)
+    t3.process_arc_run()
+    t3.species[0].status_cause = None
+    t3.dump_species_and_reactions()
+    with open(t3.paths['ARC finalization marker'], 'w') as f:
+        f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    states = get_states(t3)
+    assert {label: state for label, state in states.items() if state != (T3Status.CONVERGED, None)} == \
+        {MARKED_SPC: (T3Status.SKIPPED, None)}
+    assert MARKED_SPC in read_thermo_library(t3.paths['T3 thermo lib'])
+    assert len(read_thermo_library(t3.paths['shared T3 thermo lib'])) == 5
+    assert MARKED_SPC not in read_thermo_library(t3.paths['shared T3 thermo lib'])
+    return states
+
+
+@pytest.mark.parametrize('damage', [
+    pytest.param(lambda t3: os.remove(get_arc_output_path(t3)), id='output.yml removed'),
+    pytest.param(lambda t3: cut_file(get_arc_output_path(t3), before=': true'), id='output.yml cut'),
+])
+def test_restart_over_a_version_3_marker_without_the_marks_of_arc(minimal_project_directory, monkeypatch, damage):
+    """If the mark for which a species was skipped is lost, nothing is taken again, and its entry is not shared."""
+    states = build_project_with_a_marked_species(minimal_project_directory)
+    t3, rmg_runs, asked = reopen_project(minimal_project_directory)
+    damage(t3)
+    if os.path.isfile(get_arc_output_path(t3)):
+        with pytest.raises(yaml.YAMLError):
+            read_yaml_file(get_arc_output_path(t3))
+    libraries, output_path = read_library_files(minimal_project_directory), get_arc_output_path(t3)
+    t3.process_arc_run = mock.Mock()
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    t3.process_arc_run.assert_not_called()
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert get_states(t3) == states
+    assert len(libraries) == 6 and read_library_files(minimal_project_directory) == libraries
+    warnings = [line for line in log.splitlines() if line.startswith(('WARNING', 'ERROR'))]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("WARNING: The results of ARC's run of iteration 1 could not be taken again: ")
+    assert output_path in warnings[0]
+
+
+def set_last_success_to_null(t3: T3):
+    """Let ARC's info file say of its last species what ARC says if the jobs never came to an end."""
+    content = read_yaml_file(t3.paths['ARC info'])
+    content['species'][-1]['success'] = None
+    save_yaml_file(path=t3.paths['ARC info'], content=content)
+
+
+@pytest.mark.parametrize('marked, change, not_converged', [
+    pytest.param(False, set_last_success_to_null, {'s5_H2O': (T3Status.FAILED, NOTHING_RECORDED)},
+                 id='null as a success'),
+    pytest.param(False, lambda t3: os.remove(get_arc_output_path(t3)), {}, id='no output.yml'),
+    pytest.param(False, lambda t3: write_kinetics_library(t3.paths['ARC kinetics lib'], labels=[LEFT_OUT_RXN, KEPT_RXN],
+                                                          unknown_rate_class=True), {}, id='unknown rate class'),
+    pytest.param(True, lambda t3: None,
+                 {MARKED_SPC: (T3Status.SKIPPED, "ARC marked its thermo, which is in this project's library: "
+                                                 "a lower conformer was found and never judged")}, id='marked species'),
+])
+def test_restart_of_an_older_t3_project_with_whole_files_of_arc(minimal_project_directory, monkeypatch,
+                                                                marked, change, not_converged):
+    """What ARC may leave in an honest run is no obstacle: its results are taken again."""
+    if marked:
+        build_project_with_a_marked_species(minimal_project_directory)
+    else:
+        build_project_of_an_older_t3(minimal_project_directory, marker=VERSION_2_MARKER, left_out=False)
+    t3, rmg_runs, asked = reopen_project(minimal_project_directory)
+    change(t3)
+    libraries = read_library_files(minimal_project_directory)
+    t3.process_arc_run = mock.Mock(side_effect=t3.process_arc_run)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    t3.process_arc_run.assert_called_once_with()
+    assert 'could not be taken again' not in log
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    states = get_states(t3)
+    assert len(states) == 8
+    assert {label: state for label, state in states.items() if state != (T3Status.CONVERGED, None)} == not_converged
+    assert len(libraries) == 6 and read_library_files(minimal_project_directory) == libraries
 
 
 def test_restart_of_an_older_t3_project_whose_only_species_has_no_thermo(minimal_project_directory, monkeypatch):

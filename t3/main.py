@@ -14,6 +14,7 @@ Todo:
       A + OH <=> C + D, we shouldn't store thermo for OH, it's already well-known and our numbers will be inferior.
 """
 
+import ast
 import datetime
 import inspect
 import os
@@ -28,7 +29,8 @@ from typing import NamedTuple
 import cantera as ct
 import yaml
 
-from arc.common import (get_number_with_ordinal_indicator,
+from arc.common import (from_yaml,
+                        get_number_with_ordinal_indicator,
                         get_ordinal_indicator,
                         key_by_val,
                         read_yaml_file,
@@ -1189,8 +1191,14 @@ class T3:
     def _find_obstacle_to_retaking_arc_results(self) -> str | None:
         """
         Find out whether ``process_arc_run()`` can take the results of an ARC run again that an older T3 took
-        already. The files of ARC may have been removed since. Without this check, a missing library would read
-        as if ARC had left every species and reaction out of it.
+        already. The files of ARC may have been removed or cut since. Without this check, a cut info file could read as
+        if a species had failed, a missing or an empty library as if ARC had left every species or reaction out of
+        it, and a lost ``output.yml`` as if ARC had marked no thermo as not reliable.
+
+        Not an obstacle, since ARC may leave these: a success of ``null`` in the info file, no ``output.yml``
+        (unless a stored state shows that a mark in it was lost), and a rate class that T3 does not know.
+
+        A file that was cut exactly between two whole entries cannot be told from a whole one.
 
         Returns:
             str | None: The file that is missing or partial and what is wrong with it, ``None`` if there is no obstacle.
@@ -1199,9 +1207,14 @@ class T3:
         if not os.path.isfile(info_path):
             return f'the file {info_path} was not found'
         try:
-            content = read_yaml_file(path=info_path)
+            with open(info_path, 'r') as f:
+                info_text = f.read()
+            content = from_yaml(info_text)
         except Exception as e:
             return f'could not read {info_path} ({type(e).__name__})'
+        # ARC ends this file with a line end. A last line that was cut may still be valid YAML with another value.
+        if not info_text.endswith('\n'):
+            return f'{info_path} is cut in its last line'
         arc_labels = dict()
         for kind, get_key in (('species', self.get_species_key), ('reactions', self.get_reaction_key)):
             records = content.get(kind) if isinstance(content, dict) else None
@@ -1212,22 +1225,59 @@ class T3:
             labels_by_key = {get_key(label=record['label']): record['label'] for record in records if record['success']}
             arc_labels[kind] = {key: label for key, label in labels_by_key.items() if key is not None}
 
-        _, thermo_failures, _ = read_arc_thermo_marks(path=self._get_arc_output_path())
-        if any(label not in thermo_failures for label in self._select_judged_species(arc_labels['species']).values()):
-            library_path = self.paths['ARC thermo lib']
-            if not os.path.isfile(library_path):
-                return f'the file {library_path} was not found'
+        output_path, thermo_library_path = self._get_arc_output_path(), self.paths['ARC thermo lib']
+        marks, thermo_failures, _ = read_arc_thermo_marks(path=output_path)
+        judged_species = self._select_judged_species(arc_labels['species'])
+        if any(label not in thermo_failures for label in judged_species.values()):
+            library_damage = self._find_damage_of_library_file(thermo_library_path)
+            if library_damage is not None:
+                return library_damage
             try:
-                with open(library_path, 'r', encoding='utf-8') as f:
+                with open(thermo_library_path, 'r', encoding='utf-8') as f:
                     parse_rmg_library(f.read())
             except (OSError, ValueError) as e:
-                return f'could not read {library_path} ({type(e).__name__})'
+                return f'could not read {thermo_library_path} ({type(e).__name__})'
 
-        rate_failures = read_arc_rate_failures(path=self._get_arc_output_path())
+        # The older T3 skipped a species that has an entry only for a mark on that entry. Without the mark, the
+        # species would count as converged, and its entry would get into the shared library.
+        skipped = {label: self.species[key].mol for key, label in judged_species.items()
+                   if self.species[key].t3_status == T3Status.SKIPPED}
+        if skipped:
+            covering_entries = find_covering_entries(library_path=thermo_library_path,
+                                                     molecules=skipped,
+                                                     logger=self.logger)
+            for label, entry_label in covering_entries.items():
+                if entry_label is not None and entry_label not in marks:
+                    return f'{output_path} is missing or does not say why the thermo of species {label} was skipped'
+
+        rate_failures = read_arc_rate_failures(path=output_path)
         if any(label not in rate_failures for label in self._select_judged_reactions(arc_labels['reactions']).values()):
-            reactions_path = os.path.join(self.paths['ARC kinetics lib'], 'reactions.py')
-            if not os.path.isfile(reactions_path):
-                return f'the file {reactions_path} was not found'
+            # An entry of a rate class that T3 does not know is no damage, so the entries are not looked at.
+            return self._find_damage_of_library_file(os.path.join(self.paths['ARC kinetics lib'], 'reactions.py'))
+        return None
+
+    @staticmethod
+    def _find_damage_of_library_file(path: str) -> str | None:
+        """
+        Find out whether an RMG library file that ARC wrote is whole: whether it is valid Python and sets ``name``,
+        which ARC writes first, also in a library without entries.
+
+        Args:
+            path (str): The path of the library file.
+
+        Returns:
+            str | None: The file and what is wrong with it, ``None`` if it is whole.
+        """
+        if not os.path.isfile(path):
+            return f'the file {path} was not found'
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                statements = ast.parse(f.read()).body
+        except (OSError, SyntaxError, ValueError) as e:
+            return f'could not read {path} ({type(e).__name__})'
+        if not any(isinstance(target, ast.Name) and target.id == 'name'
+                   for statement in statements if isinstance(statement, ast.Assign) for target in statement.targets):
+            return f'{path} is empty or partial, it does not set the name of the library'
         return None
 
     def has_pending_ts_join(self) -> bool:
