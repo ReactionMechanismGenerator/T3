@@ -2146,18 +2146,22 @@ class TestProcessArcRunHybridWiring(object):
 
         assert not os.path.isfile(t3.paths['ARC finalization marker'])
 
-    def test_an_unversioned_legacy_marker_reads_as_not_finalized(self, tmp_path):
-        """Marker versioning, backward direction: a marker written by the pre-versioning format
-        (the bare legacy text, no version token) must read as NOT finalized -- that marker was
-        written by a finalization that never produced hybrid network inputs, and trusting it would
-        skip the hybrid write forever. The legacy text is pinned literally here on purpose: writing
-        it via the (now versioned) constant would make this test vacuously compare the marker with
-        itself."""
+    @pytest.mark.parametrize('marker_text', [
+        pytest.param('ARC finalization completed at 2026-01-01T00:00:00\n', id='unversioned'),
+        pytest.param('ARC finalization completed (v2) at 2026-01-01T00:00:00\n', id='version 2'),
+    ])
+    def test_a_legacy_marker_reads_as_not_finalized(self, tmp_path, marker_text):
+        """Marker versioning, backward direction: a marker written by an older format (the bare
+        legacy text with no version token, or version 2) must read as NOT finalized -- the first was
+        written by a finalization that never produced hybrid network inputs, the second by one that
+        never judged ARC's thermo, and trusting it would skip that step forever. The legacy texts
+        are pinned literally here on purpose: writing them via the (now versioned) constant would
+        make this test vacuously compare the marker with itself."""
         t3 = _build_t3(tmp_path)
         marker_path = t3.paths['ARC finalization marker']
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
         with open(marker_path, 'w') as f:
-            f.write('ARC finalization completed at 2026-01-01T00:00:00\n')
+            f.write(marker_text)
 
         assert t3.check_arc_finalization_complete() is False
 
@@ -2183,9 +2187,13 @@ class TestProcessArcRunHybridWiring(object):
 
         assert t3.check_arc_finalization_complete() is True
 
-    def test_process_arc_run_redoes_finalization_over_a_legacy_marker(self, tmp_path):
-        """End-to-end consequence of marker versioning: with a legacy (unversioned) marker on disk
-        and real queued work present, process_arc_run() must NOT take the already-finalized
+    @pytest.mark.parametrize('marker_text', [
+        pytest.param('ARC finalization completed at 2026-01-01T00:00:00\n', id='unversioned'),
+        pytest.param('ARC finalization completed (v2) at 2026-01-01T00:00:00\n', id='version 2'),
+    ])
+    def test_process_arc_run_redoes_finalization_over_a_legacy_marker(self, tmp_path, marker_text):
+        """End-to-end consequence of marker versioning: with an older marker (unversioned, or version
+        2) on disk and real queued work present, process_arc_run() must NOT take the already-finalized
         short-circuit -- it must redo finalization (capture + hybrid write) and leave a
         current-version marker behind."""
         t3 = _build_t3(tmp_path)
@@ -2194,7 +2202,7 @@ class TestProcessArcRunHybridWiring(object):
         marker_path = t3.paths['ARC finalization marker']
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
         with open(marker_path, 'w') as f:
-            f.write('ARC finalization completed at 2026-01-01T00:00:00\n')
+            f.write(marker_text)
 
         t3.process_arc_run()
 

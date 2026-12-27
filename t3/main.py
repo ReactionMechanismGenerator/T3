@@ -152,7 +152,9 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # the marker-version redo now leans on it, so it is recorded here rather than left implicit.
 # v2: finalization now also writes the hybrid P-dep network inputs; a v1 (unversioned) marker
 # predates them.
-ARC_FINALIZATION_MARKER_VERSION = 2
+# v3: finalization now also sets a species whose thermo ARC left out of its library, or marked as not
+# reliable, to SKIPPED, and keeps a marked entry out of the shared library; a v2 marker predates this.
+ARC_FINALIZATION_MARKER_VERSION = 3
 # Leading text of the durable ARC finalization marker. Its presence is what tells a restart that an
 # already-terminated ARC run was fully finalized; the content is checked so that an empty or
 # truncated file reads as "not finalized" rather than as done. The version token is part of the
