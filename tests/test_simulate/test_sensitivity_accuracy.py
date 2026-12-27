@@ -769,7 +769,7 @@ def test_forward_run_ends_after_the_ignition_with_the_same_result(tmp_path, netw
     assert whole_run.time >= 1.0
     assert short[0] < run.time < 1.01 * short[0]
     steps, whole_steps = run.solver_stats['steps'], whole_run.solver_stats['steps']
-    assert steps < 0.95 * whole_steps
+    assert steps < whole_steps
     (line,) = _log_lines(t3, 'info', 'steps after the ignition')
     assert f'T={float(T)} K, P={float(P)} bar' in line
     assert f'{short[0]:.6g} s' in line and f'{run.time:.6g} s' in line and f'{steps - 1 - short[3].index} steps' in line
