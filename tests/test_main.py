@@ -4191,9 +4191,11 @@ def test_arc_again_not_over_an_end_marker(minimal_project_directory, monkeypatch
         f.write(marker or f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
     t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
     t3.run_arc = mock.Mock()
-    assert t3.restart() == (1, False, False)
+    assert t3.restart() == (2, True, False)
     t3.run_arc.assert_not_called()
-    assert NO_RESTART_FILE_WARNING not in read_t3_log(t3)
+    log = read_t3_log(t3)
+    assert NO_RESTART_FILE_WARNING not in log
+    assert 'ARC has not run for iteration' not in log
 
 
 def test_arc_again_not_without_a_start_file(minimal_project_directory, monkeypatch):
@@ -4403,3 +4405,57 @@ def test_lost_files_of_arc_info_of_a_species_without_thermo(minimal_project_dire
     taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
     assert taken == 1
     assert 'could not be taken again' not in log
+
+
+def remove_arc_log_and_leave_a_restart_file(t3: T3):
+    """Remove ARC's log. The restart file of the ended run is still there."""
+    os.remove(t3.paths['ARC log'])
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+
+
+@pytest.mark.parametrize('lose, whole_but_the_log', [
+    pytest.param(lambda t3: shutil.rmtree(t3.paths['ARC']), False, id='ARC folder'),
+    pytest.param(lambda t3: os.remove(t3.paths['ARC log']), True, id='log'),
+    pytest.param(remove_arc_log_and_leave_a_restart_file, True, id='log but not restart.yml'),
+])
+@pytest.mark.parametrize('marker', [pytest.param(None, id='present version'), *OLDER_MARKERS[1:]])
+def test_lost_files_of_arc_log(minimal_project_directory, monkeypatch, marker, lose, whole_but_the_log):
+    """An end marker proves that ARC ended: with ARC's log gone, T3 goes on as over an ended ARC run."""
+    if marker == VERSION_2_MARKER:
+        build_project_of_an_older_t3(minimal_project_directory, marker=marker, left_out=False)
+    else:
+        build_project_with_a_marked_species(minimal_project_directory)
+    with open(os.path.join(minimal_project_directory, 'iteration_1', 'arc_finalization_complete.marker'), 'w') as f:
+        f.write(marker or f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
+    assert taken == (1 if marker and whole_but_the_log else 0)
+    assert log.count('could not be taken again') == (1 if marker and not whole_but_the_log else 0)
+
+
+def test_lost_files_of_arc_log_beside_an_empty_end_marker(minimal_project_directory, monkeypatch):
+    """An empty end marker proves nothing: ARC is started again from its input file."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(first.paths['ARC'])
+    write_arc_input(first)
+    write_start_file(minimal_project_directory)
+    with open(first.paths['ARC finalization marker'], 'w'):
+        pass
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
+    assert t3.restart() == (2, True, False)
+    t3.run_arc.assert_called_once_with(input_file_path=first.paths['ARC input'])
+
+
+def test_lost_files_of_arc_but_not_the_log_of_an_interrupted_run(minimal_project_directory, monkeypatch):
+    """A log that is there is believed, also beside an end marker: ARC is resumed from its restart file."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    save_yaml_file(path=first.paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+    with open(first.paths['ARC finalization marker'], 'w') as f:
+        f.write(f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                     species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True},
+                                     rates=[ASKED_RXN])
+    assert t3.restart() == (2, True, False)
+    assert arc_runs == [(1, 'named_in_the_restart_file')]
+    assert get_states(t3) == ALL_ASKED_CONVERGED

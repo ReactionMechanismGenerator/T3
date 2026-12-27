@@ -930,6 +930,7 @@ class T3:
         says that the results of ARC were taken, so that these results get into a model.
         If the end marker is of an older T3, the results are first taken again, with the checks that were added
         since. If ARC's files do not allow that, a warning says why and what the older T3 stored is kept.
+        An end marker that T3 can read also proves that ARC ended if ARC's log is gone. ARC is then not started.
         Without an end marker that T3 can read, the results are taken if T3 left its start file, which says that it
         started this ARC run, or if the iteration queued P-dep transition states. If neither is there, a warning
         says that the results are not taken up. A warning also says if ARC was started and left neither a restart file
@@ -956,6 +957,12 @@ class T3:
         if rmg_status.walltime_stop is not None:
             self.record_rmg_walltime_stop(iteration=i_max, walltime_stop=rmg_status.walltime_stop)
         arc_began, arc_terminated = self.check_arc_status()
+        has_present_marker = self.check_arc_finalization_complete()
+        has_older_marker = self.has_older_arc_finalization_marker()
+        if (has_present_marker or has_older_marker) and not os.path.isfile(self.paths['ARC log']):
+            # Either marker proves that ARC ended and that T3 took its results once, so the log, or the whole ARC
+            # folder, was removed since. A restart file that is still there is that of the ended run.
+            arc_began, arc_terminated = True, True
 
         run_rmg = not rmg_began
         run_arc = rmg_terminated and not arc_began
@@ -985,11 +992,9 @@ class T3:
         # Replaying the iteration would not start that RMG run if no species asks for more calculations.
         # A marker of an older version says the same, but that T3 did not do every step of today. So the
         # results are taken again, with or without these two files, which is safe since every step can be done
-        # twice (see ARC_FINALIZATION_MARKER_VERSION). If ARC's files are gone or partial, nothing is
+        # twice (see ARC_FINALIZATION_MARKER_VERSION). If a file that this needs is gone or partial, nothing is
         # taken: the older T3 did take the results once, and T3 goes on as over a present marker.
         rmg_and_arc_ended = rmg_terminated and arc_began and arc_terminated
-        has_present_marker = self.check_arc_finalization_complete()
-        has_older_marker = self.has_older_arc_finalization_marker()
         arc_results_taken = rmg_and_arc_ended and has_present_marker
         older_marker = rmg_and_arc_ended and has_older_marker
         retake_obstacle = self._find_obstacle_to_retaking_arc_results() if older_marker else None
@@ -1007,7 +1012,7 @@ class T3:
                                 f'up. T3 may start ARC again in this folder, which writes over them.')
         # T3 started ARC, and ARC left neither its end line nor a restart file. The species and reactions of that run are
         # stored as pending, so nothing would queue them again: the input file is the only way back to them. A readable
-        # end marker says that the results were taken once and that ARC's files were removed since, so no work was lost.
+        # end marker says that the results were taken once and that ARC's log was cut since, so no work was lost.
         arc_left_nothing = run_arc and arc_was_started and not has_present_marker and not has_older_marker
         start_arc_again = arc_left_nothing and os.path.isfile(self.paths['ARC input'])
         if start_arc_again:
