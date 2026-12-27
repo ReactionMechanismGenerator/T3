@@ -407,53 +407,9 @@ class CanteraBase(SimulateAdapter):
                     check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
                                           end=condition.reaction_time.value_si if self.energy_on else None,
                                           logger=self.logger)
-                    # Cantera returns mass-based sensitivities.  Convert to mole-fraction basis:
-                    #   d ln x_k = d ln w_k - sum_i (d ln w_i) * x_i   (over non-inert i)
-
-                    mass_frac_sa = self.cantera_simulation.sensitivities()
-                    if condition.reactor_type == 'IdealGasReactor':
-                        # Rows: mass, volume, internal energy/temperature, then species
-                        mass_frac_sa = mass_frac_sa[3:, :]
-                    elif condition.reactor_type == 'IdealGasConstPressureReactor':
-                        # Rows: mass, enthalpy/temperature, then species
-                        mass_frac_sa = mass_frac_sa[2:, :]
-                    else:
-                        raise NotImplementedError(
-                            f'Reactor type {condition.reactor_type!r} is not supported for SA. '
-                            f'Supported: IdealGasReactor, IdealGasConstPressureReactor.')
-
-                    # Weight each species row by its current mole fraction
-                    x = np.array(species_data[-1])
-                    mass_frac_sa *= x[:, np.newaxis]
-
-                    # Non-inert correction (vectorized sum over non-inert species)
-                    non_inert_mask = np.ones(self.num_ct_species, dtype=bool)
-                    non_inert_mask[self.inert_index_list] = False
-
-                    if not np.all(np.isfinite(mass_frac_sa)):
-                        logging.getLogger(__name__).warning(
-                            'NaN/inf detected in mass fraction SA matrix — check for numerical issues')
-                    kin_correction = mass_frac_sa[non_inert_mask, :self.num_ct_reactions].sum(axis=0)
-                    thermo_correction = mass_frac_sa[non_inert_mask, self.num_ct_reactions:].sum(axis=0)
-
-                    # Build SA arrays for each sensitive species
-                    kin_sa = np.zeros(len(self.sensitive_species) * self.num_ct_reactions)
-                    thermo_sa = np.zeros(len(self.sensitive_species) * self.num_ct_species)
-
-                    for index, species in enumerate(self.sensitive_species):
-                        raw_kin = np.array([self.cantera_simulation.sensitivity(species, j)
-                                           for j in range(self.num_ct_reactions)])
-                        start = self.num_ct_reactions * index
-                        kin_sa[start:start + self.num_ct_reactions] = raw_kin - kin_correction
-
-                        raw_thermo = np.array([
-                            self.cantera_simulation.sensitivity(species, j + self.num_ct_reactions)
-                            for j in range(self.num_ct_species)])
-                        start = self.num_ct_species * index
-                        thermo_sa[start:start + self.num_ct_species] = raw_thermo - thermo_correction
-
-                    kinetic_sensitivity_data.append(kin_sa)
-                    thermo_sensitivity_data.append(thermo_sa)
+                    kin_sa, thermo_sa = self.get_present_coefficients(condition)
+                    kinetic_sensitivity_data.append(kin_sa.ravel())
+                    thermo_sensitivity_data.append(thermo_sa.ravel())
 
             # Convert species_data and sensitivity data to numpy arrays
             species_data = np.array(species_data)
@@ -507,6 +463,47 @@ class CanteraBase(SimulateAdapter):
 
             all_data.append((time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data))
         self.all_data = all_data
+
+    def get_present_coefficients(self, condition) -> tuple[np.ndarray, np.ndarray]:
+        """
+        The sensitivity coefficients of the mole fractions of the sensitive species at the present time of the simulation.
+        Cantera gives those of the mass fractions. From them, over the species i that are not inert:
+        d ln x_k = d ln w_k - sum_i (d ln w_i) * x_i.
+
+        Args:
+            condition: A Cantera condition object.
+
+        Returns:
+            tuple[np.ndarray, np.ndarray]: The coefficients to the rates and to the enthalpies, one row per sensitive species.
+        """
+        mass_frac_sa = self.cantera_simulation.sensitivities()
+        if condition.reactor_type == 'IdealGasReactor':
+            # Rows: mass, volume, internal energy/temperature, then species
+            mass_frac_sa = mass_frac_sa[3:, :]
+        elif condition.reactor_type == 'IdealGasConstPressureReactor':
+            # Rows: mass, enthalpy/temperature, then species
+            mass_frac_sa = mass_frac_sa[2:, :]
+        else:
+            raise NotImplementedError(
+                f'Reactor type {condition.reactor_type!r} is not supported for SA. '
+                f'Supported: IdealGasReactor, IdealGasConstPressureReactor.')
+
+        # Weight each species row by its current mole fraction
+        mass_frac_sa *= self.cantera_reactor.thermo.X[:, np.newaxis]
+
+        # Non-inert correction (vectorized sum over non-inert species)
+        non_inert_mask = np.ones(self.num_ct_species, dtype=bool)
+        non_inert_mask[self.inert_index_list] = False
+
+        if not np.all(np.isfinite(mass_frac_sa)):
+            logging.getLogger(__name__).warning(
+                'NaN/inf detected in mass fraction SA matrix — check for numerical issues')
+        correction = mass_frac_sa[non_inert_mask].sum(axis=0)
+
+        n_parameters = self.num_ct_reactions + self.num_ct_species
+        raw = np.array([[self.cantera_simulation.sensitivity(species, j) for j in range(n_parameters)]
+                        for species in self.sensitive_species])
+        return tuple(np.split(raw - correction, [self.num_ct_reactions], axis=1))
 
     def get_mole_fractions(self, condition_index: int, times: list[float]) -> np.ndarray:
         """

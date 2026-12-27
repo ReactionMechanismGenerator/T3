@@ -13,9 +13,14 @@ rate via ``mdot = m_reactor / tau``.
 The reactor is integrated forward in time from the inlet state until it is at
 its steady state: in one whole residence time no mole fraction above 1e-9 moved
 by more than 1e-6 of it (:func:`t3.utils.cantera_network.steady_state_samples`).
-It usually takes 5 to 20 residence times.  The trajectory is recorded at every
-solver step.  A reactor without a steady state after 100 residence times, e.g.
-one that oscillates, is an error.
+It usually takes 5 to 20 residence times.  With SA, the coefficients of the
+species that were asked for have to stand still, too: none moved by more than
+1e-3 of the largest one of its species, nor the mole fraction of such a species
+under 1e-9 by more than 1e-4 of it.  Those of a trace radical in a cold reactor
+move for longer than the composition: for H in ammonia at 680 K, 32 residence
+times in place of 5.  The trajectory is recorded at every solver step.  A reactor
+without a steady state after 100 residence times, e.g. one that oscillates, is an
+error; so is one that is asked for a trace that is the noise of the solver.
 
 Sensitivity analysis is supported and uses the standard ``CanteraBase``
 machinery (the JSR is an ``IdealGasReactor`` with the energy equation off,
@@ -57,8 +62,9 @@ class CanteraJSR(CanteraBase):
 
         mdot = m_reactor(0) / tau
 
-    :meth:`integrate` goes from t = 0 to the steady state, which it finds at a
-    whole number of residence times, or raises an error after 100 of them.
+    :meth:`integrate` goes from t = 0 to the steady state, with SA also that of
+    the coefficients that were asked for.  It finds it at a whole number of
+    residence times, or raises an error after 100 of them.
     ``all_data`` holds the transient approach to the steady state, and
     :meth:`get_sa_coefficients` gives the coefficients of its last sample only.
 
@@ -178,11 +184,15 @@ class CanteraJSR(CanteraBase):
         super().simulate()
 
     def integrate(self, condition):
-        """Integrate one condition to its steady state, see :func:`steady_state_samples`."""
+        """
+        Integrate one condition to its steady state, with SA also that of the coefficients, see :func:`steady_state_samples`.
+        """
         yield from steady_state_samples(network=self.cantera_simulation,
                                         phase=self.cantera_reactor.thermo,
                                         residence_time=condition.reaction_time.value_si,
-                                        logger=self.logger)
+                                        logger=self.logger,
+                                        asked_species=[self.model.species_index(name) for name in self.sensitive_species],
+                                        get_coefficients=lambda: self.get_present_coefficients(condition))
 
     def get_sa_coefficients(self):
         """

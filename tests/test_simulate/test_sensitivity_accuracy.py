@@ -1147,6 +1147,149 @@ def test_t3_takes_the_leading_reactions_of_the_steady_state(nh3_jsr):
         assert abs(expected[number - 1]) >= 0.98 * tenth, f'reaction {number} is not among the ten'
 
 
+def test_jsr_goes_on_until_the_coefficients_of_a_trace_stand_still(tmp_path):
+    """
+    NH3 at 680 K, 0.5 s, with T3's defaults: H has a mole fraction of 1e-20, and its coefficients still move long after the
+    composition stands still. The ten reactions that T3 takes are the ten with the largest finite differences after 60 residence
+    times, and T3's check finds no mismatch, for the reactions and for the enthalpies.
+    """
+    t3, adapter = _run_sa(tmp_path, NH3_MODEL, NH3_MIX, ['H'], method='CanteraJSR', T=680, time=0.5)
+    chosen = _chosen_reactions(t3, 'H(24)')
+    assert len(chosen) == 10
+    gas = load_model(t3.paths['cantera annotated'])
+    expected = _rate_differences(gas, lambda: _own_jsr(gas, NH3_MIX, 680, 1, 0.5, n_residence_times=60, atol=1e-28)[0],
+                                 range(gas.n_reactions))[:, gas.species_index('H(24)')]
+    tenth = np.sort(np.abs(expected))[-10]
+    for number in chosen:  # 0.98: a tie is not a fault.
+        assert abs(expected[number - 1]) >= 0.98 * tenth, f'reaction {number} is not among the ten'
+        assert t3.sa_dict['kinetics'][0]['H(24)'][number][0] == pytest.approx(expected[number - 1], rel=0.01)
+    _check(t3, adapter)
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert line.startswith('Checked 20 ') and ' 0 mismatches' in line, t3.logger.warning.call_args_list
+
+
+def test_jsr_ends_at_once_where_the_coefficients_stand_still_with_the_composition(nh3_jsr):
+    """NH3 at 1000 K: 15 residence times, as many as the composition alone needs."""
+    t3, _ = nh3_jsr
+    assert t3.sa_dict['time'][0][0] / 0.5 == pytest.approx(15, rel=1e-9)
+
+
+@pytest.mark.parametrize('T', [600, 1000])
+def test_jsr_does_not_wait_for_an_inert_species(tmp_path, T):
+    """
+    N2 and Ar are in the feed, Ne is not, and none of them reacts. With their coefficients asked for, the reactor ends when it does
+    without sensitivities. At 600 K hardly anything reacts, and all their coefficients are the noise of the solver.
+    """
+    mix = {'H2': 0.3, 'O2': 0.15, 'N2': 0.5, 'Ar': 0.05}
+    ends = list()
+    for observables in ([], ['N2', 'Ar', 'Ne']):
+        t3 = _make_t3(tmp_path / str(len(observables)), H2_MODEL, mix, ['Ne'], T=T, time=0.5)
+        adapter = _make_adapter(t3, observables, method='CanteraJSR')
+        assert sorted(adapter.sensitive_species) == sorted(observables)
+        adapter.simulate()
+        ends.append(adapter.all_data[0][0].data[-1])
+    assert ends[1] == pytest.approx(ends[0], rel=1e-9)
+
+
+def test_jsr_with_a_trace_that_does_not_settle_is_an_error(tmp_path):
+    """NH3 at 660 K: NH(S) has a mole fraction of 3e-19, the noise of the solver. Here the limit is 8 residence times."""
+    adapter = _make_adapter(_make_t3(tmp_path, NH3_MODEL, NH3_MIX, ['NH(S)'], T=660, time=0.5), ['NH(S)'], method='CanteraJSR')
+    with mock.patch.object(cantera_network, 'STEADY_STATE_MAX_RESIDENCE_TIMES', 8), pytest.raises(NoSteadyStateError) as error:
+        adapter.simulate()
+    message = str(error.value)
+    assert 'mole fraction of NH(S)(71), which was asked for, still moves, by ' in message and 'the limit is 0.0001' in message
+    assert '8 residence times of 0.5 s' in message and 'T = 660.00 K' in message
+    assert adapter.all_data == [] and adapter.get_sa_coefficients() == {'kinetics': [], 'thermo': [], 'time': []}
+
+
+class MadeReactor:
+    """
+    A network and its phase, made up: four samples in each residence time of 1 s, at 1000 K. The mole fractions of two species
+    stand still, and that of the trace C moves by ``trace`` of it in each residence time.
+    """
+    T, P, species_names, max_steps = 1000.0, 1e5, ['A', 'B', 'C'], 20000
+
+    def __init__(self, trace=0.0):
+        self.time, self.trace = 0.0, trace
+
+    def advance(self, time):
+        self.time = min(time, self.time + 0.25)
+
+    @property
+    def X(self):
+        return np.array([0.9, 0.1, 1e-12 * (1 + self.trace * self.time)])
+
+
+PER_ENTHALPY = 1 / (8314.46 * 1000)  # 1 / RT, in kmol/J.
+
+
+def _made_residence_times(coefficients=None, asked=(1, 2), **kwargs):
+    """
+    The residence times after which ``steady_state_samples()`` ends for a ``MadeReactor``. ``coefficients`` gives the rates and the
+    enthalpies at a time, one row for each asked species.
+    """
+    reactor = MadeReactor(**kwargs)
+    for _ in cantera_network.steady_state_samples(network=reactor, phase=reactor, residence_time=1.0, asked_species=asked,
+                                                  get_coefficients=coefficients and (lambda: coefficients(reactor.time))):
+        pass
+    return reactor.time
+
+
+def _still(time=None):
+    """Coefficients that stand still: those of the first species are large, those of the second one small."""
+    return np.array([[1000.0, 1.0, 0.0], [2.0, 0.5, 0.0]]), PER_ENTHALPY * np.array([[1000.0, 1.0], [2.0, 0.5]])
+
+
+@pytest.mark.parametrize('kind, unit', [(0, 1.0), (1, PER_ENTHALPY)])
+@pytest.mark.parametrize('largest, step', [(2.0, 2e-3), (0.01, 1e-5), (1e-9, 1e-5)])
+@pytest.mark.parametrize('part, settles', [(0.9, True), (1.1, False)])
+def test_limit_of_the_coefficients(kind, unit, largest, step, part, settles):
+    """
+    One coefficient of the second species goes on by a little less, or a little more, than 1e-3 of the largest one of this species
+    and of this kind in each residence time; the largest one counts as at least 0.01, or as 0.01 / RT for an enthalpy. The state
+    stands still, and so do all others, of which some are much larger.
+    """
+    def coefficients(time):
+        values = _still()
+        values[kind][1, :2] = unit * largest, unit * part * step * (time - 50)
+        return values
+
+    if settles:
+        assert _made_residence_times(coefficients) == 5
+        return
+    with pytest.raises(NoSteadyStateError) as error:
+        _made_residence_times(coefficients)
+    message = str(error.value)
+    assert f"sensitivity coefficients of C to the {('rates', 'enthalpies')[kind]} still move, by 0.0011" in message
+    assert 'the limit is 0.001' in message and 'mole fraction' not in message
+
+
+def test_coefficients_are_compared_from_end_to_end():
+    """The coefficients move until 7.5 residence times: the end of the seventh and of the eighth differ, the next ones do not."""
+    def coefficients(time):
+        values = _still()
+        values[0][1, 1] = 0.1 * min(time, 7.5)
+        return values
+
+    assert _made_residence_times(coefficients) == 9
+
+
+@pytest.mark.parametrize('trace, asked, settles', [(0.9e-4, (1, 2), True), (1.2e-4, (1, 2), False), (1.2e-4, (0, 1), True)])
+def test_limit_of_the_mole_fraction_of_a_trace(trace, asked, settles):
+    """A trace moves by a little less, or a little more, than 1e-4 of it: this counts if it was asked for."""
+    if settles:
+        assert _made_residence_times(_still, asked, trace=trace) == 5
+        return
+    with pytest.raises(NoSteadyStateError, match='mole fraction of C, which was asked for, still moves, by 0.000119'):  # 1.2e-4 / 1.012
+        _made_residence_times(_still, asked, trace=trace)
+
+
+def test_coefficients_that_are_not_numbers_are_no_steady_state():
+    """A coefficient that is not a number does not pass for one that stands still."""
+    with pytest.raises(NoSteadyStateError, match='coefficients of B to the rates still move, by nan'):
+        _made_residence_times(lambda time: (np.array([[np.nan, 1.0], [2.0, 0.5]]), _still()[1]))
+
+
 # The Brusselator, a made reaction network whose two intermediates X and Y oscillate without an end. All species are one atom of
 # the same element, so that each reaction is balanced. At 1000 K and 1 bar, with a tenth of A and of B: about three cycles in the
 # residence time of 20 s, X and Y are near a mole fraction of 1e-5, and A and B are hardly used up.

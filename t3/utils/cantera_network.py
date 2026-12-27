@@ -9,7 +9,7 @@ import gc
 import logging
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 import cantera as ct
@@ -33,6 +33,12 @@ STEADY_STATE_RTOL = 1e-6
 STEADY_STATE_MIN_MOLE_FRACTION = 1e-9
 STEADY_STATE_MIN_RESIDENCE_TIMES = 5
 STEADY_STATE_MAX_RESIDENCE_TIMES = 100
+# The same for a species whose sensitivity coefficients were asked for: its own mole fraction if it is under the minimum above, where
+# 1e-6 of it is often the noise of the solver, and its coefficients, as a part of the largest one. This one counts as at least 0.01,
+# the default SA_threshold: a species with smaller ones, e.g. an inert one, gives T3 nothing to choose.
+STEADY_STATE_TRACE_RTOL = 1e-4
+STEADY_STATE_COEFFICIENT_RTOL = 1e-3
+STEADY_STATE_MIN_LARGEST_COEFFICIENT = 0.01
 
 # A run with sensitivities stands still when this many steps in a row move the time by less than this fraction of it.
 STALL_STEPS = 500
@@ -291,6 +297,8 @@ def steady_state_samples(network: ct.ReactorNet,
                          phase: ct.Solution,
                          residence_time: float,
                          logger: Logger | None = None,
+                         asked_species: Sequence[int] = (),
+                         get_coefficients: Callable[[], tuple[np.ndarray, np.ndarray]] | None = None,
                          ) -> Iterator[None]:
     """
     Take a stirred reactor to its steady state, sample by sample: a generator that yields after each one.
@@ -300,28 +308,101 @@ def steady_state_samples(network: ct.ReactorNet,
     time counts, so an oscillation is no steady state whatever its period. The last sample is at a whole number of
     residence times, at least ``STEADY_STATE_MIN_RESIDENCE_TIMES``.
 
+    The sensitivity coefficients of a trace may still move then by more than their own size. So for each species whose
+    coefficients were asked for, its mole fraction, if it is not above that minimum, may have moved by at most
+    ``STEADY_STATE_TRACE_RTOL`` of it, and each of its coefficients by at most ``STEADY_STATE_COEFFICIENT_RTOL`` of the largest
+    one from the end of the residence time before to the end of this one. The rates and the enthalpies have each their own
+    largest one, which counts as at least ``STEADY_STATE_MIN_LARGEST_COEFFICIENT``, over RT for the enthalpies.
+
     Args:
         network (ct.ReactorNet): The network of the reactor, at time 0.
         phase (ct.Solution): The content of the reactor.
         residence_time (float): The residence time in seconds.
         logger (Logger, optional): T3's logger. The error stops T3, so its log has to say why.
+        asked_species (Sequence[int], optional): The indices in ``phase`` of the species whose coefficients were asked for.
+        get_coefficients (Callable, optional): Returns the coefficients of the mole fractions of these species at the present time,
+            to the rates and to the enthalpies (in kmol/J), one row per species each. Needed with ``asked_species``.
 
     Raises:
         NoSteadyStateError: If there is no steady state after ``STEADY_STATE_MAX_RESIDENCE_TIMES``.
     """
+    coefficients = None
     for n in range(1, STEADY_STATE_MAX_RESIDENCE_TIMES + 1):
         lowest = highest = phase.X
         while network.time < n * residence_time:
             step_within(network, n * residence_time)
             lowest, highest = np.minimum(lowest, phase.X), np.maximum(highest, phase.X)
             yield
-        considered = highest > STEADY_STATE_MIN_MOLE_FRACTION
-        moved = np.where(considered, highest - lowest, 0) / np.where(considered, highest, 1)
-        if n >= STEADY_STATE_MIN_RESIDENCE_TIMES and moved.max() <= STEADY_STATE_RTOL:
+        if len(asked_species) and n >= STEADY_STATE_MIN_RESIDENCE_TIMES - 1:
+            before, coefficients = coefficients, get_coefficients()
+        if n < STEADY_STATE_MIN_RESIDENCE_TIMES:
+            continue
+        what_moves = _what_moves(phase, lowest, highest)
+        if what_moves is None and len(asked_species):
+            what_moves = _what_moves_of_asked_species(phase, asked_species, lowest, highest, before, coefficients)
+        if what_moves is None:
             return
     message = (f'The stirred reactor has no steady state after {STEADY_STATE_MAX_RESIDENCE_TIMES} residence times of '
-               f'{residence_time:g} s at T = {phase.T:.2f} K, P = {phase.P / 1e5:.4g} bar. The mole fraction of '
-               f'{phase.species_names[moved.argmax()]} still moves the most, by {moved.max():.3g} of it in the last '
-               f'residence time; the limit is {STEADY_STATE_RTOL:g}. No results are taken from this run.')
+               f'{residence_time:g} s at T = {phase.T:.2f} K, P = {phase.P / 1e5:.4g} bar. {what_moves}. No results are taken '
+               f'from this run.')
     (logger or py_logger).error(message)
     raise NoSteadyStateError(message)
+
+
+def _what_moves(phase: ct.Solution, lowest: np.ndarray, highest: np.ndarray) -> str | None:
+    """
+    Say which mole fraction still moved the most in a residence time, see :func:`steady_state_samples`.
+
+    Args:
+        phase (ct.Solution): The content of the reactor.
+        lowest (np.ndarray): The lowest mole fraction of each species in this time.
+        highest (np.ndarray): The highest one.
+
+    Returns:
+        str | None: A sentence without its full stop, or ``None`` if all of them stood still.
+    """
+    considered = highest > STEADY_STATE_MIN_MOLE_FRACTION
+    moved = np.where(considered, highest - lowest, 0) / np.where(considered, highest, 1)
+    if moved.max() <= STEADY_STATE_RTOL:
+        return None
+    return (f'The mole fraction of {phase.species_names[moved.argmax()]} still moves the most, by {moved.max():.3g} of it in the '
+            f'last residence time; the limit is {STEADY_STATE_RTOL:g}')
+
+
+def _what_moves_of_asked_species(phase: ct.Solution,
+                                 asked_species: Sequence[int],
+                                 lowest: np.ndarray,
+                                 highest: np.ndarray,
+                                 before: tuple[np.ndarray, np.ndarray],
+                                 coefficients: tuple[np.ndarray, np.ndarray],
+                                 ) -> str | None:
+    """
+    Say what still moved of the species whose sensitivity coefficients were asked for, see :func:`steady_state_samples`.
+
+    Args:
+        phase (ct.Solution): The content of the reactor.
+        asked_species (Sequence[int]): Their indices in ``phase``.
+        lowest (np.ndarray): The lowest mole fraction of each species of the phase in the last residence time.
+        highest (np.ndarray): The highest one.
+        before (tuple[np.ndarray, np.ndarray]): Their coefficients to the rates and to the enthalpies at its start.
+        coefficients (tuple[np.ndarray, np.ndarray]): The same at its end.
+
+    Returns:
+        str | None: A sentence without its full stop, or ``None`` if all of it stood still.
+    """
+    # "not <=", so that a value that is not a number does not pass for one that stands still.
+    for i in asked_species:
+        largest = max(abs(lowest[i]), abs(highest[i]))  # The noise of the solver can be below zero.
+        moved = (highest[i] - lowest[i]) / largest if largest else 0.0
+        if highest[i] <= STEADY_STATE_MIN_MOLE_FRACTION and not moved <= STEADY_STATE_TRACE_RTOL:
+            return (f'The mole fraction of {phase.species_names[i]}, which was asked for, still moves, by {moved:.3g} of it in the '
+                    f'last residence time; the limit is {STEADY_STATE_TRACE_RTOL:g} for a trace')
+    units = (1.0, 1 / (ct.gas_constant * phase.T))
+    for kind, unit, values_before, values in zip(('rates', 'enthalpies'), units, before, coefficients):
+        for i, row_before, row in zip(asked_species, values_before, values):
+            largest = np.maximum(np.abs(row).max(), STEADY_STATE_MIN_LARGEST_COEFFICIENT * unit)
+            moved = np.abs(row - row_before).max() / largest
+            if not moved <= STEADY_STATE_COEFFICIENT_RTOL:
+                return (f'The sensitivity coefficients of {phase.species_names[i]} to the {kind} still move, by {moved:.3g} of the '
+                        f'largest one in the last residence time; the limit is {STEADY_STATE_COEFFICIENT_RTOL:g}')
+    return None

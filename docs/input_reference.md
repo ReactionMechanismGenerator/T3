@@ -96,7 +96,8 @@ t3:
                 # to 224 s). If that is too slow, set a looser value here, e.g. atol: 1e-12, and look at the
                 # result of check_coefficients.
                 # The stirred reactor stands at its steady state for many residence times, where the solver
-                # crawls at a tighter value than 1e-12.
+                # crawls at a tighter value than 1e-12. At a looser one, the coefficients of a trace in a cold
+                # reactor may never stand still, and the run ends with an error (ammonia, 680 K, atol: 1e-6).
                 # With the energy on ('CanteraConstantHP', 'CanteraConstantUV', 'CanteraIDT', 'CanteraRCM')
                 # the coefficients in the ignition are 200 to 1,000,000, far above such noise, and a tight
                 # value can make the solver crawl for hours after the ignition.

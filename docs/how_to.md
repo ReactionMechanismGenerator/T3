@@ -215,6 +215,11 @@ and can be loaded back with `sa_dict_from_yaml()`.
     `get_sa_coefficients()` of the `CanteraJSR` adapter gives one time per
     condition, the one at which the reactor is at its steady state, and
     arrays of one coefficient. T3 ranks a JSR by these and not by the start-up.
+    With SA, the reactor goes on until the coefficients of the species that were
+    asked for stand still, too: none moves by more than 1e-3 of the largest one of
+    its species in one residence time, nor the mole fraction of such a species, if
+    it is under 1e-9, by more than 1e-4 of it. A trace that is so small that it is
+    the noise of the solver never does, and a run that asks for it ends with an error.
 
 !!! Note "PFR with prescribed `T(z)`: SA is indexed by distance"
     The `CanteraPFRTProfile` adapter is the one exception to the time-axis
