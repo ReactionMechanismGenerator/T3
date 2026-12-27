@@ -63,10 +63,12 @@ class SimulateAdapter(ABC):
     def get_idt_by_T(self):
         """
         Finds the ignition point by approximating dT/dt as a first order forward difference
-        and then finds the point of maximum slope.
+        and then finds the point of maximum slope. A mixture that did not ignite has no ignition time.
 
         Returns:
             idt_dict (dict): Dictionary whose keys include 'idt' and 'idt_index' and whose values are lists of
                              the ignition delay time in seconds and index at which idt occurs respectively.
+                             The Cantera reactors with the energy equation on give None for both at a condition
+                             that did not ignite.
         """
         pass

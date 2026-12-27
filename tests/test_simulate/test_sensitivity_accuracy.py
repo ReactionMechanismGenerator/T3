@@ -9,6 +9,7 @@ rate multiplied and divided by 1.01.
 """
 
 import os
+import re
 import shutil
 from contextlib import nullcontext
 from unittest import mock
@@ -23,6 +24,7 @@ from t3.main import T3
 from t3.schema import RMGSpecies, T3Sensitivity
 from t3.simulate import cantera_pfr_t_profile
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
+from t3.simulate.cantera_idt import find_idt_index
 from t3.simulate.factory import simulate_factory
 from t3.utils import cantera_network
 from t3.utils.cantera_network import NoSteadyStateError, load_model, step_within
@@ -929,6 +931,86 @@ def test_stalls_are_reported_for_the_run_that_had_them(tmp_path, stall_in, passe
     (known,) = adapter.detections.values()
     assert (known.passed_over, result[3].passed_over) == passed_over
     assert point['refusal'] is None and point.get('samples_passed_over', 0) == passed_over[1]
+
+
+# ---------------------------------------------------------------------------
+# An ignition time of a plain reactor is one of a mixture that ignited
+# ---------------------------------------------------------------------------
+
+LATE, SMALL_RISE, EARLY = 'steepest rise in the last 10 samples', 'temperature rise under 50 K', 'steepest rise before 1e-12 s'
+
+
+def _run_plain_ignition(tmp_path, method, T, end):
+    """Run H2 with the energy on at 1 bar to ``end``. Returns the result of ``get_idt_by_T()`` and the warnings of T3's log."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, T=T, time=end)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method=method)
+    adapter.simulate()
+    return adapter.get_idt_by_T(), _log_lines(t3, 'warning', '')
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraConstantHP'])
+@pytest.mark.parametrize('T, end, guard, rise, left', [
+    (800, 1.0, LATE, (0, 1), (0.999, 1)),  # The rise would refuse it too.
+    (1000, 1e-4, SMALL_RISE, (-1, 1), (0.999, 1)),  # The steepest sample is in the first 1e-7 s, 1e-8 K under the start.
+    (1000, 0.37, LATE, (60, 200), (0.5, 0.99)),
+], ids=['cold', 'short', 'cut_in_the_rise'])
+def test_ignition_time_of_a_plain_reactor_needs_an_ignition(tmp_path, method, T, end, guard, rise, left):
+    """
+    H2 that did not ignite within the run has no ignition time. One warning gives the condition, the guard that failed, the rise of
+    the temperature at the steepest sample, and how much is left of the fuel.
+    """
+    result, warnings = _run_plain_ignition(tmp_path, method, T, end)
+    assert result == {'idt': [None], 'idt_index': [None]}
+    (warning,) = warnings
+    assert f'T = {T} K, P = 1 bar' in warning and guard in warning
+    assert [clause in warning for clause in (LATE, SMALL_RISE, EARLY)].count(True) == 1
+    (rise_said, left_said, species), = re.findall(r'is (\S+) K above the start; (\S+) of (\S+) is left', warning)
+    assert rise[0] < float(rise_said) < rise[1]
+    assert left[0] < float(left_said) <= left[1] and species == 'H2(1)'
+
+
+@pytest.mark.parametrize('method, expected', [('CanteraConstantUV', 0.37799), ('CanteraConstantHP', 0.46815)])
+def test_ignition_time_of_a_plain_reactor_that_ignited(tmp_path, method, expected):
+    """H2 at 1000 K ignites within 1 s: its time, and no warning."""
+    result, warnings = _run_plain_ignition(tmp_path, method, 1000, 1.0)
+    assert result['idt'] == [pytest.approx(expected, rel=1e-4)]
+    assert result['idt_index'][0] > 0 and warnings == []
+
+
+@pytest.mark.parametrize('guard, refused, accepted', [
+    (LATE, {'steepest': 31}, {'steepest': 30}),
+    (SMALL_RISE, {'rise': 49.9}, {'rise': 50.1}),
+    (EARLY, {'time': 0.99e-12}, {'time': 1.01e-12}),
+], ids=['late', 'small_rise', 'early'])
+def test_ignition_time_has_one_rule_in_both_kinds_of_adapter(tmp_path, guard, refused, accepted):
+    """
+    A made-up trace of 40 samples that one guard alone refuses, and one that just passes it: the ignition adapters' detection by the
+    temperature and the plain adapters give the same verdict on each.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, time=1e-6)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraConstantUV')
+    adapter.simulate()
+    time_data, (temperature_data, *_) = adapter.all_data[0][0], adapter.all_data[0][1]
+    for case, clause in ((refused, guard), (accepted, None)):
+        case = {'steepest': 20, 'rise': 100.0, 'time': 1e-3, **case}
+        steepest = case['steepest']
+        times = np.arange(1, 41) * case['time'] / (steepest + 1)
+        temperatures = np.append(np.linspace(1000, 1000 + case['rise'], steepest + 1), np.full(39 - steepest, 2500.0))
+        history = ct.SolutionArray(ct.Solution(H2_MODEL), len(times), extra={'t': times})
+        history.TP = temperatures, 1e5
+        detection = find_idt_index(history, criterion='max_dTdt')
+        time_data.data, temperature_data.data = times, temperatures
+        t3.logger.reset_mock()
+        result, warnings = adapter.get_idt_by_T(), _log_lines(t3, 'warning', '')
+        if clause is None:
+            assert detection.refusal is None and detection.index == steepest
+            assert result == {'idt': [times[steepest + 1]], 'idt_index': [steepest]} and warnings == []
+        else:
+            assert detection.refusal.value == clause
+            assert result == {'idt': [None], 'idt_index': [None]}
+            assert len(warnings) == 1 and clause in warnings[0]
 
 
 # ---------------------------------------------------------------------------

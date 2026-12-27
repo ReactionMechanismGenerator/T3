@@ -15,7 +15,6 @@ import os
 import traceback
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
-from enum import Enum
 
 import cantera as ct
 import matplotlib.pyplot as plt
@@ -31,7 +30,8 @@ from t3.common import (SA_ATOL_ENERGY_ON, SA_ATOL_ENERGY_ON_MAY_CRAWL, convert_p
 from t3.logger import Logger
 from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
-from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
+from t3.simulate.cantera_base import (Refusal, _is_late_index, _steepest_rise_index, expand_pressures, expand_temperatures,
+                                     find_steepest_heating, match_species_label)
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, no_thermo_report, slope_counts
 
@@ -65,30 +65,6 @@ ADJOINT_DEPRECATION_WARNING = ('idt_sa_method: adjoint is a deprecated alias of 
                                'Use idt_sa_method: forward.')
 EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 4.184e+3}
 P_UNIT_CONVERSION = {'bar': 1, 'atm': 1.01325, 'Pa': 1e-5}
-
-
-class Refusal(str, Enum):
-    """
-    Why the shared detection, :func:`find_idt_index`, reports no ignition for a trace.
-
-    One member per distinct clause. ``FEW_SAMPLES``, ``STALLED``, ``LATE_INDEX`` and ``BEFORE_1E_12_S`` serve every
-    criterion, ``SMALL_RISE`` serves ``max_dTdt`` only, and the other members serve the radical criteria
-    (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
-    :func:`find_idt_index` checks them; a later clause may also hold.
-
-    ``HORIZON_ENDED`` is the radical criteria's last clause: the trace ended while the mixture was still
-    heating (:func:`trace_ended_heating`). Under ``max_dTdt`` such a trace is already refused as ``LATE_INDEX``.
-    """
-    FEW_SAMPLES = 'fewer than two samples'
-    SMALL_RISE = 'temperature rise under 50 K'
-    NO_RADICAL_LABEL = 'no radical label'
-    ALL_ZERO = 'all-zero trace'
-    STALLED = 'the solver stood still at every sample'
-    LATE_INDEX = 'steepest rise in the last 10 samples'
-    BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
-    NO_GROWTH = 'peak under 100 times the first sample'
-    BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
-    HORIZON_ENDED = 'trace ended while the mixture was still heating'
 
 
 @dataclass(frozen=True)
@@ -1991,22 +1967,6 @@ def get_electron_count(species: ct.Species) -> int:
     return round(electrons - species.charge)
 
 
-def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int | None:
-    """
-    Return the index of the steepest rise of ``values`` over ``times``: the argmax of the forward difference
-    quotient over the samples that count, or ``None`` if the solver stood still at every one
-    (:func:`t3.utils.cantera_network.slope_counts`).
-
-    Args:
-        times (np.ndarray): The sample times, at least two.
-        values (np.ndarray): The sampled quantity, one value per time.
-    """
-    counting = np.flatnonzero(counting_samples(times)[:-1])
-    if not len(counting):
-        return None
-    return int(counting[np.argmax(np.diff(values)[counting] / np.diff(times)[counting])])
-
-
 def _find_stalls(times: np.ndarray, values: np.ndarray) -> tuple[int, bool]:
     """
     Return the number of samples at which the solver stood still, and whether one of them has a steeper rise of ``values`` than
@@ -2122,17 +2082,6 @@ class SteepestRiseRows:
         return self.rows[index]
 
 
-def _is_late_index(index: int, n_samples: int) -> bool:
-    """
-    The late-index rule: whether a steepest-rise index falls within the last 10 samples of a trace.
-
-    Args:
-        index (int): The steepest-rise index that :func:`_steepest_rise_index` found.
-        n_samples (int): The number of samples in the trace.
-    """
-    return index > n_samples - 10
-
-
 def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
     """
     Whether a trace ended while the mixture was still heating, so the integration horizon cut it short.
@@ -2212,16 +2161,9 @@ def find_idt_index(time_history: ct.SolutionArray,
                          passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 
     if criterion == 'max_dTdt':
-        T_data = time_history.T
-        idt_index = _steepest_rise_index(times, T_data)
-        if idt_index is None:
-            return refused(Refusal.STALLED)
-        if _is_late_index(idt_index, len(times)):
-            return refused(Refusal.LATE_INDEX)
-        if float(times[idt_index]) < 1e-12:
-            return refused(Refusal.BEFORE_1E_12_S)
-        if T_data[idt_index] - T_data[0] < 50:  # less than 50K rise → no real ignition
-            return refused(Refusal.SMALL_RISE)
+        idt_index, refusal = find_steepest_heating(times, time_history.T)
+        if refusal is not None:
+            return refused(refusal)
         return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=None, peak=None,
                          passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 
