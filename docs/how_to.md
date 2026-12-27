@@ -338,6 +338,8 @@ and the computed thermo-kinetic parameters will be used by RMG in all consecutiv
 T3 computes an entry under a name of its own, e.g., `npropyl` becomes `s0_npropyl`; the log gives this name
 for each entry, and it is the one in ARC's folders and in the libraries.
 All reactants and products of a reaction must also be listed under `species`.
+Entries that differ only in cis and trans, or in another stereochemistry, are one species for T3, as they are
+for RMG, and only the first of them is computed.
 An entry that is added to the QM section after the project has begun is not computed; T3 names such a species
 in a warning.
 

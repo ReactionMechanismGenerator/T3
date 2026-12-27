@@ -863,8 +863,9 @@ class T3:
         would ask for them again. ARC gets each species as the user wrote it, but by T3's label.
 
         Raises:
-            ValueError: If a species has no structure, if two different species have one label, or if a reaction has a
-                        species that the qm block does not list.
+            ValueError: If a species has no structure, if two different species have one label, if two species have one
+                        structure and different multiplicities, or if a reaction has a species that the qm block does
+                        not list.
         """
         species, transition_states = self._read_input_species()
         by_label = dict()
@@ -899,6 +900,14 @@ class T3:
             reasons = reason if arc_species.compute_thermo else f'{reason}, no need to compute thermo'
             key = self.get_species_key(species=t3_species)
             if key in queued_species:
+                first = queued_species[key]
+                if arc_species.multiplicity != first.multiplicity:
+                    # T3 and RMG tell species apart by their graphs, and the user gave one graph for two spin states.
+                    raise ValueError(f'Species {name} and {first.original_label or self.species[key].label} of the qm '
+                                     f'block have the same structure and different multiplicities '
+                                     f'({arc_species.multiplicity} and {first.multiplicity}). To have both computed, '
+                                     f'give each its own structure by an adjacency list ("adjlist" in place of '
+                                     f'"smiles") that shows the unpaired electrons and lone pairs of its spin state.')
                 self.add_species(species=t3_species, reasons=reasons)
                 if arc_species.compute_thermo:
                     queued_species[key].compute_thermo = True

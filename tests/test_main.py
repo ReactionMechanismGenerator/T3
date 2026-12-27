@@ -4296,7 +4296,7 @@ def test_arc_again_moves_the_restart_files_of_earlier_runs(minimal_project_direc
     assert all(f'earlier ARC run was moved to {path}\n' in log for path in paths)
 
 
-NOT_QUEUED_AGAIN_WARNING ='were asked for before, were not computed, and are not queued again'
+NOT_QUEUED_AGAIN_WARNING = 'were asked for before, were not computed, and are not queued again'
 
 
 def test_no_empty_arc_run_over_an_ended_one(minimal_project_directory, monkeypatch):
@@ -4814,6 +4814,31 @@ def test_input_species_with_one_label_for_two_molecules(minimal_project_director
     error, _ = _execute(t3, monkeypatch)
     assert isinstance(error, ValueError) and 'two different species with the label C3H7' in str(error)
     assert (rmg_runs, arc_runs) == ([], [])
+
+
+@pytest.mark.parametrize('labels', [('CH2(T)', 'CH2(S)'), ('CH2', 'CH2')], ids=['two labels', 'one label'])
+def test_input_species_with_one_structure_for_two_spin_states(minimal_project_directory, monkeypatch, labels):
+    """One structure with two multiplicities is an error before anything runs: only one of the two would be computed."""
+    species = [{'label': label, 'smiles': '[CH2]', 'multiplicity': multiplicity}
+               for label, multiplicity in zip(labels, (3, 1))]
+    t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, ValueError)
+    assert f'Species {labels[1]} and {labels[0]} of the qm block' in str(error)
+    assert 'different multiplicities (1 and 3)' in str(error)
+    assert 'adjacency list' in str(error) and '"adjlist"' in str(error)
+    assert (rmg_runs, arc_runs) == ([], [])
+
+
+def test_input_species_two_spin_states_by_their_structures(minimal_project_directory, monkeypatch):
+    """Each spin state given by its own adjacency list is computed, as the error for one structure advises."""
+    hydrogens = '2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
+    species = [{'label': 'CH2_T', 'adjlist': f'1 C u2 p0 c0 {{2,S}} {{3,S}}\n{hydrogens}', 'multiplicity': 3},
+               {'label': 'CH2_S', 'adjlist': f'1 C u0 p1 c0 {{2,S}} {{3,S}}\n{hydrogens}', 'multiplicity': 1}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [(['s0_CH2_T', 's1_CH2_S'], [])]
+    assert [species.multiplicity for species in t3.species.values()] == [3, 1]
 
 
 def test_input_species_missing_in_a_reaction(minimal_project_directory, monkeypatch):
