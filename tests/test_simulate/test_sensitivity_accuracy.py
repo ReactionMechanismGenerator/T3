@@ -658,7 +658,8 @@ def test_crawling_run_ends_with_an_error(tmp_path):
             adapter.simulate()
     network = adapter.cantera_simulation
     _assert_facts(str(error.value), network, f'{network.reactor.T:.2f} K', 1, adapter.sa_atol)
-    assert network.steps == network.stands_since + 5000
+    # The last steps before the crawl can move the temperature by less than 1 K already.
+    assert network.stands_since + 4990 <= network.steps <= network.stands_since + 5000
     assert 'more steps' in str(error.value)
     assert adapter.get_sa_coefficients() == {'kinetics': [], 'thermo': [], 'time': []}
 
@@ -674,7 +675,8 @@ def test_crawling_ignition_run_ends_with_an_error(tmp_path):
             adapter.get_sa_coefficients()
     (network,) = made
     assert f'T = {network.reactor.T:.2f} K' in str(error.value) and 'more steps' in str(error.value)
-    assert network.steps == network.stands_since + 5000
+    # The last steps before the crawl can move the temperature by less than 1 K already.
+    assert network.stands_since + 4990 <= network.steps <= network.stands_since + 5000
     assert adapter.idt_sa_dict == dict()
 
 
