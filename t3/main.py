@@ -1649,6 +1649,13 @@ class T3:
         tic = datetime.datetime.now()
         arc = ARC(**arc_kwargs)
         if input_file_path is None:
+            # The restart file of an earlier run in this folder: if T3 stopped before ARC saves its own one, a restart
+            # would resume the earlier run. It is moved after ARC's constructor, which archives a copy of it.
+            if os.path.isfile(self.paths['ARC restart']):
+                earlier_path = os.path.join(self.paths['ARC'],
+                                            f'restart_of_an_earlier_run_{tic:%Y-%m-%d_%H%M%S_%f}.yml')
+                os.replace(self.paths['ARC restart'], earlier_path)
+                self.logger.info(f'The restart file of an earlier ARC run was moved to {earlier_path}')
             # Also over the input file of an earlier run in this folder: a restart may start ARC again from this file.
             save_yaml_file(path=self.paths['ARC input'], content=arc.as_dict())
 

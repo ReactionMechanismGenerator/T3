@@ -4234,7 +4234,69 @@ def test_arc_again_after_a_corrected_setting(minimal_project_directory, monkeypa
     assert warnings_and_errors(log) == []
 
 
-NOT_QUEUED_AGAIN_WARNING = 'were asked for before, were not computed, and are not queued again'
+def test_arc_again_beside_the_restart_file_of_an_earlier_run(minimal_project_directory, monkeypatch):
+    """
+    T3 starts a new ARC run in the folder of an ended one, and dies before ARC saves its first restart file. The next
+    T3 starts the new run again and does not resume the ended one. ARC's constructor still finds the old file.
+    """
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(t3)
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'the_ended_run', 'species': [], 'reactions': []})
+    there = dict()
+
+    def watch(step: str):
+        there[step] = os.path.isfile(t3.paths['ARC restart'])
+        die_as_arc_executes(step)
+
+    replace_arc_class(t3, monkeypatch, watch=watch)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(arc_kwargs=t3.qm)
+
+    asked = []
+    second, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, asked=asked)
+    error, _ = _execute(second, monkeypatch)
+    assert error is None
+    assert (len(arc_runs), asked) == (1, [ALL_ASKED])
+    assert arc_runs[0][1] != 'the_ended_run'
+    assert get_states(second) == ALL_ASKED_CONVERGED
+    assert there == {'constructor': True, 'execute': False}
+
+
+def test_arc_again_keeps_the_restart_file_that_it_resumes(minimal_project_directory, monkeypatch):
+    """T3 resumes ARC from its restart file and dies before ARC saves it anew: the file is still there."""
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(t3.paths['ARC'])
+    save_yaml_file(path=t3.paths['ARC restart'],
+                   content={'project': 'the_stopped_run', 'species': [spc.as_dict() for spc in t3.qm['species'][:1]],
+                            'reactions': []})
+    replace_arc_class(t3, monkeypatch, watch=die_as_arc_executes)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    assert read_yaml_file(t3.paths['ARC restart'])['project'] == 'the_stopped_run'
+    assert t3.check_arc_status() == (True, False)
+
+
+def test_arc_again_moves_the_restart_files_of_earlier_runs(minimal_project_directory, monkeypatch):
+    """
+    Two new ARC runs, each beside the restart file of an earlier one. This ARC archives nothing, and both files are
+    still on disk with their content, each under a name of its own that the log gives.
+    """
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(t3.paths['ARC'])
+    replace_arc_class(t3, monkeypatch, watch=die_as_arc_executes)
+    for project in ('the_first_run', 'the_second_run'):
+        save_yaml_file(path=t3.paths['ARC restart'], content={'project': project})
+        with pytest.raises(KeyboardInterrupt):
+            t3.run_arc(arc_kwargs=t3.qm)
+        assert not os.path.isfile(t3.paths['ARC restart'])
+    paths = [os.path.join(t3.paths['ARC'], name) for name in sorted(os.listdir(t3.paths['ARC']))
+             if name.startswith('restart')]
+    assert [read_yaml_file(path)['project'] for path in paths] == ['the_first_run', 'the_second_run']
+    log = read_t3_log(t3)
+    assert all(f'earlier ARC run was moved to {path}\n' in log for path in paths)
+
+
+NOT_QUEUED_AGAIN_WARNING ='were asked for before, were not computed, and are not queued again'
 
 
 def test_no_empty_arc_run_over_an_ended_one(minimal_project_directory, monkeypatch):
