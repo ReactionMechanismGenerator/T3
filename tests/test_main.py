@@ -3529,6 +3529,37 @@ def test_restart_over_a_marker_of_an_older_t3(minimal_project_directory, monkeyp
                                     reactions=[label for label in (LEFT_OUT_RXN, KEPT_RXN) if label not in causes])
 
 
+def test_restart_over_a_version_3_marker_without_a_recorded_cause(minimal_project_directory, monkeypatch):
+    """What ARC left out of its libraries without a recorded cause is not refined either, and T3 says so."""
+    build_project_of_an_older_t3(minimal_project_directory, left_out=True,
+                                 marker='ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    t3, rmg_runs, asked = reopen_project(minimal_project_directory)
+    output_path = os.path.join(t3.paths['ARC'], 'output', 'output.yml')
+    arc_output = read_yaml_file(output_path)
+    for record in arc_output['species']:
+        record['statmech_failure'] = None
+    for record in arc_output['reactions']:
+        record['kinetics'] = {'n': 2.0}
+    save_yaml_file(path=output_path, content=arc_output)
+    assert LEFT_OUT_SPC not in read_thermo_library(t3.paths['ARC thermo lib'])
+    with open(os.path.join(t3.paths['ARC kinetics lib'], 'reactions.py')) as f:
+        assert [entry.label for entry in parse_rmg_library(f.read()).entries] == [KEPT_RXN]
+
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert {label: state for label, state in get_states(t3).items() if state != (T3Status.CONVERGED, None)} == \
+        {LEFT_OUT_SPC: (T3Status.SKIPPED, None), LEFT_OUT_RXN: (T3Status.SKIPPED, None)}
+    assert [line for line in log.splitlines() if line.startswith('WARNING') and ' is not refined: ' in line] == [
+        f'WARNING: The thermo of species {LEFT_OUT_SPC} is not refined: ARC left it out of its thermo library '
+        f'(cause unknown). RMG will use its own estimate.',
+        f'WARNING: The rate of reaction {LEFT_OUT_RXN} is not refined: ARC left it out of its kinetics library '
+        f'(cause unknown). RMG will use its own estimate.']
+    assert end_block(log) == ['Not refined (2); RMG uses its own estimate unless the cause says otherwise:',
+                              f'{LEFT_OUT_SPC} (status: Skipped, cause: cause unknown)',
+                              f'{LEFT_OUT_RXN} (status: Skipped, cause: cause unknown)']
+
+
 @pytest.mark.parametrize('marker', [
     pytest.param(b'ARC finalization completed (v99) at 2026-12-01T00:00:00\n', id='version 99'),
     pytest.param(b'ARC finalization completed (v2', id='cut short'),
