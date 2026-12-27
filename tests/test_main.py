@@ -1023,6 +1023,26 @@ def test_refined_thermo_state_survives_a_restart_and_a_redo(tmp_path):
     assert read_libraries() == libraries
 
 
+@pytest.mark.parametrize('entries, assert_not_refined', [
+    pytest.param({OTHER: OTHER_SMILES}, assert_left_out, id='left out'),
+    pytest.param({JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES}, assert_marked, id='marked'),
+])
+def test_refined_thermo_is_judged_over_a_version_2_marker(tmp_path, entries, assert_not_refined):
+    """Test that a species that an older T3 counted as converged is judged, although that T3 left its marker"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER)],
+                          entries=entries)
+    for species in t3.species.values():
+        species.t3_status = T3Status.CONVERGED
+    # The text is typed out, since a text built from the constant would always be of the present version.
+    with open(t3.paths['ARC finalization marker'], 'w') as f:
+        f.write('ARC finalization completed (v2) at 2026-12-01T00:00:00\n')
+    t3.process_arc_run()
+    assert_not_refined(t3, 'gfn2', 'cbs-qb3')
+    assert_other_species_is_refined(t3)
+    assert list(read_thermo_library(t3.paths['shared T3 thermo lib'])) == [OTHER]
+    assert t3.check_arc_finalization_complete() is True
+
+
 @pytest.mark.parametrize('judged_kwargs', [{'thermo_method': 'Library'},
                                            {'reasons': ['(i 1) no need to compute thermo', 'no need to compute thermo']}])
 def test_refined_thermo_not_asked_for(tmp_path, judged_kwargs):
