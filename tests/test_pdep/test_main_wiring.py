@@ -2149,12 +2149,14 @@ class TestProcessArcRunHybridWiring(object):
     @pytest.mark.parametrize('marker_text', [
         pytest.param('ARC finalization completed at 2026-01-01T00:00:00\n', id='unversioned'),
         pytest.param('ARC finalization completed (v2) at 2026-01-01T00:00:00\n', id='version 2'),
+        pytest.param('ARC finalization completed (v3) at 2026-01-01T00:00:00\n', id='version 3'),
     ])
     def test_a_legacy_marker_reads_as_not_finalized(self, tmp_path, marker_text):
         """Marker versioning, backward direction: a marker written by an older format (the bare
-        legacy text with no version token, or version 2) must read as NOT finalized -- the first was
-        written by a finalization that never produced hybrid network inputs, the second by one that
-        never judged ARC's thermo, and trusting it would skip that step forever. The legacy texts
+        legacy text with no version token, version 2, or version 3) must read as NOT finalized -- the
+        first was written by a finalization that never produced hybrid network inputs, the second by
+        one that never judged ARC's thermo, the third by one that never checked that each reaction has
+        a rate, and trusting it would skip that step forever. The legacy texts
         are pinned literally here on purpose: writing them via the (now versioned) constant would
         make this test vacuously compare the marker with itself."""
         t3 = _build_t3(tmp_path)
@@ -2190,10 +2192,11 @@ class TestProcessArcRunHybridWiring(object):
     @pytest.mark.parametrize('marker_text', [
         pytest.param('ARC finalization completed at 2026-01-01T00:00:00\n', id='unversioned'),
         pytest.param('ARC finalization completed (v2) at 2026-01-01T00:00:00\n', id='version 2'),
+        pytest.param('ARC finalization completed (v3) at 2026-01-01T00:00:00\n', id='version 3'),
     ])
     def test_process_arc_run_redoes_finalization_over_a_legacy_marker(self, tmp_path, marker_text):
-        """End-to-end consequence of marker versioning: with an older marker (unversioned, or version
-        2) on disk and real queued work present, process_arc_run() must NOT take the already-finalized
+        """End-to-end consequence of marker versioning: with an older marker (unversioned, version 2
+        or version 3) on disk and real queued work present, process_arc_run() must NOT take the already-finalized
         short-circuit -- it must redo finalization (capture + hybrid write) and leave a
         current-version marker behind."""
         t3 = _build_t3(tmp_path)
