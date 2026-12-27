@@ -33,6 +33,7 @@ H2_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test', 
 NH3_MODEL = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
 H2_MIX = {'H2': 0.67, 'O2': 0.33}
 CH4_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_4', IN_ITERATION)
+HEPTANE_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_1', IN_ITERATION)
 NH3_MIX = {'NH3': 0.5, 'O2': 0.25, 'N2': 0.25}
 CH4_MIX = {'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': 7.52}  # Without equivalence ratios, the ignition adapter takes full names.
 # NH2(6) + OH(27) <=> H2O(29) + NH(S)(71), counted from 1 as T3 does.
@@ -237,8 +238,9 @@ def test_tolerance_that_reaches_the_solver(tmp_path, networks, method, given):
     """The solver gets the default of the adapter's kind of reactor, or the user's value whatever the adapter."""
     is_ignition = method in ('CanteraIDT', 'CanteraRCM')
     mix = {'H2(1)': 0.67, 'O2(2)': 0.33} if is_ignition else H2_MIX
+    # Nothing ignites within max_idt; without an end slope, the ignition adapters run such a point too.
     t3 = _make_t3(tmp_path, H2_MODEL, mix, () if is_ignition else ['H'], time=1e-3, idt_sa_method='forward', max_idt=1e-6,
-                  save_sa_yaml=False, **given)
+                  idt_sa_end_slope=None, save_sa_yaml=False, **given)
     adapter = _make_adapter(t3, () if is_ignition else ['H'], method)
     if is_ignition:
         adapter.get_sa_coefficients()
@@ -702,6 +704,159 @@ def test_moving_ignition_run_is_not_ended(tmp_path):
     t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1200, P=10, idt_sa_method='forward', save_sa_yaml=False, max_idt=0.01)
     adapter = _make_adapter(t3, method='CanteraIDT')
     assert len(adapter.get_sa_coefficients()['kinetics']['IDT'][0][0][10][1200]) == 10
+
+
+# ---------------------------------------------------------------------------
+# The end of a forward ignition run
+# ---------------------------------------------------------------------------
+
+H2_IGNITION_MIX = {'H2(1)': 0.67, 'O2(2)': 0.33}
+
+
+def _run_forward(tmp_path, networks, model, mix, T, P, known_times=1.0, **sensitivity):
+    """
+    Run T3's forward SA of one ignition point after ``simulate()``. The ignition time that ``simulate()`` found is multiplied by
+    ``known_times`` before. Returns the T3 object, whose logger is a mock, the adapter, the known time, what the run with
+    sensitivities returned, and its network, or ``None`` if there was no such run.
+    """
+    t3 = _make_t3(tmp_path, model, mix, T=T, P=P, idt_sa_method='forward', **sensitivity)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    points = adapter.reactor_idt_dict[0][0][P]
+    if points[T] is not None:
+        points[T] *= known_times
+    returned, run_point = list(), adapter._simulate_idt_forward_sa
+    with mock.patch.object(adapter, '_simulate_idt_forward_sa', side_effect=lambda **kw: returned.append(run_point(**kw)) or returned[-1]):
+        adapter.get_sa_coefficients()
+    (result,) = returned
+    runs = [network for network in networks if network.n_sensitivity_params]
+    assert len(runs) <= 1
+    return t3, adapter, points[T], result, runs[0] if runs else None
+
+
+@pytest.mark.parametrize('model, mix, T, P', [(CH4_MODEL, CH4_MIX, 1600, 10), (H2_MODEL, H2_IGNITION_MIX, 1000, 1)])
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_dTdt'])
+def test_forward_run_ends_after_the_ignition_with_the_same_result(tmp_path, networks, model, mix, T, P, criterion):
+    """
+    The ignition time and all coefficients are bit for bit those of a run to ``max_idt``, with fewer steps. One line in the log
+    gives the point, the ignition time, the end, and the steps between them.
+    """
+    t3, _, known, short, run = _run_forward(tmp_path / 'short', networks, model, mix, T, P, idt_criterion=criterion)
+    networks.clear()
+    whole_t3, _, _, whole, whole_run = _run_forward(tmp_path / 'whole', networks, model, mix, T, P, idt_criterion=criterion,
+                                                    idt_sa_end_slope=None)
+    assert short[0] == whole[0] == pytest.approx(known, rel=1e-3)
+    assert short[1] == whole[1] and short[2] == whole[2]  # Equal floats, in the same places.
+    assert len(short[1]) > 10 and len(short[2]) > 5
+    assert short[3].index == whole[3].index and short[3].watched == whole[3].watched
+
+    assert whole_run.time >= 1.0
+    assert short[0] < run.time < 1.01 * short[0]
+    steps, whole_steps = run.solver_stats['steps'], whole_run.solver_stats['steps']
+    assert steps < 0.95 * whole_steps
+    (line,) = _log_lines(t3, 'info', 'steps after the ignition')
+    assert f'T={float(T)} K, P={float(P)} bar' in line
+    assert f'{short[0]:.6g} s' in line and f'{run.time:.6g} s' in line and f'{steps - 1 - short[3].index} steps' in line
+    assert _log_lines(whole_t3, 'info', 'steps after the ignition') == []
+    assert _log_lines(t3, 'warning', '') == _log_lines(whole_t3, 'warning', '') == []
+
+
+def test_forward_run_at_a_tight_tolerance_ends_before_it_crawls(tmp_path, networks):
+    """H2 at 1e-12, where the solver crawls soon after the ignition: the run ends before that, with the leading reactions."""
+    _, adapter, known, (idt, kinetics, _, _), run = _run_forward(tmp_path, networks, H2_MODEL, H2_IGNITION_MIX, 1000, 1, atol=1e-12)
+    assert run.atol_sensitivity == 1e-12
+    assert idt == pytest.approx(known, rel=1e-5) and run.time < 1.0001 * idt
+    assert run.solver_stats['steps'] < 4000
+    assert sorted(kinetics, key=lambda j: -abs(kinetics[j]))[:3] == [1, 7, 6]  # As at constant pressure, by finite differences.
+
+
+class StateOnlyReactor(ct.IdealGasReactor):
+    """A reactor that takes no sensitivity parameter, for a run of the state alone."""
+    def add_sensitivity_reaction(self, m):
+        pass
+
+    def add_sensitivity_species_enthalpy(self, k):
+        pass
+
+
+def test_forward_run_does_not_end_after_a_cool_flame(tmp_path):
+    """
+    n-Heptane at 800 K and 10 bar: OH rises first in the cool flame, near 1 ms, falls, and rises again in the ignition near 2.3 ms.
+    The run ends after the second rise. The state alone is integrated here.
+    """
+    traces = list()
+
+    class StateOnlyNetwork(REAL_NETWORK):
+        def __init__(self, reactors):
+            super().__init__(reactors)
+            self.reactor, self.trace = reactors[0], list()
+            traces.append(self.trace)
+
+        def step(self):
+            time = super().step()
+            self.trace.append((time, self.reactor.thermo.X[self.reactor.thermo.species_index('oh')]))
+            return time
+
+        def sensitivity(self, component, p, r=0):
+            return 1.0
+
+    t3 = _make_t3(tmp_path, HEPTANE_MODEL, {'nc7h16': 1.0, 'o2': 11.0, 'n2': 41.36}, T=800, P=10, idt_sa_method='forward',
+                  save_sa_yaml=False, max_idt=0.01)
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    with mock.patch.object(ct, 'ReactorNet', StateOnlyNetwork):
+        adapter.simulate()
+        with mock.patch.object(adapter, '_create_reactor', side_effect=lambda model, energy: StateOnlyReactor(model, energy=energy)):
+            idt, _, _, _ = adapter._simulate_idt_forward_sa(r=0, t=800.0, p=10.0, x={'nc7h16': 1.0, 'o2': 11.0, 'n2': 41.36},
+                                                            phi=None, infile=t3.paths['cantera annotated'])
+    known = adapter.reactor_idt_dict[0][0][10][800]
+    assert known == pytest.approx(2.283e-3, rel=0.01) and idt == pytest.approx(known, rel=1e-3)
+    times, oh = np.array(traces[-1]).T
+    slopes = np.diff(oh) / np.diff(times)
+    early = times[:-1] < 0.8 * known
+    cool_flame = int(np.argmax(np.where(early, slopes, -np.inf)))
+    assert 0.8e-3 < times[cool_flame] < 1.2e-3
+    assert slopes[cool_flame:][early[cool_flame:]].min() < 0.1 * slopes[cool_flame]  # The first rise is over before the second one.
+    assert known < times[-1] < 1.01 * known
+
+
+@pytest.mark.parametrize('known_times', [1.02, 0.98])
+def test_forward_run_whose_rise_is_not_at_the_known_time(tmp_path, networks, known_times):
+    """The known time is 2 % off the rise of the run with sensitivities: the run goes to ``max_idt``, with one warning."""
+    t3, _, known, result, run = _run_forward(tmp_path / 'off', networks, H2_MODEL, H2_IGNITION_MIX, 1000, 1, known_times=known_times)
+    assert run.time >= 1.0
+    (warning,) = _log_lines(t3, 'warning', '')
+    assert f'{known:.6g} s' in warning and f'{result[0]:.6g} s' in warning and 'max_idt' in warning
+    assert _log_lines(t3, 'info', 'steps after the ignition') == []
+    networks.clear()
+    _, _, _, whole, _ = _run_forward(tmp_path / 'whole', networks, H2_MODEL, H2_IGNITION_MIX, 1000, 1, idt_sa_end_slope=None)
+    assert result[:3] == whole[:3]
+
+
+def test_forward_run_of_a_refused_point(tmp_path, networks, caplog):
+    """Methane at 800 K does not ignite within 1 s: no coefficients, one line with the reason, and the reason in the report."""
+    with caplog.at_level('INFO', logger='t3.simulate.cantera_idt'):
+        t3, adapter, known, result, _ = _run_forward(tmp_path, networks, CH4_MODEL, CH4_MIX, 800, 10)
+    assert known is None and result[:3] == (None, dict(), dict())
+    assert adapter.idt_sa_dict == {'thermo': {'IDT': {0: {}}}, 'kinetics': {'IDT': {0: {}}}}
+    (line,) = [record.getMessage() for record in caplog.records if 'point skipped' in record.getMessage()]
+    assert 'T=800.0 K' in line and 'steepest rise in the last 10 samples' in line and 'raise sensitivity.max_idt' in line
+    (point,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors'][0]['points']
+    assert point == {'phi': 0, 'P': 10.0, 'T': 800.0, 'idt': None, 'idt_species': 'OH(6)',
+                     'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}
+
+
+def test_forward_run_without_a_known_time(tmp_path, networks):
+    """An adapter whose ignition times were set from elsewhere: the run goes to ``max_idt``, without a warning."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method='forward')
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.reactor_idt_dict = {0: {0: {1.0: {1000.0: 0.378}}}}
+    coefficients = adapter.get_sa_coefficients()['kinetics']['IDT'][0][0][1.0][1000.0]
+    assert len(coefficients) == 10
+    (run,) = networks
+    assert run.time >= 1.0
+    assert _log_lines(t3, 'warning', '') == _log_lines(t3, 'info', 'steps after the ignition') == []
 
 
 # ---------------------------------------------------------------------------

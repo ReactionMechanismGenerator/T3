@@ -14,7 +14,7 @@ import math
 import os
 import traceback
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 import cantera as ct
@@ -44,6 +44,11 @@ SA_UNRELIABLE_FRACTION = 0.1
 # Smallest peak mole fraction of the watched radical that counts as a radical pool (0.1 ppm). Below it the
 # radical is initiation residue, not an ignition; a fuel diluted to 0.02 % still ignites with ~1 ppm OH.
 MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
+# The end of a forward run with sensitivities (idt_sa_end_slope). The run without them gave the ignition time before; the
+# two runs take other steps, so the first number says when that time counts as reached, and the second one how far the
+# steepest rise of this run may be from it.
+KNOWN_IDT_REACHED = 1e-3
+KNOWN_IDT_AGREES = 0.01
 # Atomic numbers of element labels RMG mechanisms may declare and that Cantera's Element() rejects (T, Ci, Oi, X),
 # plus D, which Cantera 3.2 resolves as deuterium. get_atomic_number() asks Cantera first and reads this map only
 # for a label Cantera rejects; any other rejected label raises. Tripwire: no species composition in T3's test
@@ -211,6 +216,7 @@ class CanteraIDT(SimulateAdapter):
         sensitivity = self.t3.get('sensitivity', {})
         self.idt_criterion = sensitivity.get('idt_criterion', 'max_dOHdt')
         self.idt_sa_method = sensitivity.get('idt_sa_method', 'brute_force')
+        self.idt_sa_end_slope = sensitivity.get('idt_sa_end_slope', 0.1)
         self.idt_sa_top_rop = {'thermo': sensitivity.get('idt_sa_top_rop_species', None),
                                'kinetics': sensitivity.get('idt_sa_top_rop_reactions', None)}
         self.delta_h = sensitivity.get('delta_h', DELTA_H)
@@ -1103,14 +1109,20 @@ class CanteraIDT(SimulateAdapter):
             sa_observable: The species or ``'temperature'`` whose sensitivity is
                 extracted at each time step. If ``None``, determined automatically
                 from ``self.idt_criterion`` and ``self.radical_label``.
-            max_idt: The integration horizon, seconds; :attr:`max_idt` when omitted, so
-                this path integrates as far as the production path does.
+            max_idt: The integration horizon, seconds; :attr:`max_idt` when omitted, the
+                horizon of the production path.
 
         The ignition sample is located by :func:`find_idt_index`, the same detection
         (with the same guards) that :func:`compute_idt` applies on the production path,
         so this path cannot report an ignition that the production path voids. Until the trace
         is complete, only the coefficients at the samples it can still select are kept, one row
         per watchable series (:class:`SteepestRiseRows`).
+
+        If :meth:`simulate` has found the ignition of this point, the run ends before ``max_idt``: when it has reached
+        that time, its steepest rise so far lies there, and the slope of the watched series has fallen below
+        :attr:`idt_sa_end_slope` of the steepest one. The known time is needed, since a cool flame gives a rise of its own
+        before the ignition. The ignition sample is then the steepest rise of the same series, and the guards, which need
+        the rest of the trace, are not asked again: the point has passed them. A point that they refused is not run.
 
         Returns:
             (idt, kinetics_sa, thermo_sa, detection) where kinetics_sa and thermo_sa are dicts
@@ -1125,6 +1137,9 @@ class CanteraIDT(SimulateAdapter):
             SolverStalledError: If the run stands still, or crawls after the ignition, see :func:`check_solver_progress`.
         """
         max_idt = self._horizon(max_idt)
+        known_idt, known = self._known_ignition(r, t, p, phi, energy, max_idt)
+        if known is not None and known.refusal is not None:
+            return None, dict(), dict(), known
         model = load_model(infile)
         model.TPX = t, p * 1e5, x
         reactor = self._create_reactor(model, energy)
@@ -1143,17 +1158,18 @@ class CanteraIDT(SimulateAdapter):
 
         time_history = ct.SolutionArray(model, extra='t')
         watches_temperature = self.idt_criterion == 'max_dTdt'
-        watched_indices = [model.species_index(label) for label in self._watchable_species()]
+        watchable = self._watchable_species()
+        watched_indices = [model.species_index(label) for label in watchable]
         rows = SteepestRiseRows(n_series=1 if watches_temperature else len(watched_indices))
+        series = 0 if known is None or watches_temperature else watchable.index(known.watched)
 
         obs_name = self._forward_observable(sa_observable)
 
-        time_, step, times, temperatures = 0.0, 0, list(), list()
+        time_, step, times, temperatures, ended = 0.0, 0, list(), list(), False
         while time_ < max_idt:
             time_ = net.step()
             times.append(time_)
             temperatures.append(reactor.T)
-            check_solver_progress(times, temperatures, reactor.thermo.P, self.sa_atol, end=max_idt, logger=self.logger)
             time_history.append(reactor.thermo.state, t=time_)
             # Extract SA for the observable at this time step
             n_params = n_reactions + n_species
@@ -1167,15 +1183,32 @@ class CanteraIDT(SimulateAdapter):
             values = np.array([reactor.thermo.T]) if watches_temperature else reactor.thermo.X[watched_indices]
             rows.update(time_, values, sa_row)
             step += 1
+            if known is not None and time_ >= known_idt * (1 - KNOWN_IDT_REACHED) \
+                    and abs(times[rows.indices[series]] - known_idt) <= KNOWN_IDT_AGREES * known_idt \
+                    and rows.last_slope_share(series) < self.idt_sa_end_slope:
+                ended = True
+                break
+            check_solver_progress(times, temperatures, reactor.thermo.P, self.sa_atol, end=max_idt, logger=self.logger)
 
         radical = self._select_idt_radical(time_history)
-        detection = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
+        if ended:
+            detection = replace(known, index=int(rows.indices[series]))
+        else:
+            detection = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
         if detection.index is None:
             return None, dict(), dict(), detection
 
         idt_idx = detection.index
         idt = float(time_history.t[idt_idx])
         sa_at_idt = rows.row(idt_idx)
+        point = f'reactor {r}, T={t} K, P={p} bar, phi={phi}'
+        if ended:
+            (self.logger or py_logger).info(f'Forward IDT SA at {point}: ignition at {idt:.6g} s, the run ended at {time_:.6g} s, '
+                                            f'{step - 1 - idt_idx} steps after the ignition.')
+        elif known is not None and abs(idt - known_idt) > KNOWN_IDT_AGREES * known_idt:
+            (self.logger or py_logger).warning(
+                f'Forward IDT SA at {point}: the steepest rise is at {idt:.6g} s, over {KNOWN_IDT_AGREES:.0%} from the ignition '
+                f'time of the run without sensitivities, {known_idt:.6g} s. The run went to max_idt = {max_idt:g} s.')
 
         kinetics_sa: dict[int, float] = dict()
         thermo_sa: dict[int, float] = dict()
@@ -1187,6 +1220,35 @@ class CanteraIDT(SimulateAdapter):
                 thermo_sa[j] = float(sa_at_idt[n_reactions + j])
 
         return idt, kinetics_sa, thermo_sa, detection
+
+    def _known_ignition(self,
+                        r: int,
+                        t: float,
+                        p: float,
+                        phi: float | None,
+                        energy: str,
+                        max_idt: float,
+                        ) -> tuple[float | None, Detection | None]:
+        """
+        Return the ignition time and the :class:`Detection` that :meth:`simulate` found for a point, for the end of the
+        forward run with sensitivities. The time is ``None`` for a point that the detection refused.
+
+        Both are ``None``, and the run goes to ``max_idt``, if :attr:`idt_sa_end_slope` is ``None``, if the ignition times
+        did not come from :meth:`simulate`, or if it ran the point another way.
+
+        Args:
+            r (int): The reactor index.
+            t (float): Initial temperature, K.
+            p (float): Initial pressure, bar.
+            phi (float | None): The equivalence ratio, ``None`` if the reactor has none.
+            energy (str): Cantera reactor energy mode; :meth:`simulate` has it on.
+            max_idt (float): The integration horizon, seconds.
+        """
+        key_phi = phi if phi is not None else 0
+        detection = self.detections.get((r, key_phi, p, t))
+        if self.idt_sa_end_slope is None or detection is None or energy != 'on' or max_idt != self.max_idt:
+            return None, None
+        return self.reactor_idt_dict[r][key_phi][p][t], detection
 
     def _forward_observable(self, sa_observable: str | None) -> str:
         """
@@ -1938,6 +2000,7 @@ class SteepestRiseRows:
         self.indices: np.ndarray = np.zeros(n_series, dtype=int)
         self.rows: dict[int, np.ndarray] = dict()
         self._slopes: np.ndarray | None = None  # The steepest slope of each series so far.
+        self._last_slopes: np.ndarray | None = None  # The slope of each series between the last two samples.
         # The last sample: its index, time, values and row.
         self._last: tuple[int, float, np.ndarray, np.ndarray] | None = None
 
@@ -1956,6 +2019,7 @@ class SteepestRiseRows:
         last_index, last_time, last_values, last_row = self._last
         self._last = (last_index + 1, time, values, row)
         slopes = (values - last_values) / ((time - last_time) or np.finfo(float).tiny)
+        self._last_slopes = slopes
         if self._slopes is None:
             self._slopes = slopes
             steeper = np.ones(len(slopes), dtype=bool)
@@ -1966,6 +2030,18 @@ class SteepestRiseRows:
             self.indices[steeper] = last_index
             self.rows[last_index] = last_row
             self.rows = {index: self.rows[index] for index in set(self.indices.tolist())}
+
+    def last_slope_share(self, series: int) -> float:
+        """
+        Return the last slope of a series as a part of its steepest one: 1 while it still gets steeper, negative while the
+        series falls, and infinite if it has not risen yet.
+
+        Args:
+            series (int): The series, by its place in the values.
+        """
+        if self._slopes is None or not self._slopes[series] > 0:
+            return math.inf
+        return float(self._last_slopes[series] / self._slopes[series])
 
     def row(self, index: int) -> np.ndarray:
         """

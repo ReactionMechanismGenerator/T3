@@ -157,6 +157,19 @@ t3:
                                 # 'forward': Cantera built-in forward SA (one simulation per condition,
                                 #   whose cost grows with the number of reactions and species)
                                 # 'adjoint': deprecated alias of 'forward', runs the same method and warns
+    idt_sa_end_slope: 0.1  # optional, forward IDT SA only, above 0 and below 1, default: 0.1. T3 knows the
+                           # ignition time of each point from the run without SA. The run with SA ends when
+                           # it has reached this time and the slope of the watched series (OH, another
+                           # radical, or the temperature, by idt_criterion) has fallen below this part of
+                           # its largest value. The ignition time and the coefficients are those of a run to
+                           # max_idt; t3.log gets one line per point. null: run to max_idt.
+                           # If the steepest rise of the run with SA is over 1 % away from the known time,
+                           # the point runs to max_idt, with a warning.
+                           # With an atol near 1e-11, the solver can begin to crawl on an ammonia model
+                           # before this end, and T3 then ends the run with an error; at the default
+                           # atol of 1e-6 this does not happen.
+                           # 'CanteraConstantHP' and 'CanteraConstantUV' do not end early: T3 ranks there by
+                           # the largest coefficient over the whole time that was asked for.
     idt_sa_top_rop_reactions: 50  # optional, brute-force IDT SA only: perturb, at each working point,
                                   # only the N reactions with the largest |net rate of progress| at the
                                   # ignition of the unperturbed run. T3 picks them for each point in each

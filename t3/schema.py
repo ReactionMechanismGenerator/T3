@@ -471,6 +471,9 @@ class T3Sensitivity(BaseModel):
     # of progress at ignition; None is all. `strict=True` refuses `true`, which would otherwise validate as 1.
     idt_sa_top_rop_reactions: Annotated[int, Field(ge=0, strict=True)] | None = None
     idt_sa_top_rop_species: Annotated[int, Field(ge=0, strict=True)] | None = None
+    # A forward IDT run with sensitivities ends when it has reached the known ignition time and the slope of the watched
+    # series is below this part of its largest value. None runs to max_idt.
+    idt_sa_end_slope: Annotated[float, Field(gt=0, lt=1)] | None = 0.1
     # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
     # A horizon ending between two heat-release stages is not detected; set it well above the longest expected IDT.
     max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0

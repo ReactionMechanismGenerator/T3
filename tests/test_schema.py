@@ -270,6 +270,16 @@ def test_max_idt_refusal_fraction():
             T3Sensitivity(max_idt_refusal_fraction=bad_fraction)
 
 
+def test_idt_sa_end_slope():
+    """Where a forward IDT run with sensitivities ends: 0.1 by default, above 0 and below 1, None runs to max_idt."""
+    assert T3Sensitivity().idt_sa_end_slope == 0.1
+    for slope in (1e-3, 0.5, None):
+        assert T3Sensitivity(idt_sa_end_slope=slope).idt_sa_end_slope == slope
+    for bad_slope in (0, 1, -0.1, 1.5, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(idt_sa_end_slope=bad_slope)
+
+
 def test_idt_criterion_enum():
     """Test IDTCriterionEnum values, defaults, and validation."""
     assert IDTCriterionEnum.max_dOHdt.value == 'max_dOHdt'
