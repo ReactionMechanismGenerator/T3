@@ -15,6 +15,7 @@ Todo:
 """
 
 import ast
+import copy
 import datetime
 import inspect
 import os
@@ -38,6 +39,7 @@ from arc.common import (from_yaml,
                         )
 from arc.exceptions import ConverterError, InputError
 from arc.main import ARC
+from arc.reaction import ARCReaction
 from arc.species.species import ARCSpecies, check_label
 from arc.species.converter import check_xyz_dict
 
@@ -680,10 +682,13 @@ class T3:
                 and self.qm['adapter'] == 'ARC' \
                 and (len(self.qm['species']) or len(self.qm['reactions'])):
             self.set_paths(iteration=iteration_start)
+            self._store_input_species_and_reactions()
             self.run_arc(arc_kwargs=self.qm)
             self.process_arc_run()
             # don't request these species and reactions again
             iteration_start += 1
+        elif iteration_start > 0 and self.qm:
+            self._warn_about_input_species_not_in_store()
         # ARC species and reactions will be loaded again if restarting and if they were already sent to ARC
         self.qm['species'], self.qm['reactions'] = list(), list()
 
@@ -803,6 +808,150 @@ class T3:
             self.iteration = iteration_start
             self.set_paths()
             self._check_stopped_rmg_left_a_model(exceptions_before=self.rmg_exceptions_counter)
+
+    def _read_input_species(self) -> tuple[list[ARCSpecies], list[ARCSpecies]]:
+        """
+        Read the species that the qm block of the input asks for, as ARC reads them.
+
+        Returns:
+            tuple[list[ARCSpecies], list[ARCSpecies]]: The species, with the labels of the user, and the transition
+                                                       states.
+        """
+        species, transition_states = list(), list()
+        for index, entry in enumerate(self.qm['species']):
+            if isinstance(entry, dict):
+                if not entry.get('label') and 'yml_path' not in entry:
+                    entry = {**entry, 'label': entry.get('smiles') or f'species_{index}'}
+                entry = ARCSpecies(species_dict=entry)
+            else:
+                # T3 will set its own label, not on the object of the user.
+                entry = copy.copy(entry)
+            (transition_states if entry.is_ts else species).append(entry)
+        return species, transition_states
+
+    @staticmethod
+    def _read_input_reaction(reaction: ARCReaction | dict) -> tuple[list[str], list[str], dict]:
+        """
+        Read a reaction that the qm block of the input asks for.
+
+        Args:
+            reaction (ARCReaction | dict): The reaction.
+
+        Returns:
+            tuple[list[str], list[str], dict]: The labels of the reactants and of the products as the user wrote them,
+                                               each as often as it takes part, and what else the user gave for ARC.
+        """
+        if not isinstance(reaction, dict):
+            family = {'family': reaction.family} if reaction.family_source == 'input' else dict()
+            reaction = {**reaction.as_dict(report_family=False), **family}
+        if reaction.get('label'):
+            wells = [[label.strip() for label in side.split(' + ')] for side in reaction['label'].split('<=>')]
+        else:
+            wells = [list(reaction.get(side) or list()) for side in ('reactants', 'products')]
+        if len(wells) != 2 or not all(well and all(well) for well in wells):
+            raise ValueError(f'Cannot read the reactants and products of this reaction of the qm block: {reaction}')
+        settings = {key: reaction[key] for key in ('ts_label', 'family', 'multiplicity', 'charge',
+                                                   'preserve_param_in_scan') if reaction.get(key) is not None}
+        # ARC takes the user's guesses for the transition state by either name.
+        settings['ts_xyz_guess'] = reaction.get('ts_xyz_guess') or reaction.get('xyz')
+        return wells[0], wells[1], settings
+
+    def _store_input_species_and_reactions(self):
+        """
+        Take the species and reactions that the qm block of the input asks for into T3's store, like those that T3
+        chooses. Without this, T3 could not assign ARC's results to them, would keep the results in no library, and
+        would ask for them again. ARC gets each species as the user wrote it, but by T3's label.
+
+        Raises:
+            ValueError: If a species has no structure, if two different species have one label, or if a reaction has a
+                        species that the qm block does not list.
+        """
+        species, transition_states = self._read_input_species()
+        by_label = dict()
+        for arc_species in species:
+            label = arc_species.original_label or arc_species.label
+            if arc_species.mol is None:
+                raise ValueError(f'Could not determine the structure of species {label} of the qm block. '
+                                 f'Give its SMILES or its adjacency list.')
+            first = by_label.setdefault(arc_species.label, arc_species)
+            if first is not arc_species and not arc_species.is_isomorphic(first):
+                raise ValueError(f'The qm block has two different species with the label {label}.')
+        reactions = list()
+        for reaction in self.qm['reactions']:
+            reactants, products, settings = self._read_input_reaction(reaction)
+            name = f'{" + ".join(reactants)} <=> {" + ".join(products)}'
+            # ARC may have replaced characters in the label of a species.
+            arc_labels = {label: check_label(label, is_ts=True)[0] for label in reactants + products}
+            missing = [label for label, arc_label in arc_labels.items() if arc_label not in by_label]
+            if missing:
+                raise ValueError(f'The reaction {name} of the qm block needs species that the qm block does not list: '
+                                 f'{", ".join(missing)}.')
+            wells = [[arc_labels[label] for label in side] for side in (reactants, products)]
+            reactions.append((reaction, name, wells, settings))
+
+        reason = f'(i {self.iteration}) Asked for in the qm block of the input'
+        self.qm['species'], self.qm['reactions'] = transition_states, list()
+        stored, queued_species, queued_reactions = dict(), dict(), set()
+        for arc_species in species:
+            label, name = arc_species.label, arc_species.original_label or arc_species.label
+            t3_species = T3Species(label=name, mol=arc_species.mol.copy(deep=True), charge=arc_species.charge,
+                                   multiplicity=arc_species.multiplicity, thermo_method=ThermoMethod.UNKNOWN)
+            reasons = reason if arc_species.compute_thermo else f'{reason}, no need to compute thermo'
+            key = self.get_species_key(species=t3_species)
+            if key in queued_species:
+                self.add_species(species=t3_species, reasons=reasons)
+                if arc_species.compute_thermo:
+                    queued_species[key].compute_thermo = True
+                self.logger.info(f'Species {name} of the qm block is the same molecule as {self.species[key].label}, '
+                                 f'and is computed once, as {self.species[key].qm_label}.')
+            else:
+                if key is None:
+                    key = self.add_species(species=t3_species, reasons=reasons)
+                    # The user's own entry goes to ARC, not the copy that T3 makes of what it stores.
+                    self.qm['species'].pop()
+                    if arc_species.get_xyz(generate=False) is None and self.species[key].conformers:
+                        # The user gave coordinates in the rmg block, see add_species().
+                        arc_species.conformers = self.species[key].conformers
+                        arc_species.conformer_energies = [None] * len(arc_species.conformers)
+                arc_species.label = self.species[key].qm_label
+                self.qm['species'].append(arc_species)
+                queued_species[key] = arc_species
+                self.logger.info(f'Species {name} of the qm block is computed as {arc_species.label}.')
+            stored[label] = self.species[key]
+
+        for reaction, name, wells, settings in reactions:
+            r_species, p_species = ([stored[label] for label in side] for side in wells)
+            t3_reaction = T3Reaction(label=' <=> '.join(' + '.join(spc.label for spc in side)
+                                                        for side in (r_species, p_species)),
+                                     r_species=r_species, p_species=p_species, **settings)
+            key = self.get_reaction_key(reaction=t3_reaction)
+            if key in queued_reactions:
+                self.logger.info(f'Reaction {name} of the qm block is there twice, and is computed once, as '
+                                 f'{self.reactions[key].qm_label}.')
+                continue
+            if key is None:
+                key = self.add_reaction(reaction=t3_reaction, reasons=reason)
+            else:
+                # It was added to the store before T3 was executed, and the species have the labels of the store.
+                self.qm['reactions'].append(reaction)
+            queued_reactions.add(key)
+            self.logger.info(f'Reaction {name} of the qm block is computed as {self.reactions[key].qm_label}.')
+
+    def _warn_about_input_species_not_in_store(self):
+        """
+        Name the species of the qm block that T3 does not have in its store. They are computed only before iteration 1.
+        """
+        try:
+            input_species, _ = self._read_input_species()
+        except Exception as e:  # An entry that is not used any more, e.g., one with a lost file, must not end the run.
+            self.logger.warning(f'Could not compare the species of the qm block with those in the store of T3: {e}')
+            return
+        labels = [species.original_label or species.label for species in input_species
+                  if self.get_species_key(species=species) is None]
+        if labels:
+            self.logger.warning(f'T3 goes on from an existing project and does not compute these species of the qm '
+                                f'block, which it does not have in its store: {", ".join(labels)}. Either they were '
+                                f'added after the start, or an older T3 computed them and did not keep the results.')
 
     def set_paths(self,
                   iteration: int | None = None,

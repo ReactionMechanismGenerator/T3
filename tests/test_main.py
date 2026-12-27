@@ -4597,3 +4597,236 @@ def test_a_species_given_by_its_coordinates_reaches_arc(minimal_project_director
     if 'rotors_dict' in entry:
         assert species.rotors_dict is None
     assert species.get_xyz(generate=False) == str_to_xyz(WATER_XYZ)
+
+
+INPUT_SPECIES = [{'label': 'OH', 'smiles': '[OH]'}, {'label': 'CH4', 'smiles': 'C'}, {'label': 'H2O', 'smiles': 'O'},
+                 {'label': 'CH3', 'smiles': '[CH3]'}]
+INPUT_REACTION = {'label': REFINED_RXN}
+GUESS_XYZ = 'O 0 0 0\nH 0 0 1.2\nC 0 0 2.4\nH 0 1 2.8\nH 1 0 2.8\nH -1 0 2.8\nH 0 0 -1'
+
+
+def build_t3_with_input_species(project_directory: str, monkeypatch, species: list[dict] | None = None,
+                                reactions: list[dict] | None = None, **arc_run) -> tuple[T3, list, list, list]:
+    """
+    Return a T3 object whose qm block asks for species and reactions, by default for four species and their reaction,
+    with stand-ins for RMG and ARC, and the lists of its RMG runs, of its ARC runs and of what ARC was asked for.
+    """
+    t3, rmg_runs = build_t3_for_loop(project_directory)
+    share_libraries(t3)
+    t3.iteration = 0  # As in a T3 that a user starts.
+    t3.set_paths()
+    if species is None:
+        species, reactions = INPUT_SPECIES, [INPUT_REACTION] if reactions is None else reactions
+    t3.qm['species'], t3.qm['reactions'] = [dict(entry) for entry in species], [dict(rxn) for rxn in reactions or []]
+    asked = []
+    arc_runs = replace_arc_class(t3, monkeypatch, asked=asked, **arc_run)
+    return t3, rmg_runs, arc_runs, asked
+
+
+def get_queue_of_iteration_0(t3: T3) -> list[ARCSpecies]:
+    """Execute T3 up to the ARC run of iteration 0, and return the species for ARC. ARC does not run."""
+    t3.run_arc = mock.Mock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        t3.execute()
+    return [ARCSpecies(species_dict=species) if isinstance(species, dict) else species
+            for species in t3.run_arc.call_args.kwargs['arc_kwargs']['species']]
+
+
+def test_input_species_reach_the_store_and_the_libraries(minimal_project_directory, monkeypatch):
+    """The species and the reaction of the qm block are computed once, and their results get into the libraries."""
+    t3, rmg_runs, arc_runs, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert ([iteration for iteration, _ in arc_runs], asked) == ([0], [ALL_ASKED])
+    assert rmg_runs == [(1, False)]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    stored = read_yaml_file(os.path.join(minimal_project_directory, 'species.yml'))
+    assert [entry['label'] for entry in stored.values()] == ['OH', 'CH4', 'H2O', 'CH3']
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+    assert end_block(log) == ['All 4 species and 1 reactions that T3 asked for were refined.']
+    assert warnings_and_errors(log) == []
+    for label, qm_label in zip(['OH', 'CH4', 'H2O', 'CH3'], ASKED_SPECIES):
+        assert log.count(f'Species {label} of the qm block is computed as {qm_label}.') == 1
+    assert log.count(f'Reaction {REFINED_RXN} of the qm block is computed as {ASKED_RXN}.') == 1
+
+
+def test_input_species_are_not_asked_for_again(minimal_project_directory, monkeypatch):
+    """A species of the qm block that T3 finds in the model by another label is not computed a second time."""
+    species = [{'label': 'hydroperoxyl', 'smiles': 'O[O]'}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    t3.t3['options']['all_core_species'] = True
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert asked == [(['s0_hydroperoxyl'], []), (['s1_H2O2'], [])]
+
+
+@pytest.mark.parametrize('entry', [
+    {'label': 'water', 'smiles': 'O', 'xyz': WATER_XYZ},
+    {'label': 'water', 'xyz': WATER_XYZ, 'multiplicity': 1, 'charge': 0},
+    {'label': 'water', 'smiles': 'O', 'bond_corrections': {'H-O': 1}, 'rotors_dict': None, 'external_symmetry': 2},
+    {'label': 'water', 'smiles': 'O', 'compute_thermo': False}], ids=['xyz', 'xyz alone', 'settings', 'no thermo'])
+def test_input_species_reach_arc_as_the_user_wrote_them(minimal_project_directory, monkeypatch, entry):
+    """ARC gets an entry as it would read it alone, but under T3's label."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[entry])
+    species, = get_queue_of_iteration_0(t3)
+    alone = ARCSpecies(species_dict=dict(entry))
+    assert species.is_isomorphic(alone)
+    queued, expected = species.as_dict(), alone.as_dict()
+    assert queued.pop('label') == 's0_water' and expected.pop('label') == 'water'
+    # The graphs were compared above. Their atoms have other IDs.
+    assert queued.pop('mol') and expected.pop('mol')
+    assert queued == expected
+
+
+def test_input_species_with_a_label_that_arc_cannot_use(minimal_project_directory, monkeypatch):
+    """T3 makes the label from the formula, as for a species that T3 chooses. The reaction uses the user's labels."""
+    species = [{'label': 'propyl(n)', 'smiles': '[CH2]CC'}, {'label': 'propyl(i)', 'smiles': 'C[CH]C'}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                                  reactions=[{'label': 'propyl(n) <=> propyl(i)'}])
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert asked == [(['s0_C3H7', 's1_C3H7'], ['s0_C3H7 <=> s1_C3H7'])]
+    assert {status for status, _ in get_states(t3).values()} == {T3Status.CONVERGED}
+    assert 'Species propyl(n) of the qm block is computed as s0_C3H7.' in log
+    assert 'Species propyl(i) of the qm block is computed as s1_C3H7.' in log
+
+
+def test_input_species_with_coordinates_in_the_rmg_block(minimal_project_directory, monkeypatch):
+    """Coordinates of the rmg block reach ARC if the entry has none. A transition state goes to ARC as it is."""
+    entries = [{'label': 'H2', 'smiles': '[H][H]'}, {'label': 'TS0', 'is_ts': True, 'multiplicity': 2, 'charge': 0},
+               {'label': 'H', 'smiles': '[H]', 'xyz': 'H 0.0 0.0 5.0'}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=entries)
+    in_rmg_block = {species['label']: species for species in t3.rmg['species']}
+    in_rmg_block['H2']['xyz'], in_rmg_block['H']['xyz'] = ['H 0.0 0.0 0.0\nH 0.0 0.0 0.74'], ['H 0.0 0.0 1.0']
+    queued = {species.label: species for species in get_queue_of_iteration_0(t3)}
+    assert set(queued) == {'TS0', 's0_H2', 's1_H'} and queued['TS0'].is_ts
+    assert queued['s0_H2'].get_xyz(generate=False)['coords'][1][2] == 0.74
+    expected = ARCSpecies(species_dict=entries[2])
+    assert queued['s1_H'].get_xyz(generate=False) == expected.get_xyz(generate=False)
+    assert queued['s1_H'].conformers == expected.conformers
+    assert [species.label for species in t3.species.values()] == ['H2', 'H']
+
+
+def test_input_species_without_thermo_is_not_judged(minimal_project_directory, monkeypatch):
+    """With ``compute_thermo: false`` a missing thermo is no failure."""
+    species = [{'label': 'water', 'smiles': 'O', 'compute_thermo': False}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                              thermo_failures={'s0_water': 'not asked for'})
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert get_states(t3) == {'s0_water': (T3Status.CONVERGED, None)}
+    assert warnings_and_errors(log) == []
+
+
+def test_input_species_twice_the_same_molecule(minimal_project_directory, monkeypatch):
+    """Two entries of one molecule, also with the same label, are computed once. A reaction may use either label."""
+    species = INPUT_SPECIES + [{'label': 'hydroxyl', 'smiles': '[OH]'}, {'label': 'CH4', 'smiles': 'C'}]
+    reactions = [{'label': 'hydroxyl + CH4 <=> H2O + CH3'}, INPUT_REACTION]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                                  reactions=reactions)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED]
+    assert 'Species hydroxyl of the qm block is the same molecule as OH, and is computed once, as s0_OH.' in log
+    assert 'Species CH4 of the qm block is the same molecule as CH4, and is computed once, as s1_CH4.' in log
+    assert f'Reaction {REFINED_RXN} of the qm block is there twice, and is computed once, as {ASKED_RXN}.' in log
+
+
+@pytest.mark.parametrize('first', [False, True])
+def test_input_species_twice_with_thermo_asked_for_once(minimal_project_directory, monkeypatch, first):
+    """Of two entries of one molecule, one asks for its thermo: it is computed, and judged."""
+    species = [{'label': 'water', 'smiles': 'O', 'compute_thermo': first},
+               {'label': 'steam', 'smiles': 'O', 'compute_thermo': not first}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                              thermo_failures={'s0_water': NO_THERMO})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert get_states(t3) == {'s0_water': (T3Status.SKIPPED, f'ARC computed no thermo: {NO_THERMO}')}
+    entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['species']
+    assert entry.get('compute_thermo', True)
+
+
+def test_input_species_with_one_label_for_two_molecules(minimal_project_directory, monkeypatch):
+    """One label for two molecules is an error before anything runs, since T3 cannot tell what a reaction means."""
+    species = [{'label': 'C3H7', 'smiles': '[CH2]CC'}, {'label': 'C3H7', 'smiles': 'C[CH]C'}]
+    t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, ValueError) and 'two different species with the label C3H7' in str(error)
+    assert (rmg_runs, arc_runs) == ([], [])
+
+
+def test_input_species_missing_in_a_reaction(minimal_project_directory, monkeypatch):
+    """A reaction with species that the qm block does not list is an error that names them, before anything runs."""
+    t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                                            species=INPUT_SPECIES[:2], reactions=[INPUT_REACTION])
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, ValueError) and str(error).endswith('does not list: H2O, CH3.')
+    assert f'The reaction {REFINED_RXN} of the qm block' in str(error)
+    assert (rmg_runs, arc_runs) == ([], [])
+
+
+@pytest.mark.parametrize('reaction', [
+    {'reactants': ['OH', 'CH4'], 'products': ['H2O', 'CH3']},
+    {**INPUT_REACTION, 'ts_xyz_guess': [GUESS_XYZ]},
+    {**INPUT_REACTION, 'xyz': [GUESS_XYZ], 'ts_label': 'TS7', 'family': 'H_Abstraction'}],
+    ids=['no label', 'guess', 'guess as xyz'])
+def test_input_species_in_a_reaction(minimal_project_directory, monkeypatch, reaction):
+    """A reaction is given by its label or by its two sides. What the user wrote on its transition state is kept."""
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=INPUT_SPECIES,
+                                                  reactions=[reaction])
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED] and get_states(t3) == ALL_ASKED_CONVERGED
+    entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['reactions']
+    guess = reaction.get('ts_xyz_guess') or reaction.get('xyz')
+    assert t3.reactions[0].ts_xyz_guess == (guess or []) and entry.get('ts_xyz_guess') == guess
+    assert entry.get('ts_label') == reaction.get('ts_label')
+    if 'family' in reaction:
+        assert (entry['family'], entry['family_source']) == ('H_Abstraction', 'input')
+
+
+@pytest.mark.parametrize('reaction', [{'label': 'OH + OH <=> H2O + O'}, {'label': 'OH + hydroxyl <=> H2O + O'},
+                                      {'reactants': ['OH', 'OH'], 'products': ['H2O', 'O']}],
+                         ids=['label', 'two labels', 'no label'])
+def test_input_species_two_of_one_in_a_reaction(minimal_project_directory, monkeypatch, reaction):
+    """A species that takes part twice is there twice in the label that ARC gets."""
+    species = [{'label': 'OH', 'smiles': '[OH]'}, {'label': 'hydroxyl', 'smiles': '[OH]'},
+               {'label': 'H2O', 'smiles': 'O'}, {'label': 'O', 'smiles': '[O]'}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                                  reactions=[reaction])
+    error, _ = _execute(t3, monkeypatch)
+    label = 's0_OH + s0_OH <=> s1_H2O + s2_O'
+    assert error is None and asked == [(['s0_OH', 's1_H2O', 's2_O'], [label])]
+    assert get_states(t3)[label] == (T3Status.CONVERGED, None)
+    assert t3.reactions[0].reactant_keys == [0, 0]
+
+
+def test_input_species_that_are_in_the_store_already(minimal_project_directory, monkeypatch):
+    """Who builds a T3 object in Python may add a reaction to it before it executes: ARC gets it, as it was added."""
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[])
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='added in Python')
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED] and get_states(t3) == ALL_ASKED_CONVERGED
+
+
+def test_input_species_added_after_the_start(minimal_project_directory, monkeypatch):
+    """A species that is added to the qm block of a project that has begun is not computed, and is named once."""
+    first, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch)
+    assert _execute(first, monkeypatch)[0] is None
+    second, _, arc_runs, _ = build_t3_with_input_species(
+        minimal_project_directory, monkeypatch, reactions=[INPUT_REACTION],
+        species=INPUT_SPECIES + [{'label': 'ethane', 'smiles': 'CC'}, {'label': 'TS0', 'is_ts': True}])
+    error, log = _execute(second, monkeypatch)
+    assert error is None and arc_runs == []
+    named = [line for line in warnings_and_errors(log) if 'does not have in its store' in line]
+    assert len(named) == 1 and 'store: ethane.' in named[0]
+
+
+def test_input_species_with_a_lost_file_after_the_start(minimal_project_directory, monkeypatch):
+    """In a project that has begun, an entry that can no longer be read is a warning, not the end of T3."""
+    first, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch)
+    assert _execute(first, monkeypatch)[0] is None
+    lost = [{'label': 'ethane', 'yml_path': os.path.join(minimal_project_directory, 'lost.yml')}]
+    second, _, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=lost)
+    error, log = _execute(second, monkeypatch)
+    assert error is None and arc_runs == []
+    warnings = [line for line in warnings_and_errors(log) if 'Could not compare the species of the qm block' in line]
+    assert len(warnings) == 1 and 'lost.yml' in warnings[0]

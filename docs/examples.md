@@ -187,7 +187,8 @@ Demonstrates computing thermodynamic properties for key species
 **Features demonstrated:**
 
 - QM `species` block with radicals to compute upfront (n-propyl, i-propyl, propylperoxyl)
-- `seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']` on the fuel to auto-generate radical derivatives
+- `seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']` on the fuel to add its radical derivatives to
+  the RMG input (iteration 0 computes only the species of the QM block, not these derivatives)
 - Pre-computed thermo available to RMG from iteration 1 onward
 - CBS-QB3 composite method for iteration 0 species
 

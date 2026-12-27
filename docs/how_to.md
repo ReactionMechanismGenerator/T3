@@ -335,6 +335,12 @@ This pre-QM computation is called the "iteration 0" of T3 and is achieved by spe
 and/or `reactions` in the QM section of the input. The corresponding computations will be executed,
 and the computed thermo-kinetic parameters will be used by RMG in all consecutive T3 iterations.
 
+T3 computes an entry under a name of its own, e.g., `npropyl` becomes `s0_npropyl`; the log gives this name
+for each entry, and it is the one in ARC's folders and in the libraries.
+All reactants and products of a reaction must also be listed under `species`.
+An entry that is added to the QM section after the project has begun is not computed; T3 names such a species
+in a warning.
+
 See the [pre-QM example](examples.md#pre-qm-iteration-0) for a working input file.
 
 

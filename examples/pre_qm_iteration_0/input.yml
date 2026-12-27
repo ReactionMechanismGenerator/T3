@@ -9,12 +9,12 @@
 # Use cases:
 # - Compute thermo for the fuel molecule and its key radicals upfront
 # - Provide rate coefficients for known important reactions
-# - Combine with seed_all_rads to cover radical derivatives automatically
+# - Combine with seed_all_rads to have the radical derivatives in the RMG input
 #
 # The seed_all_rads option on the fuel species generates radical,
 # alkoxyl (RO.), and peroxyl (ROO.) derivatives and adds them to
-# the RMG input. Their thermo is computed in iteration 0, so RMG
-# has accurate data for these species from the first iteration.
+# the RMG input. It does not have them computed: iteration 0
+# computes only what the QM block below lists.
 
 project: pre_qm_iteration_0_example
 
