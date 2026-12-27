@@ -21,6 +21,7 @@ from arc.common import read_yaml_file
 from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from t3.main import T3
 from t3.schema import RMGSpecies, T3Sensitivity
+from t3.simulate import cantera_pfr_t_profile
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.factory import simulate_factory
 from t3.utils import cantera_network
@@ -993,6 +994,81 @@ def test_last_coefficients_are_those_of_the_requested_time(tmp_path, model, mix,
     expected = _rate_differences(gas, lambda: _own_batch(gas, mix, 1000, 1, [5])[0], leading)[:, gas.species_index(name)]
     np.testing.assert_allclose(last[leading], expected, rtol=0.01, atol=1e-4)
     np.testing.assert_allclose(_mole_fractions(adapter), _own_batch(gas, mix, 1000, 1, [5])[0], rtol=1e-5, atol=1e-13)
+
+
+# ---------------------------------------------------------------------------
+# The reactor with a temperature profile
+# ---------------------------------------------------------------------------
+
+def _own_tube(gas, mix, temperatures, durations):
+    """The mole fractions at the end of each cell of a tube at 1 bar, one row per cell. Each cell has a solver of its own."""
+    _set_inlet(gas, mix, temperatures[0], 1)
+    rows = list()
+    for temperature, duration in zip(temperatures, durations):
+        gas.TP = temperature, 1e5
+        network = ct.ReactorNet([ct.IdealGasConstPressureReactor(gas, energy='off', clone=False)])
+        network.rtol, network.atol, network.max_steps = 1e-11, 1e-28, 10 ** 6
+        network.advance(duration)
+        rows.append(gas.X)
+    return np.array(rows)
+
+
+@pytest.mark.parametrize('model, mix, observables, profile, T, time', [
+    (NH3_MODEL, NH3_MIX, ['H(24)', 'NH2(6)'], {'temperature_profile': lambda z: 900 + 375 * z}, 900, 1),  # To 1200 K at 0.8 m.
+    (NH3_MODEL, NH3_MIX, ['H(24)', 'NH2(6)'], {'T_INLET': 600, 'T_HOT': 900, 'T_OUTLET': 700}, 1000, 5),
+    (H2_MODEL, H2_MIX, ['H(3)', 'HO2(6)'], {'T_INLET': 300, 'T_HOT': 900, 'T_OUTLET': 500}, 1000, 5),
+], ids=['nh3_line', 'nh3_hill', 'h2_hill'])
+def test_profile_reactor_gives_right_coefficients(tmp_path, model, mix, observables, profile, T, time):
+    """
+    With T3's defaults, each coefficient that T3 takes agrees with the finite difference in a tube of the same temperatures and cell
+    times: to 1 % where T3 reads it, and to 0.5 % of its largest value in every cell. Each cell has at least one step of the solver,
+    and the gas leaves the tube at the time at which it does without sensitivities. 50 cells, since a run with 200 takes longer.
+    """
+    labels = [name.split('(')[0] for name in observables]
+    with mock.patch.multiple(cantera_pfr_t_profile, N_CELLS=50, **profile):
+        t3, adapter = _run_sa(tmp_path / 'sa', model, mix, labels, method='CanteraPFRTProfile', T=T, time=time)
+        _, plain = _run_sa(tmp_path / 'plain', model, mix, [], method='CanteraPFRTProfile', T=T, time=time)
+    ends = np.array(t3.sa_dict['time'][0])
+    durations = np.diff(ends, prepend=0)
+    assert len(ends) == 50 and durations.min() > 0
+    assert ends[-1] == pytest.approx(plain.all_data[0][0].data[-1], rel=1e-5)
+
+    chosen = {name: _chosen_reactions(t3, name) for name in observables}
+    assert [len(reactions) for reactions in chosen.values()] == [10, 10]
+    numbers = sorted(set(chosen[observables[0]] + chosen[observables[1]]))
+    gas = load_model(t3.paths['cantera annotated'])
+    differences = _rate_differences(gas, lambda: _own_tube(gas, mix, adapter.temperature_data[0], durations),
+                                    [number - 1 for number in numbers])
+    for name, reactions in chosen.items():
+        for number in reactions:
+            values = t3.sa_dict['kinetics'][0][name][number]
+            expected = differences[numbers.index(number), :, gas.species_index(name)]
+            cell = np.abs(values).argmax()
+            assert values[cell] == pytest.approx(expected[cell], rel=0.01), f'{name}, reaction {number}, cell {cell}'
+            assert np.abs(values - expected).max() < 0.005 * np.abs(expected).max(), f'{name}, reaction {number}, along the tube'
+
+
+def test_profile_reactor_without_sensitivities_goes_from_end_to_end(tmp_path):
+    """Without sensitivities the solver goes to the end of each cell, all numbers bit for bit those of the loop of this test."""
+    adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, H2_MIX), method='CanteraPFRTProfile')
+    adapter.simulate()
+    gas = load_model(H2_MODEL)
+    _set_inlet(gas, H2_MIX, 1000, 1)
+    mass_flow_rate = gas.density * (0.80 / 5) * 1e-4
+    _set_inlet(gas, H2_MIX, adapter.temperature_data[0][0], 1)
+    reactor = ct.IdealGasConstPressureReactor(gas, energy='off')
+    network = ct.ReactorNet([reactor])
+    network.rtol, network.atol = adapter.rtol, adapter.atol
+    times, mole_fractions = list(), list()
+    for temperature in adapter.temperature_data[0]:
+        gas.TP = temperature, 1e5
+        reactor.syncState()
+        network.advance(network.time + 0.80 / 200 / (mass_flow_rate / (gas.density * 1e-4)))
+        times.append(network.time)
+        mole_fractions.append(reactor.thermo.X)
+    assert len(times) == 200
+    np.testing.assert_array_equal(adapter.all_data[0][0].data, times)
+    np.testing.assert_array_equal(np.column_stack([species.data for species in adapter.all_data[0][1][2:]]), mole_fractions)
 
 
 # ---------------------------------------------------------------------------

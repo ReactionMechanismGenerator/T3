@@ -227,6 +227,9 @@ and can be loaded back with `sa_dict_from_yaml()`.
     populated (with the cumulative residence time at each cell) so all of
     T3's existing SA-consuming code keeps working unchanged; code that
     wants to plot SA against `z` should use `sa_dict['distance']`.
+    With SA each cell ends at a step of the solver, so the mole fractions
+    differ a little from those of a run without SA: in three profiles, by up
+    to 0.2 % at the outlet and 7 % in the ramp, for species above 1e-9.
 
 
 ## Save an input file from the API

@@ -54,10 +54,20 @@ Sensitivity analysis
 SA **is** supported.  Because the reactor is steady-state in the lab frame,
 the natural independent variable for the SA coefficients is the axial
 position ``z`` (not the residence time ``t`` of the Lagrangian particle).
-Each cell sets up the gas at its imposed ``T_n`` and the reactor network
-advances by ``dt_n``; Cantera's per-step sensitivity matrix is preserved
-across the ``gas.TP`` override (verified empirically) so the sensitivity
-ODEs continue evolving consistently from cell to cell.
+Each cell sets up the gas at its imposed ``T_n``, and the solver starts again
+there, with the state of the reactor and with the coefficients of the solver's
+last step.  The two belong to one time only if the cell ends at a step of the
+solver: an end between two steps is interpolated, and the next cell would begin
+with the state of the end and the coefficients of the later step.  So with SA a
+cell ends at the first step at or past its planned end, which is the sum of the
+``dt_n`` from the inlet, and the next cell is shorter by what was passed.  No step
+is longer than the cell or the next one.  The last cell ends at its planned end.
+
+Since the ends of the cells move by up to one step, the mole fractions of a run
+with SA are not those of a run without: in three profiles (NH3 from 900 to
+1200 K, and over 600, 900 and 700 K; H2 over 300, 900 and 500 K), those above 1e-9
+differed by up to 0.2 % at the outlet, and by up to 7 % in the ramp, where some rise
+steeply.  How much the choice of ``N_CELLS`` itself changes is not measured.
 
 After ``simulate()`` runs, ``get_sa_coefficients()`` returns the usual
 ``{'time', 'kinetics', 'thermo'}`` dictionary (so all of T3's existing
@@ -179,7 +189,8 @@ class CanteraPFRTProfile(CanteraBase):
         coefficients is the axial position ``z``.
         :meth:`get_sa_coefficients` adds a ``'distance'`` key to the usual
         ``sa_dict`` (alongside ``'time'``) carrying the cell-center
-        positions [m].
+        positions [m].  The cells end at steps of the solver then, which
+        moves the mole fractions a little, see the module docstring.
 
     Args:
         t3 (dict): The T3.t3 attribute.
@@ -225,12 +236,13 @@ class CanteraPFRTProfile(CanteraBase):
            ``reactor.syncState()`` so the integrator picks up the new state.
         3. Recompute the local velocity ``u_n = mdot / (rho_n * AREA)``
            at the new density and step forward in time by
-           ``dt_n = dz / u_n``.
+           ``dt_n = dz / u_n``.  With SA, the cell ends at the first step of
+           the solver at or past the sum of the ``dt`` so far, see the
+           module docstring.
         4. If SA observables are configured, read the per-cell sensitivity
-           matrix from Cantera (it is preserved across the ``gas.TP``
-           override) and convert it from the Cantera mass-fraction basis to
-           the mole-fraction basis used by the rest of T3 -- exactly the
-           same correction the base class applies in :meth:`CanteraBase.simulate`.
+           matrix from Cantera and convert it from the Cantera mass-fraction
+           basis to the mole-fraction basis used by the rest of T3 -- exactly
+           the same correction the base class applies in :meth:`CanteraBase.simulate`.
 
         After the sweep, ``self.all_data`` follows the same shape as the
         other Cantera adapters and ``self.distance_data`` /
@@ -303,13 +315,15 @@ class CanteraPFRTProfile(CanteraBase):
             kinetic_sensitivity_data = list()
             thermo_sensitivity_data = list()
 
+            planned_end = 0.0  # Of the present cell, by the sum of the cell times from the inlet.
             for n in range(N_CELLS):
                 T_cell = cell_temperatures[n]
 
                 # Override the temperature at the start of this segment.  The
                 # composition is whatever the previous step left in the
                 # reactor (or the inlet for n == 0).  syncState pushes the
-                # new T into the reactor without touching the SA matrix.
+                # new T into the reactor; the solver starts again from there,
+                # with the coefficients of its last step.
                 self.model.TP = T_cell, P_in
                 reactor.syncState()
 
@@ -323,7 +337,17 @@ class CanteraPFRTProfile(CanteraBase):
                     raise ValueError(f'Invalid velocity ({u}) in PFR T-profile cell {n}')
                 dt = dz / u
 
-                sim.advance(sim.time + dt)
+                planned_end += dt
+                if not sa_enabled:
+                    sim.advance(sim.time + dt)
+                elif n == N_CELLS - 1:  # Nothing starts from here, so the solver may interpolate back to the end.
+                    sim.advance(planned_end)
+                else:
+                    # End the cell at a step of the solver, see the module docstring.  No step is longer than this cell or the
+                    # next one, or the solver could pass a cell, or most of a cold tube, in one step.
+                    sim.max_time_step = dt * min(1.0, T_cell / cell_temperatures[n + 1])
+                    while sim.time < planned_end:
+                        sim.step()
 
                 times.append(sim.time)
                 temperatures.append(reactor.T)

@@ -179,7 +179,7 @@ For reference, here is how the existing adapters differ:
 | `CanteraConstantHP` | `IdealGasConstPressureReactor` | (default: on) | Adiabatic, constant P |
 | `CanteraConstantUV` | `IdealGasReactor` | (default: on) | Adiabatic, constant V |
 | `CanteraPFR` | `IdealGasConstPressureReactor` | `'off'` | Isothermal PFR (Lagrangian) |
-| `CanteraPFRTProfile` | `IdealGasConstPressureReactor` | `'off'` | PFR with prescribed `T(z)` (Lagrangian, no SA) |
+| `CanteraPFRTProfile` | `IdealGasConstPressureReactor` | `'off'` | PFR with prescribed `T(z)` (Lagrangian) |
 | `CanteraJSR` | `IdealGasReactor` (in flow network) | `'off'` | Isothermal, isobaric jet stirred reactor (steady-state, open) |
 | **CanteraConstantTV** | `IdealGasReactor` | `'off'` | **Constant T, constant V** |
 
