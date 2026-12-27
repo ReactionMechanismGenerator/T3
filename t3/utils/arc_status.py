@@ -1,6 +1,7 @@
 """
 Read what ARC recorded about each species: why it failed (``<ARC project>/output/status.yml``), and
-whether its thermo may be relied on (``<ARC project>/output/output.yml``).
+whether its thermo may be relied on (``<ARC project>/output/output.yml``). The latter also says for
+which reactions ARC has no rate.
 
 The failure causes are for reporting only. The thermo marks also decide whether T3 counts a species
 as refined. Nothing here may raise.
@@ -13,6 +14,8 @@ import yaml
 
 # The fields of a species record in ARC's output.yml that can mark its thermo as not reliable.
 THERMO_MARK_FIELDS = ('aec_method_mismatch', 'conformer_verified', 'conformer_change_pending')
+# What is said of a species for which ARC's status.yml names nothing that went wrong.
+NOTHING_RECORDED = 'ARC recorded no incomplete job type and no error'
 
 
 def read_arc_failure_causes(path: str,
@@ -83,7 +86,7 @@ def _describe_entry(label: str,
         return '; '.join(parts)
     if unreadable:
         return f'cause unavailable: {" and ".join(unreadable)} not readable in ARC status file'
-    return 'ARC recorded no incomplete job type and no error'
+    return NOTHING_RECORDED
 
 
 def read_arc_thermo_marks(path: str) -> tuple[dict[str, str], dict[str, str], str | None]:
@@ -134,6 +137,31 @@ def read_arc_thermo_marks(path: str) -> tuple[dict[str, str], dict[str, str], st
     if malformed_records:
         unread.append(f'{malformed_records} species record(s) in {path} have no label or are not a mapping')
     return marks, thermo_failures, _describe_unread_marks('; '.join(unread)) if unread else None
+
+
+def read_arc_rate_failures(path: str) -> dict[str, str]:
+    """
+    Read for which reactions ARC recorded that it has no rate.
+
+    The function never raises. A file or a record that cannot be read names no reaction.
+
+    Args:
+        path (str): The path to ARC's ``output/output.yml``.
+
+    Returns:
+        dict[str, str]: A one-line cause per label of a reaction without a rate.
+    """
+    try:
+        with open(path, 'r') as f:
+            content = yaml.safe_load(f)
+    except Exception:
+        return dict()
+    records = content.get('reactions') if isinstance(content, dict) else None
+    if not isinstance(records, list):
+        return dict()
+    return {record['label']: 'ARC computed no rate' for record in records
+            if isinstance(record, dict) and isinstance(record.get('label'), str)
+            and 'kinetics' in record and record['kinetics'] is None}
 
 
 def _describe_thermo_marks(record: dict) -> list[str]:

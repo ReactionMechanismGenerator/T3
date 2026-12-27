@@ -300,6 +300,32 @@ class Logger(object):
         for iteration, summary in summaries.items():
             self.log(f'Iteration {iteration}: {summary}', level='always')
 
+    def log_refinement_outcome(self,
+                               species_dict: dict[int, T3Species],
+                               reactions_dict: dict[int, T3Reaction],
+                               ):
+        """
+        Log which of the species and reactions that T3 asked for were not refined, and why, at any verbosity.
+
+        Args:
+            species_dict (Dict[int, T3Species]): The T3 species dictionary.
+            reactions_dict (Dict[int, T3Reaction]): The T3 reactions dictionary.
+        """
+        not_refined = [entry for entry in list(species_dict.values()) + list(reactions_dict.values())
+                       if entry.t3_status != T3Status.CONVERGED]
+        if not_refined:
+            lines = [f'Not refined ({len(not_refined)}); RMG uses its own estimate unless the cause says otherwise:']
+            for entry in not_refined:
+                cause = 'not computed before T3 ended' if entry.t3_status == T3Status.PENDING \
+                    else ' '.join(str(entry.status_cause or 'cause unknown').split())
+                lines.append(f'{entry.qm_label} (status: {clean_t3_status(entry)}, cause: {cause})')
+        elif species_dict or reactions_dict:
+            lines = [f'All {len(species_dict)} species and {len(reactions_dict)} reactions '
+                     f'that T3 asked for were refined.']
+        else:
+            lines = ['T3 asked for no species and no reaction.']
+        self.log('\n\n' + '\n'.join(lines), level='always')
+
     def log_unconverged_species_and_reactions(self,
                                               species_keys: list[int],
                                               species_dict: dict[int, T3Species],
