@@ -4459,3 +4459,18 @@ def test_lost_files_of_arc_but_not_the_log_of_an_interrupted_run(minimal_project
     assert t3.restart() == (2, True, False)
     assert arc_runs == [(1, 'named_in_the_restart_file')]
     assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+@pytest.mark.parametrize('marker', [pytest.param(None, id='present version'), OLDER_MARKERS[2]])
+def test_lost_files_of_arc_part_of_the_log(minimal_project_directory, monkeypatch, marker):
+    """A log without its end line, beside an end marker and with no restart file: ARC is not started again from its input."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    write_arc_input(first)
+    write_start_file(minimal_project_directory)
+    with open(first.paths['ARC finalization marker'], 'w') as f:
+        f.write(marker or f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
+    assert t3.restart() == (1, False, False)
+    t3.run_arc.assert_not_called()
