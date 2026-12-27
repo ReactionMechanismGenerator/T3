@@ -15,12 +15,13 @@ import numpy as np
 from abc import abstractmethod
 from collections.abc import Iterator
 from enum import Enum
+from functools import partial
 
 from t3.common import (convert_termination_time_to_seconds, get_observable_label_from_header,
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, step_within
+from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, run_with_second_try, step_within
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -222,6 +223,8 @@ class CanteraBase(SimulateAdapter):
         rmg (dict): The T3.rmg attribute, which is a dictionary containing the rmg block from the input yaml or API.
         rtol (float): The relative tolerance used when integrating.
         rxn_identifier_lookup (dict): Keys are reactions (str). Values are index in the model.
+        second_tries (dict): The index of each condition whose results are those of a second try, see
+                             :func:`t3.utils.cantera_network.run_with_second_try`, and the absolute tolerance of that try.
         sa_atol (float): The absolute tolerance used when performing sensitivity analysis.
         sa_rtol (float): The relative tolerance used when performing sensitivity analysis.
         sensitive_species (list): List of sensitive species. Entries are strings that include the RMG index.
@@ -260,6 +263,7 @@ class CanteraBase(SimulateAdapter):
         self.sensitive_species = list()
         self.initialconds = dict()
         self.all_data = list()
+        self.second_tries: dict[int, float] = dict()
 
         self.model = None
         self.cantera_simulation = None
@@ -450,9 +454,12 @@ class CanteraBase(SimulateAdapter):
         """
         Simulate the mechanism and store all results to the all_data attribute.
         If one condition ends with an error, ``all_data`` is empty.
+        With the energy on, a condition at which the solver stops with an error gets one second try at a tighter tolerance, see
+        :func:`t3.utils.cantera_network.run_with_second_try` and :attr:`second_tries`.
 
         Raises:
             SolverStalledError: If a run with SA stands still, or crawls after its ignition, see :func:`check_solver_progress`.
+            SolverStoppedError: If the solver stops in the second try too.
         """
         if self.sensitive_species:
             self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}, '
@@ -461,92 +468,114 @@ class CanteraBase(SimulateAdapter):
             self.logger.info(f'Running a simulation using {self.__class__.__name__}...')
         self.report_atol()
 
+        self.all_data, self.second_tries = list(), dict()
+        all_data, second_tries = list(), dict()
+        for i, condition in enumerate(self.conditions):
+            if self.energy_on:
+                condition_data, second_try_atol = run_with_second_try(partial(self._simulate_condition, condition), self.atol,
+                                                                      self._describe_condition(condition), self.logger)
+                if second_try_atol is not None:
+                    second_tries[i] = second_try_atol
+            else:
+                condition_data = self._simulate_condition(condition, self.atol)
+            all_data.append(condition_data)
+        self.all_data, self.second_tries = all_data, second_tries
+
+    def _simulate_condition(self, condition, atol: float) -> tuple[GenericData, list, list, list]:
+        """
+        Simulate one condition from its start.
+
+        Args:
+            condition: A Cantera condition object.
+            atol (float): The absolute tolerance of this run.
+
+        Returns:
+            tuple[GenericData, list, list, list]: The entry of the condition in :attr:`all_data`.
+        """
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
-        self.all_data = list()
-        all_data = list()
 
-        for condition in self.conditions:
-            # Set Cantera simulation conditions
-            T0, P0, V0 = self._get_initial_state(condition)
-            self.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+        # Set Cantera simulation conditions
+        T0, P0, V0 = self._get_initial_state(condition)
+        self.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+        if atol != self.atol:
+            self.cantera_simulation.atol = atol
 
-            # Initialize the variables to be saved
-            times = []
-            temperature = []
-            pressure = []
-            species_data = []
-            kinetic_sensitivity_data = []
-            thermo_sensitivity_data = []
+        # Initialize the variables to be saved
+        times = []
+        temperature = []
+        pressure = []
+        species_data = []
+        kinetic_sensitivity_data = []
+        thermo_sensitivity_data = []
 
-            for _ in self.integrate(condition):
-                times.append(self.cantera_simulation.time)
-                temperature.append(self.cantera_reactor.T)
-                pressure.append(self.cantera_reactor.thermo.P)
-                # Index the full mole-fraction array rather than cantera's multi-species
-                # __getitem__, which calls ndarray.resize() and trips numpy 2.x refcheck.
-                species_data.append(self.cantera_reactor.thermo.X[species_indices])
+        for _ in self.integrate(condition):
+            times.append(self.cantera_simulation.time)
+            temperature.append(self.cantera_reactor.T)
+            pressure.append(self.cantera_reactor.thermo.P)
+            # Index the full mole-fraction array rather than cantera's multi-species
+            # __getitem__, which calls ndarray.resize() and trips numpy 2.x refcheck.
+            species_data.append(self.cantera_reactor.thermo.X[species_indices])
 
-                if self.sensitive_species:
-                    check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
-                                          end=condition.reaction_time.value_si if self.energy_on else None,
-                                          logger=self.logger)
-                    kin_sa, thermo_sa = self.get_present_coefficients(condition)
-                    kinetic_sensitivity_data.append(kin_sa.ravel())
-                    thermo_sensitivity_data.append(thermo_sa.ravel())
+            if self.sensitive_species:
+                check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
+                                      end=condition.reaction_time.value_si if self.energy_on else None,
+                                      logger=self.logger)
+                kin_sa, thermo_sa = self.get_present_coefficients(condition)
+                kinetic_sensitivity_data.append(kin_sa.ravel())
+                thermo_sensitivity_data.append(thermo_sa.ravel())
 
-            # Convert species_data and sensitivity data to numpy arrays
-            species_data = np.array(species_data)
-            kinetic_sensitivity_data = np.array(kinetic_sensitivity_data)
-            thermo_sensitivity_data = np.array(thermo_sensitivity_data)
+        # Convert species_data and sensitivity data to numpy arrays
+        species_data = np.array(species_data)
+        kinetic_sensitivity_data = np.array(kinetic_sensitivity_data)
+        thermo_sensitivity_data = np.array(thermo_sensitivity_data)
 
-            # Re-save data into generic data objects
-            time = GenericData(label='Time',
-                               data=times,
-                               units='s')
-            temperature = GenericData(label='Temperature',
-                                      data=temperature,
-                                      units='K')
-            pressure = GenericData(label='Pressure',
-                                   data=pressure,
-                                   units='Pa')
-            condition_data = [temperature, pressure]
+        # Re-save data into generic data objects
+        time = GenericData(label='Time',
+                           data=times,
+                           units='s')
+        temperature = GenericData(label='Temperature',
+                                  data=temperature,
+                                  units='K')
+        pressure = GenericData(label='Pressure',
+                               data=pressure,
+                               units='Pa')
+        condition_data = [temperature, pressure]
 
-            for index, species in enumerate(self.model.species()):
-                species_generic_data = GenericData(label=species.name,
-                                                   species=species,
-                                                   data=species_data[:, index],
-                                                   index=index,
-                                                   )
-                condition_data.append(species_generic_data)
+        for index, species in enumerate(self.model.species()):
+            species_generic_data = GenericData(label=species.name,
+                                               species=species,
+                                               data=species_data[:, index],
+                                               index=index,
+                                               )
+            condition_data.append(species_generic_data)
 
-            # save kinetic data as generic data object
-            reaction_sensitivity_data = []
-            for index, species in enumerate(self.sensitive_species):
-                for j in range(self.num_ct_reactions):
-                    reaction_sensitivity_generic_data = GenericData(
-                        label='dln[{0}]/dln[k{1}]: {2}'.format(species, j + 1, self.model.reactions()[j]),
-                        species=species,
-                        reaction=self.model.reactions()[j],
-                        data=kinetic_sensitivity_data[:, self.num_ct_reactions * index + j],
-                        index=j + 1,
-                    )
-                    reaction_sensitivity_data.append(reaction_sensitivity_generic_data)
+        # save kinetic data as generic data object
+        reaction_sensitivity_data = []
+        for index, species in enumerate(self.sensitive_species):
+            for j in range(self.num_ct_reactions):
+                reaction_sensitivity_generic_data = GenericData(
+                    label='dln[{0}]/dln[k{1}]: {2}'.format(species, j + 1, self.model.reactions()[j]),
+                    species=species,
+                    reaction=self.model.reactions()[j],
+                    data=kinetic_sensitivity_data[:, self.num_ct_reactions * index + j],
+                    index=j + 1,
+                )
+                reaction_sensitivity_data.append(reaction_sensitivity_generic_data)
 
-            # save thermo data as generic data object
-            thermodynamic_sensitivity_data = []
-            for index, species in enumerate(self.sensitive_species):
-                for j in range(self.num_ct_species):
-                    thermo_sensitivity_generic_data = GenericData(
-                        label='dln[{0}]/dH[{1}]'.format(species, self.model.species()[j].name),
-                        species=species,
-                        data=thermo_sensitivity_data[:, self.num_ct_species * index + j],
-                        index=j + 1,
-                    )
-                    thermodynamic_sensitivity_data.append(thermo_sensitivity_generic_data)
+        # save thermo data as generic data object
+        thermodynamic_sensitivity_data = []
+        for index, species in enumerate(self.sensitive_species):
+            for j in range(self.num_ct_species):
+                thermo_sensitivity_generic_data = GenericData(
+                    label='dln[{0}]/dH[{1}]'.format(species, self.model.species()[j].name),
+                    species=species,
+                    data=thermo_sensitivity_data[:, self.num_ct_species * index + j],
+                    index=j + 1,
+                )
+                thermodynamic_sensitivity_data.append(thermo_sensitivity_generic_data)
 
-            all_data.append((time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data))
-        self.all_data = all_data
+        return time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data
 
     def get_present_coefficients(self, condition) -> tuple[np.ndarray, np.ndarray]:
         """

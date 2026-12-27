@@ -214,6 +214,9 @@ t3:
                                    # The file also has stalled_points if the solver stood still in time at
                                    # some point: the samples there are passed over in the search for the
                                    # ignition, and their number is given for each such point.
+                                   # If the solver stops with an error at a point, T3 makes this run once
+                                   # more at 1/100 of its absolute tolerance, with a warning in t3.log, and
+                                   # second_tries in the file lists the point with the tolerance used.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,

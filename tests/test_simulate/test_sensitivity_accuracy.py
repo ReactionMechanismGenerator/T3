@@ -11,7 +11,7 @@ rate multiplied and divided by 1.01.
 import os
 import re
 import shutil
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest import mock
 
 import cantera as ct
@@ -1042,16 +1042,21 @@ def test_ignition_time_has_a_tight_tolerance(tmp_path, networks, method, given, 
     assert len(_log_lines(t3, 'info', 'atol')) == len(others)
 
 
-def _run_ignition_adapter(tmp_path, kind):
-    """One run of the ignition adapter of the given kind, for a mixture that ignites. Returns the adapter and what the run returned."""
+def _run_ignition_adapter(tmp_path, kind, atol=None):
+    """
+    One run of the ignition adapter of the given kind, for a mixture that ignites, at its own tolerance or at ``atol``. Returns the
+    adapter and what the run returned.
+    """
     if kind in ('volume history', 'experimental point'):
         adapter = make_experiment_adapter()
         adapter.logger = mock.MagicMock()
+        adapter.atol = atol or adapter.atol
         point = _rcm_history_point() if kind == 'volume history' else _point()
         (record,) = adapter._compare_versioned_experiment({'version': 1, 'points': [point]})['points']
         return adapter, record
     t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method='brute_force', max_sa_workers=1, idt_sa_top_rop_reactions=2,
                   idt_sa_top_rop_species=1)
+    t3.rmg['model']['atol'] = atol or t3.rmg['model']['atol']
     t3.logger = mock.MagicMock()
     adapter = _make_adapter(t3, method='CanteraIDT')
     infile = t3.paths['cantera annotated']
@@ -1079,6 +1084,279 @@ def test_ignition_time_tolerance_is_not_that_of_a_given_temperature(tmp_path, ne
     _make_adapter(t3, method=method).simulate()
     assert networks and {network.atol for network in networks} == {1e-16}
     assert _log_lines(t3, 'info', 'atol') == []
+
+
+# ---------------------------------------------------------------------------
+# A second try after an error of the solver
+# ---------------------------------------------------------------------------
+
+SOLVER_TEXT = 'CVodes error encountered. Error code: -4'
+
+
+class StoppingNetwork(REAL_NETWORK):
+    """A real network. If it has a ``limit``, its solver ends with an error after 300 calls if its ``atol`` is above that limit."""
+    def __init__(self, reactors):
+        super().__init__(reactors)
+        self.calls, self.limit = 0, None
+
+    def _count(self):
+        self.calls += 1
+        if self.limit is not None and self.calls > 300 and self.atol > self.limit:
+            raise ct.CanteraError(SOLVER_TEXT)
+
+    def step(self):
+        self._count()
+        return super().step()
+
+    def advance(self, time):
+        self._count()
+        super().advance(time)
+
+
+@contextmanager
+def _stopping_networks(limit, only=None):
+    """
+    Each network that is made stops at an ``atol`` above ``limit``, or only those with the given places in the order. 1e-21 stops a
+    first try alone, 1e-23 stops the second one too. Yields the list of the networks.
+    """
+    made = list()
+
+    def make(reactors):
+        network = StoppingNetwork(reactors)
+        if only is None or len(made) in only:
+            network.limit = limit
+        made.append(network)
+        return network
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        yield made
+
+
+def _assert_names_the_tries(line, T=1000, P=1):
+    """A line of the log, or an error, gives the condition and both tolerances."""
+    assert re.search(rf'T ?= ?{T}(\.0)? K, P ?= ?{P}(\.0)? bar', line), line
+    assert 'atol = 1e-20' in line and 'atol = 1e-22' in line, line
+
+
+def _ignition_time(tmp_path, method, atol=1e-16):
+    """The ignition time of H2 at 1000 K and 1 bar by one adapter. Returns the T3 object, the time, and the record of second tries."""
+    is_ignition = method in ('CanteraIDT', 'CanteraRCM')
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX if is_ignition else H2_MIX, time=0.5)
+    t3.rmg['model']['atol'] = atol
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method=method)
+    adapter.simulate()
+    if is_ignition:
+        return t3, adapter.reactor_idt_dict[0][0][1.0][1000.0], read_yaml_file(adapter.refused_points_path).get('second_tries')
+    return t3, adapter.get_idt_by_T()['idt'][0], getattr(adapter, 'second_tries', None)
+
+
+@pytest.mark.parametrize('method, expected', [('CanteraConstantUV', 0.37799), ('CanteraConstantHP', 0.46815),
+                                              ('CanteraIDT', 0.37799), ('CanteraRCM', 0.46815)])
+def test_ignition_time_of_a_second_try(tmp_path, method, expected):
+    """
+    The solver stops at 1e-20: the time is bit for bit that of a run at 1e-22, with one warning, and the record of the results has the
+    point with the tolerance of its second try.
+    """
+    _, at_1e_22, _ = _ignition_time(tmp_path / 'plain', method, atol=1e-22)
+    assert at_1e_22 == pytest.approx(expected, rel=1e-3)
+    with _stopping_networks(1e-21) as made:
+        t3, time, second_tries = _ignition_time(tmp_path / 'stopped', method)
+    assert [network.atol for network in made] == [1e-20, 1e-22]
+    assert time == at_1e_22
+    (warning,) = _log_lines(t3, 'warning', '')
+    _assert_names_the_tries(warning)
+    assert second_tries == ({0: 1e-22} if method in ('CanteraConstantUV', 'CanteraConstantHP') else
+                            [{'reactor': 0, 'T': 1000.0, 'P': 1.0, 'phi': 0, 'second_try_atol': 1e-22}])
+
+
+def _forward_report(tmp_path, atol=1e-16, **sensitivity):
+    """
+    T3's forward SA of one H2 point after ``simulate()``. Returns the T3 object, all coefficients, the record of the run without
+    sensitivities, and the one of the run with them.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method='forward', **sensitivity)
+    t3.rmg['model']['atol'] = atol
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.get_sa_coefficients()
+    (reactor,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    return t3, read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.refused_points_path), reactor
+
+
+@pytest.mark.parametrize('criterion, stopped, place', [('max_dOHdt', 0, 'nominal'), ('max_dOHdt', 1, 'forward'),
+                                                       ('max_radical_dt', 1, 'prescan'), ('max_radical_dt', 2, 'forward')])
+def test_ignition_time_sensitivities_of_a_second_try(tmp_path, criterion, stopped, place):
+    """
+    The solver stops at 1e-20 in one of the runs of a forward SA: the one without sensitivities, the one that picks the radical, or
+    the one with sensitivities. The time and all coefficients are bit for bit those of a run at the tolerance that the run with
+    sensitivities had at last. One warning, and the record of this run alone names the second try.
+    """
+    atol = 1e-22 if place == 'forward' else 1e-20
+    _, expected, _, expected_reactor = _forward_report(tmp_path / 'plain', atol=atol, idt_criterion=criterion)
+    with _stopping_networks(1e-21, only={stopped}) as made:
+        t3, coefficients, nominal, reactor = _forward_report(tmp_path / 'stopped', idt_criterion=criterion)
+    assert [network.atol for network in made] == [1e-22 if i == stopped + 1 else 1e-20 for i in range(len(made))]
+    assert made[-1].n_sensitivity_params and made[-1].atol == atol
+    assert coefficients == expected and len(coefficients['kinetics']['IDT'][0][0][1.0][1000.0]) > 10
+    (point,), (expected_point,) = reactor['points'], expected_reactor['points']
+    assert point['idt'] == expected_point['idt'] == pytest.approx(0.37799, rel=1e-3)
+    assert reactor['observable'] == expected_reactor['observable']
+    (warning,) = _log_lines(t3, 'warning', '')
+    _assert_names_the_tries(warning)
+    said = {'nominal': [entry['second_try_atol'] for entry in nominal.get('second_tries', [])],
+            'prescan': [reactor[key] for key in reactor if key == 'prescan_second_try_atol'],
+            'forward': [point[key] for key in point if key == 'second_try_atol']}
+    assert said == {**dict.fromkeys(said, []), place: [1e-22]}
+
+
+@pytest.mark.parametrize('kind, stopped, T, P', [('experimental point', 0, 1200, 10), ('volume history', 0, 1100, 2),
+                                                 ('volume history', 1, 1100, 2)])
+def test_ignition_time_of_an_experiment_with_a_second_try(tmp_path, kind, stopped, T, P):
+    """
+    The solver stops at 1e-20 in the run of an experimental point, or in one of the two runs of a point with a volume history, with
+    chemistry and without: the result is bit for bit that of a run at 1e-22, or at 1e-20 where the one with chemistry did not stop,
+    and the record of the point has the tolerance of the second try.
+    """
+    _, expected = _run_ignition_adapter(tmp_path, kind, atol=1e-20 if stopped else 1e-22)
+    assert expected['refusal'] is None
+    with _stopping_networks(1e-21, only={stopped}) as made:
+        adapter, record = _run_ignition_adapter(tmp_path, kind)
+    assert [network.atol for network in made] == [1e-22 if i == stopped + 1 else 1e-20 for i in range(len(made))]
+    assert record == {**expected, 'second_try_atol': 1e-22}
+    (warning,) = _log_lines(adapter, 'warning', '')
+    _assert_names_the_tries(warning, T, P)
+
+
+def test_ignition_time_of_a_plain_reactor_with_sensitivities_and_a_second_try(tmp_path):
+    """H2 at constant volume with coefficients of H: all samples and all coefficients are bit for bit those of a run at 1e-22."""
+    results = list()
+    for atol, networks in ((1e-22, nullcontext()), (1e-16, _stopping_networks(1e-21))):
+        t3 = _make_t3(tmp_path / str(atol), H2_MODEL, H2_MIX, ['H'], time=0.38)
+        t3.rmg['model']['atol'] = atol
+        t3.logger = mock.MagicMock()
+        adapter = _make_adapter(t3, ['H'], method='CanteraConstantUV')
+        with networks:
+            adapter.simulate()
+        results.append((adapter.get_idt_by_T(), adapter.get_sa_coefficients()))
+    (expected_idt, expected), (idt, found) = results
+    assert idt == expected_idt and idt['idt'][0] == pytest.approx(0.37799, rel=1e-3)
+    np.testing.assert_array_equal(found['time'][0], expected['time'][0])
+    for section in ('kinetics', 'thermo'):
+        assert len(found[section][0]['H(3)']) == len(expected[section][0]['H(3)']) > 5
+        for parameter, series in expected[section][0]['H(3)'].items():
+            np.testing.assert_array_equal(found[section][0]['H(3)'][parameter], series)
+    assert adapter.second_tries == {0: 1e-22}
+    (warning,) = _log_lines(t3, 'warning', '')
+    _assert_names_the_tries(warning)
+
+
+def test_ignition_time_sensitivities_by_brute_force_with_a_second_try(tmp_path):
+    """
+    The solver stops at 1e-20 in the run of one changed reaction: its coefficient is there, the report names the reaction, and T3's
+    log has one warning with the number of such runs.
+    """
+    with _stopping_networks(1e-21, only={2}) as made:  # The point itself, a species, this reaction, and another one.
+        adapter, coefficients = _run_ignition_adapter(tmp_path, 'brute force')
+    assert [network.atol for network in made] == [1e-20, 1e-20, 1e-20, 1e-22, 1e-20]
+    (chosen,) = adapter.sa_selection.values()
+    reaction = min(chosen['kinetics'])
+    assert coefficients['kinetics']['IDT'][0][0][1.0][1000.0].keys() == set(chosen['kinetics'])
+    report = read_yaml_file(adapter.paths['SA IDT report'])
+    assert report['tasks']['failed'] == report['tasks']['retried'] == 0
+    assert report['second_tries'] == {'runs': 1, 'second_try_atol': 1e-22, 'parameters': [
+        {'kind': 'kinetics', 'index': reaction, 'parameter': adapter.model.reaction(reaction).equation, 'runs': 1}]}
+    (warning,) = _log_lines(adapter, 'warning', '')
+    assert warning.startswith('1 ') and 'atol = 1e-20' in warning and 'atol = 1e-22' in warning
+    assert 'second_tries' not in read_yaml_file(adapter.refused_points_path)
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
+def test_ignition_time_of_two_stops_is_an_error(tmp_path, method):
+    """
+    The solver stops at 1e-20 and at 1e-22 in the second of three conditions: one error with the condition, both tolerances and the
+    solver's text. It is in the log too, and there are no results, also not of the first condition.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX if method == 'CanteraIDT' else H2_MIX, T=[1100, 1000, 1050], time=0.5)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method=method)
+    with _stopping_networks(1e-23, only={1, 2}) as made, pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    message = str(error.value)
+    _assert_names_the_tries(message)
+    assert SOLVER_TEXT in message and str(error.value.__cause__) == SOLVER_TEXT
+    assert type(error.value) is cantera_network.SolverStoppedError
+    assert [network.atol for network in made] == [1e-20, 1e-20, 1e-22]
+    assert _log_lines(t3, 'error', '') == [message]
+    if method == 'CanteraIDT':
+        assert adapter.reactor_idt_dict is None and adapter.detections == dict()
+        assert not os.path.exists(adapter.refused_points_path)
+    else:
+        assert adapter.all_data == [] and adapter.get_idt_by_T() == {'idt': [], 'idt_index': []}
+        assert adapter.second_tries == dict()
+
+
+def test_ignition_time_of_an_experiment_with_two_stops_is_refused(tmp_path):
+    """The solver stops in both runs of one experimental point: this point is refused with the message, the next one is compared."""
+    adapter = make_experiment_adapter()
+    adapter.logger = mock.MagicMock()
+    with _stopping_networks(1e-23, only={0, 1}):
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': [_point(), _point()]})
+    stopped, good = result['points']
+    assert stopped['idt_sim'] is None and stopped['refusal']['reason'] == 'simulation failed'
+    _assert_names_the_tries(stopped['refusal']['detail'], T=1200, P=10)
+    assert SOLVER_TEXT in stopped['refusal']['detail']
+    assert good['refusal'] is None and good['idt_sim'] == pytest.approx(2.62e-3, rel=0.01)
+    assert result['refusals_by_reason'] == {'simulation failed': 1}
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
+def test_ignition_time_of_an_unknown_species_has_no_second_try(tmp_path, networks, method):
+    """A mixture that names a species that is not in the model: Cantera's own error, and nothing runs again."""
+    mix = {'H2(1)': 0.67, 'nope': 0.33}
+    t3 = _make_t3(tmp_path, H2_MODEL, mix if method == 'CanteraIDT' else H2_MIX)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method=method)
+    if method == 'CanteraConstantUV':
+        adapter.generate_conditions(['IdealGasReactor'], ([1], 's'), [mix], ([1000], 'K'), ([1e5], 'Pa'))
+    with pytest.raises(ct.CanteraError, match='nope') as error:
+        adapter.simulate()
+    assert type(error.value) is ct.CanteraError
+    assert len(networks) <= 1 and _log_lines(t3, 'warning', '') == _log_lines(t3, 'error', '') == []
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
+def test_ignition_time_of_a_standing_run_has_no_second_try(tmp_path, method):
+    """A run with sensitivities that stands still ends with the error that says so, and does not run again."""
+    is_ignition = method == 'CanteraIDT'
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX if is_ignition else H2_MIX, [] if is_ignition else ['H'], idt_sa_method='forward')
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, [] if is_ignition else ['H'], method=method)
+    adapter.reactor_idt_dict = {0: {0: {1.0: {1000.0: 0.378}}}}
+    made = list()
+    with mock.patch.object(ct, 'ReactorNet', side_effect=lambda reactors: made.append(StandingNetwork(reactors)) or made[-1]):
+        with pytest.raises(cantera_network.SolverStalledError):
+            adapter.get_sa_coefficients() if is_ignition else adapter.simulate()
+    assert len(made) == 1 and _log_lines(t3, 'warning', '') == []
+
+
+@pytest.mark.parametrize('kind', ['CanteraConstantUV', 'CanteraConstantHP', 'forward', 'brute force', 'volume history',
+                                  'experimental point'])
+def test_ignition_time_without_a_stop_says_nothing_of_a_second_try(tmp_path, kind):
+    """No stop: no file and no record speaks of a second try, and there is no warning."""
+    if kind == 'forward':
+        logger_owner, *record = _forward_report(tmp_path, idt_criterion='max_radical_dt')
+    elif kind in IGNITION_METHODS:
+        logger_owner, *record = _ignition_time(tmp_path, kind)
+        assert not record.pop()
+    else:
+        logger_owner, record = _run_ignition_adapter(tmp_path, kind)
+    assert 'second_tr' not in repr(record)
+    written = [path for path in tmp_path.rglob('*.yaml') if path.name in ('idt_refused_points.yaml', 'sa_idt_report.yaml')]
+    assert len(written) == (2 if kind in ('forward', 'brute force') else 0)
+    assert all('second_tr' not in path.read_text() for path in written)
+    assert _log_lines(logger_owner, 'warning', '') == []
 
 
 # ---------------------------------------------------------------------------
