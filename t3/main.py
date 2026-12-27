@@ -1084,6 +1084,10 @@ class T3:
         started this ARC run, or if the iteration queued P-dep transition states. If neither is there, a warning
         says that the results are not taken up. A warning also says if ARC was started and left neither a restart file
         nor an input file, unless an end marker says that the results were taken once.
+        A project whose only folder is that of iteration 0 has no RMG run yet: this counts as ended, and the ARC run of
+        the qm block is taken up as that of any other iteration, so T3 goes on at the RMG run of iteration 1. If T3 has
+        no species of this run in its store, or nothing of the run is left, T3 starts from scratch with an empty store.
+        A warning says so if ARC ran there for an older T3, which did not store the species.
         Sets ``self.iteration`` to the latest existing iteration, also when the returned number is the next one.
 
         Returns:
@@ -1093,24 +1097,30 @@ class T3:
                 - Whether to restart RMG for this iteration.
         """
         i_max = self.identify_iterations()
-        if i_max == 0:
+        if i_max == 0 and not os.path.isdir(self.paths['iteration']):
             self.logger.info("No existing iteration folders were found. Starting T3 from scratch.")
             return i_max, True, False
         # The ARC restart handlers below report self.iteration, before the loop in execute() sets it.
         self.iteration = i_max
 
         self.load_species_and_reactions()
+        if i_max == 0 and not self._can_go_on_from_iteration_0():
+            self.species, self.reactions = dict(), dict()
+            return i_max, True, False
 
-        rmg_status = self.check_rmg_status()
+        # Iteration 0 has no RMG run, ARC is its first step.
+        rmg_status = self.check_rmg_status() if i_max else RMGRunStatus(began=True, terminated=True)
         rmg_began, rmg_terminated = rmg_status.began, rmg_status.terminated
         if rmg_status.walltime_stop is not None:
             self.record_rmg_walltime_stop(iteration=i_max, walltime_stop=rmg_status.walltime_stop)
         arc_began, arc_terminated = self.check_arc_status()
         has_present_marker = self.check_arc_finalization_complete()
         has_older_marker = self.has_older_arc_finalization_marker()
-        if (has_present_marker or has_older_marker) and not os.path.isfile(self.paths['ARC log']):
+        if (has_present_marker or has_older_marker) \
+                and (not os.path.isfile(self.paths['ARC log']) or i_max == 0 and not arc_began):
             # Either marker proves that ARC ended and that T3 took its results once, so the log, or the whole ARC
             # folder, was removed since. A restart file that is still there is that of the ended run.
+            # In iteration 0 a log that was cut is no reason to stay: there is no RMG run or SA to repeat.
             arc_began, arc_terminated = True, True
 
         run_rmg = not rmg_began
@@ -1153,8 +1163,9 @@ class T3:
                                 f'the older T3 stored, without the checks that were added since.')
             arc_results_taken = True
         arc_was_started = os.path.isfile(self.paths['ARC start file'])
+        # In iteration 0 the species in the store say that a T3 of today started this run, an older one stored none.
         finalize_arc = rmg_and_arc_ended and not arc_results_taken \
-            and (older_marker or arc_was_started or self.has_pending_ts_join())
+            and (older_marker or arc_was_started or i_max == 0 or self.has_pending_ts_join())
         if rmg_and_arc_ended and not arc_results_taken and not finalize_arc:
             self.logger.warning(f'ARC ended in {self.paths["ARC"]}, but T3 found no end marker that it can read and no '
                                 f'sign that a T3 of today started this run. The results of this ARC run are not taken '
@@ -1193,8 +1204,8 @@ class T3:
         text = 'restarting RMG' if restart_rmg else 'running RMG' if run_rmg \
             else 'restarting ARC' if restart_arc else 'starting ARC again from its input file' if start_arc_again \
             else 'finalizing ARC' if finalize_arc \
-            else f'RMG and ARC ended and the results of ARC were taken, going on at the RMG run of ' \
-                 f'iteration {i_max + 1}' if arc_results_taken else 'skipping RMG'
+            else f'{"RMG and ARC" if i_max else "ARC"} ended and the results of ARC were taken, going on at the ' \
+                 f'RMG run of iteration {i_max + 1}' if arc_results_taken else 'skipping RMG'
         self.logger.info(f"\nRestarting T3 from iteration {i_max}: {text}.")
 
         if restart_arc or start_arc_again:
@@ -1209,6 +1220,30 @@ class T3:
             run_rmg, restart_rmg = True, False
 
         return i_max, run_rmg, restart_rmg
+
+    def _can_go_on_from_iteration_0(self) -> bool:
+        """
+        Whether T3 can take up the ARC run of iteration 0, the one of the species and reactions in the qm block.
+        T3 stores these directly before ARC executes. Without them in the store there was no ARC run, or an older T3
+        started it and cannot assign its results.
+
+        Returns:
+            bool: Whether T3 can go on from there. If not, it starts from scratch.
+        """
+        arc_began, _ = self.check_arc_status()
+        has_marker = self.check_arc_finalization_complete() or self.has_older_arc_finalization_marker()
+        arc_was_started = os.path.isfile(self.paths['ARC start file'])
+        if self.species and (has_marker or arc_began or arc_was_started and os.path.isfile(self.paths['ARC input'])):
+            return True
+        if not self.species and (has_marker or arc_began or arc_was_started):
+            self.logger.warning(f'There is an ARC run in {self.paths["ARC"]}, but T3 has no species of it in its '
+                                f'store, so an older T3 may have started it. Its results cannot be taken up. T3 starts '
+                                f'from scratch, and ARC computes the species and reactions of the qm block again in '
+                                f'this folder.')
+        else:
+            self.logger.info('No ARC run to go on with was found in the folder of iteration 0. '
+                             'Starting T3 from scratch.')
+        return False
 
     def identify_iterations(self) -> int:
         """

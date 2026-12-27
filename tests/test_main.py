@@ -4830,3 +4830,108 @@ def test_input_species_with_a_lost_file_after_the_start(minimal_project_director
     assert error is None and arc_runs == []
     warnings = [line for line in warnings_and_errors(log) if 'Could not compare the species of the qm block' in line]
     assert len(warnings) == 1 and 'lost.yml' in warnings[0]
+
+
+def stop_in_iteration_0(project_directory: str, monkeypatch, at: str) -> T3:
+    """
+    Let T3 stop in iteration 0, and return its T3 object with the paths of this iteration.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        at (str): 'execute' (as ARC executes), 'process_arc_run' (before T3 takes ARC's results) or 'run_rmg' (after).
+    """
+    t3, _, _, _ = build_t3_with_input_species(project_directory, monkeypatch,
+                                              watch=die_as_arc_executes if at == 'execute' else None)
+    if at != 'execute':
+        setattr(t3, at, mock.Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        t3.execute()
+    assert not os.path.isdir(os.path.join(project_directory, 'iteration_1'))
+    t3.iteration = 0
+    t3.set_paths()
+    return t3
+
+
+def assert_goes_on_from_iteration_0(project_directory: str, monkeypatch, asked_again: bool) -> tuple[list, list]:
+    """
+    Execute a new T3 on the folder of one that stopped in iteration 0, and check that all is computed and gets into the
+    libraries once, and that T3 goes on at the RMG run of iteration 1.
+
+    Returns:
+        tuple[list, list]: The project names of the ARC runs, and the warnings and errors of the log of this start.
+    """
+    log_path = os.path.join(project_directory, 't3.log')
+    if os.path.isfile(log_path):
+        os.remove(log_path)
+    t3, rmg_runs, arc_runs, asked = build_t3_with_input_species(project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert rmg_runs == [(1, False)]
+    assert asked == ([ALL_ASKED] if asked_again else [])
+    assert [iteration for iteration, _ in arc_runs] == [0] * asked_again
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+    return [project for _, project in arc_runs], warnings_and_errors(log)
+
+
+@pytest.mark.parametrize('stop', ['before the results were taken', 'after the results were taken',
+                                  'ARC left a restart file', 'ARC left no restart file'])
+def test_input_species_stop_in_iteration_0(minimal_project_directory, monkeypatch, stop):
+    """T3 stops in iteration 0. The next T3 computes nothing twice, and the results get into the libraries."""
+    at = 'execute' if stop.startswith('ARC') else 'process_arc_run' if stop.startswith('before') else 'run_rmg'
+    first = stop_in_iteration_0(minimal_project_directory, monkeypatch, at=at)
+    if stop == 'ARC left a restart file':
+        save_yaml_file(path=first.paths['ARC restart'],
+                       content={**read_yaml_file(first.paths['ARC input']), 'project': 'named_in_the_restart_file'})
+    projects, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch,
+                                                         asked_again=at == 'execute')
+    assert ('named_in_the_restart_file' in projects) == (stop == 'ARC left a restart file')
+    assert len(warnings) == (stop == 'ARC left no restart file')
+    assert all(NO_RESTART_FILE_WARNING in warning for warning in warnings)
+
+
+@pytest.mark.parametrize('lose', ['the end line of the log', 'the log', 'the start file'])
+def test_input_species_stop_in_iteration_0_and_a_lost_file(minimal_project_directory, monkeypatch, lose):
+    """What T3 stored in iteration 0 and one sign that ARC ended are enough to go on, without another ARC run."""
+    at = 'process_arc_run' if lose == 'the start file' else 'run_rmg'
+    first = stop_in_iteration_0(minimal_project_directory, monkeypatch, at=at)
+    if lose == 'the end line of the log':
+        with open(first.paths['ARC log'], 'w') as f:
+            f.write('ARC execution initiated on Sat Nov  7 09:00:00 2026\n')
+    else:
+        os.remove(first.paths['ARC start file' if lose == 'the start file' else 'ARC log'])
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=False)
+    assert warnings == []
+
+
+@pytest.mark.parametrize('at', ['process_arc_run', 'run_rmg', 'execute'])
+def test_input_species_of_an_older_t3_in_iteration_0(minimal_project_directory, monkeypatch, at):
+    """An older T3 stored nothing of iteration 0: T3 says so and starts from scratch."""
+    stop_in_iteration_0(minimal_project_directory, monkeypatch, at=at)
+    for name in ('species.yml', 'reactions.yml'):
+        save_yaml_file(path=os.path.join(minimal_project_directory, name), content=dict())
+    for name in ('Libraries', 'shared'):
+        shutil.rmtree(os.path.join(minimal_project_directory, name), ignore_errors=True)
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
+    assert len(warnings) == 1
+    assert 'cannot be taken up' in warnings[0]
+    assert 'computes the species and reactions of the qm block again' in warnings[0]
+
+
+def test_input_species_without_a_way_back_to_the_arc_run(minimal_project_directory, monkeypatch):
+    """T3 stored the species, but ARC's folder was removed: T3 starts from scratch, and all is asked for again."""
+    first = stop_in_iteration_0(minimal_project_directory, monkeypatch, at='execute')
+    shutil.rmtree(first.paths['ARC'])
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
+    assert warnings == []
+
+
+def test_input_species_arc_could_not_be_set_up(minimal_project_directory, monkeypatch):
+    """ARC's constructor raises in iteration 0: the next start asks for all again, without a warning."""
+    first, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                                 constructor_error=ValueError('a wrong setting'))
+    error, _ = _execute(first, monkeypatch)
+    assert isinstance(error, ValueError) and str(error) == 'a wrong setting'
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
+    assert warnings == []

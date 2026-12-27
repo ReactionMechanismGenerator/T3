@@ -86,6 +86,11 @@ In a folder of an older T3, which has no `arc_started.marker`, T3 may not be abl
 Do not remove the two marker files from an iteration folder.
 If ARC's log or its whole folder was removed after T3 took the results, T3 goes on at the RMG run of the next iteration.
 
+The same holds for the ARC run of iteration 0: T3 takes up its results or resumes it, and goes on at the RMG run of
+iteration 1.
+If an older T3 started iteration 0, its results cannot be taken up; T3 logs a warning and starts from scratch, which
+computes the species and reactions of the `qm` block again in the same folder.
+
 If T3 stops while ARC is still being set up, before any job is submitted, there is no `arc_started.marker` and no warning about this start; T3 asks for the same species and reactions again at the next start.
 If T3 stops after it started ARC and before ARC wrote its *restart.yml*, the next start of T3 starts this ARC run again from *ARC/input.yml* and logs a warning: jobs that were submitted before T3 stopped may run a second time on the server.
 
