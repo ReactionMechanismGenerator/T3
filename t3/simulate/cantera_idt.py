@@ -26,8 +26,8 @@ from arc.common import read_yaml_file, save_yaml_file
 from arc.constants import R
 
 from t3.chem import T3Species
-from t3.common import (SA_ATOL_ENERGY_ON, convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
-                       determine_concentrations_by_equivalence_ratios, remove_numeric_parentheses)
+from t3.common import (SA_ATOL_ENERGY_ON, SA_ATOL_ENERGY_ON_MAY_CRAWL, convert_pressure_to_bar, convert_temperature_to_kelvin,
+                       convert_time_to_seconds, determine_concentrations_by_equivalence_ratios, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
@@ -173,6 +173,7 @@ class CanteraIDT(SimulateAdapter):
     """
 
     default_sa_atol = SA_ATOL_ENERGY_ON
+    sa_atol_may_crawl = SA_ATOL_ENERGY_ON_MAY_CRAWL
     energy_on = True
 
     def __init__(self,

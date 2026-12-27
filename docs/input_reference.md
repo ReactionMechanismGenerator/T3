@@ -83,18 +83,28 @@ t3:
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
                                 # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'
     atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
-                # at a given temperature ('CanteraConstantTP', 'CanteraJSR', 'CanteraPFR',
-                # 'CanteraPFRTProfile') can pick other species and reactions than before. atol: 1e-6
-                # gives the old picks back; a value that is set here goes to every adapter.
-                # default: None, which is 1e-12 for these four adapters, and 1e-6, as before, for all
-                # others. At a given temperature the coefficients of a trace radical are about 1, and at
-                # 1e-6 the leading ones can be noise, with no error from the solver. With the energy on
-                # ('CanteraConstantHP', 'CanteraConstantUV', 'CanteraIDT', 'CanteraRCM') the coefficients
-                # in the ignition are 200 to 1,000,000, far above such noise, and a tight value can make the
-                # solver crawl for hours after the ignition.
-                # T3 warns if a value is looser than the default of the adapter that uses it, and if it
-                # is tighter than 1e-9 with the energy on. A run with the energy on that crawls after
-                # its ignition, with over a million solver steps left, ends with an error.
+                # at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',
+                # 'CanteraJSR') can pick other species and reactions than before, and can take longer.
+                # atol: 1e-6 sets the old tolerance; a value that is set here goes to every adapter.
+                # default: None, which is 1e-14 for the closed reactors at a given temperature
+                # ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile'), 1e-12 for the stirred reactor
+                # ('CanteraJSR'), and 1e-6, as before, for all others.
+                # 1e-14 protects the ranking of cold runs: at a given temperature the coefficients of a
+                # trace radical are about 1, and in ammonia at 700 K only six of the ten leading reactions
+                # of H are right at 1e-12, with no error from the solver. It costs time: the largest slowing
+                # that was measured, from 1e-12 to 1e-14, is about 2.5 times (heptane, 900 K, 10 bar: 89 s
+                # to 224 s). If that is too slow, set a looser value here, e.g. atol: 1e-12, and look at the
+                # result of check_coefficients.
+                # The stirred reactor stands at its steady state for many residence times, where the solver
+                # crawls at a tighter value than 1e-12.
+                # With the energy on ('CanteraConstantHP', 'CanteraConstantUV', 'CanteraIDT', 'CanteraRCM')
+                # the coefficients in the ignition are 200 to 1,000,000, far above such noise, and a tight
+                # value can make the solver crawl for hours after the ignition.
+                # T3 warns if a value is looser than the default of the adapter that uses it, and if it is
+                # so tight that the run may crawl: under 1e-16 for a closed reactor at a given temperature,
+                # under 1e-12 for the stirred reactor, and under 1e-9 with the energy on. A run with the
+                # energy on that crawls after its ignition, with over a million solver steps left, ends with
+                # an error; T3 does not end a slow run at a given temperature.
     rtol: 1e-4  # optional, default: 1e-4
     check_coefficients: true  # optional, default: true. After the simulation, compare the coefficients of
                               # the species and reactions that T3 takes with finite differences: the same

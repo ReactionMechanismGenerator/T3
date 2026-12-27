@@ -101,8 +101,9 @@ class CanteraBase(SimulateAdapter):
 
     1. Set the class attribute ``cantera_reactor_type`` to the appropriate
        Cantera reactor type string.
-    2. Set ``default_sa_atol``, and ``energy_on`` if the energy equation is
-       on, see :class:`t3.simulate.adapter.SimulateAdapter`.
+    2. Set ``default_sa_atol`` and ``sa_atol_may_crawl``, and ``energy_on`` if
+       the energy equation is on, see
+       :class:`t3.simulate.adapter.SimulateAdapter`.
     3. Implement ``create_reactor()`` to return the desired ``ct.Reactor``.
     4. Optionally override ``get_idt_by_T()`` (the default computes
        max dT/dt; constant-T reactors should return empty lists).

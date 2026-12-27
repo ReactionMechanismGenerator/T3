@@ -30,7 +30,7 @@ change the JSR volume for their application.
 
 import cantera as ct
 
-from t3.common import SA_ATOL_FIXED_TEMPERATURE
+from t3.common import SA_ATOL_STIRRED, SA_ATOL_STIRRED_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.cantera_network import steady_state_samples
@@ -75,13 +75,15 @@ class CanteraJSR(CanteraBase):
         atol (float): The absolute tolerance used when integrating.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA.
-        sa_atol (float): The absolute tolerance for sensitivity analysis.
+        sa_atol (float, optional): The absolute tolerance for sensitivity analysis. ``None``: 1e-12, looser than for a closed
+            reactor at a given temperature, since the solver crawls at the steady state else.
         sa_rtol (float): The relative tolerance for sensitivity analysis.
         global_observables (Optional[List[str]]): Global observables.
     """
 
     cantera_reactor_type = 'IdealGasReactor'
-    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    default_sa_atol = SA_ATOL_STIRRED
+    sa_atol_may_crawl = SA_ATOL_STIRRED_MAY_CRAWL
     supports_sa_check = True
 
     def create_reactor(self):

@@ -24,7 +24,7 @@ Users can modify the constants below to configure the PFR for their application.
 import cantera as ct
 import numpy as np
 
-from t3.common import SA_ATOL_FIXED_TEMPERATURE
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.rmg_shim import GenericData
@@ -58,13 +58,15 @@ class CanteraPFR(CanteraBase):
         atol (float): The absolute tolerance used when integrating.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA.
-        sa_atol (float): The absolute tolerance for sensitivity analysis.
+        sa_atol (float, optional): The absolute tolerance for sensitivity analysis. ``None``: 1e-14, as for every closed reactor at
+            a given temperature.
         sa_rtol (float): The relative tolerance for sensitivity analysis.
         global_observables (Optional[List[str]]): Global observables.
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
     default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
     supports_sa_check = True  # Coefficients come from the Lagrangian method only.
 
     def create_reactor(self):

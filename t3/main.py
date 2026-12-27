@@ -42,7 +42,6 @@ from arc.species.converter import check_xyz_dict
 from t3.chem import T3Species, T3Reaction, T3Status, ThermoMethod
 from t3.common import (DATA_BASE_PATH,
                        PROJECTS_BASE_PATH,
-                       SA_ATOL_MAY_CRAWL,
                        VALID_CHARS,
                        convert_termination_time_to_seconds,
                        delete_root_rmg_log,
@@ -540,8 +539,8 @@ class T3:
     def compare_sa_tolerance_with_defaults(self):
         """
         Log a warning if the user's absolute tolerance of the sensitivity coefficients is looser than the default of an adapter
-        that uses it, or so tight that a run with the energy on may crawl after the ignition. Without a user's value, each
-        adapter takes its own default, and there is nothing to compare.
+        that uses it, or so tight that a run of this adapter may crawl. Without a user's value, each adapter takes its own
+        default, and there is nothing to compare.
         """
         sensitivity = self.t3['sensitivity']
         if sensitivity is None or sensitivity['atol'] is None:
@@ -558,10 +557,11 @@ class T3:
                 self.logger.warning(f'The atol of the sensitivity block, {atol:g}, is looser than the default of {name}, '
                                     f'{adapter.default_sa_atol:g}. The sensitivity coefficients of trace species can be noise '
                                     f'then, and the choice of species and reactions to calculate may be wrong.')
-            elif adapter.energy_on and atol < SA_ATOL_MAY_CRAWL:
+            elif atol < adapter.sa_atol_may_crawl:
+                what = 'may crawl after the ignition; it ends with an error then' if adapter.energy_on \
+                    else 'can take a very long time, and T3 does not end it'
                 self.logger.warning(f'The atol of the sensitivity block, {atol:g}, is much tighter than the default of {name}, '
-                                    f'{adapter.default_sa_atol:g}. The simulation with sensitivity analysis may crawl after the '
-                                    f'ignition; it ends with an error then.')
+                                    f'{adapter.default_sa_atol:g}. The simulation with sensitivity analysis {what}.')
 
     def compare_amounts_with_equivalence_ratios(self):
         """

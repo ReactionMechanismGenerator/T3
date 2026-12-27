@@ -23,13 +23,18 @@ PROJECTS_BASE_PATH = os.path.join(t3_path, 'Projects')
 VALID_CHARS = "-_=.,%s%s" % (string.ascii_letters, string.digits)
 
 # The default absolute tolerances of the sensitivity coefficients; each simulate adapter names its own. At a given temperature the
-# coefficients of a trace radical are about 1, and at 1e-6 the leading ones can be noise. With the energy on, those in the front
-# of an ignition are 200 to 1,000,000, far above such noise, and at a tight tolerance the solver can crawl for hours after it.
-SA_ATOL_FIXED_TEMPERATURE = 1e-12
+# coefficients of a trace radical are about 1, and the leading ones can be noise at 1e-6, and in a cold run still at 1e-12. A stirred
+# reactor stands at its steady state for many residence times, where the solver crawls at a tighter value than 1e-12, and its
+# leading ones are right at that. With the energy on, those in the front of an ignition are 200 to 1,000,000, far above such noise,
+# and at a tight tolerance the solver can crawl for hours after it.
+SA_ATOL_FIXED_TEMPERATURE = 1e-14  # A closed reactor.
+SA_ATOL_STIRRED = 1e-12
 SA_ATOL_ENERGY_ON = 1e-6
 SA_ATOL_RMG = 1e-6  # Not measured.
-# With the energy on, a run at a tolerance that is tighter than this one may crawl after the ignition.
-SA_ATOL_MAY_CRAWL = 1e-9
+# At a tolerance that is tighter than these, a run of the same kind of reactor may take a very long time.
+SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL = 1e-16
+SA_ATOL_STIRRED_MAY_CRAWL = 1e-12
+SA_ATOL_ENERGY_ON_MAY_CRAWL = 1e-9
 
 # The master-equation methods T3 knows how to ask Arkane for, mapping the shorthand a user writes
 # in ``T3.sensitivity.ME_methods`` to Arkane's own name for it. It lives here rather than beside

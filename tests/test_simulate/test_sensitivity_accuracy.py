@@ -179,18 +179,20 @@ def _rate_differences(gas, simulate, reactions, factor=1.01):
 # The default tolerance
 # ---------------------------------------------------------------------------
 
-def test_default_tolerance_ranks_nh3_by_right_coefficients(tmp_path):
+@pytest.mark.parametrize('T, end', [(1000, 5), (700, 1)])
+def test_default_tolerance_ranks_nh3_by_right_coefficients(tmp_path, T, end):
     """
-    With T3's default tolerances, the ten reactions that T3 takes for H are the ten with the largest finite differences.
+    With T3's default tolerances, the ten reactions that T3 takes for H are the ten with the largest finite differences. The colder
+    the run, the tighter the tolerance has to be: at 1e-12, six of the ten are right at 700 K.
     """
-    t3, _ = _run_sa(tmp_path, NH3_MODEL, NH3_MIX, ['H'])
+    t3, _ = _run_sa(tmp_path, NH3_MODEL, NH3_MIX, ['H'], T=T, time=end)
     chosen = _chosen_reactions(t3, 'H(24)')
     assert len(chosen) == 10
     assert NH3_FALSE_LEADER not in chosen
 
     gas = ct.Solution(t3.paths['cantera annotated'])
-    times = np.logspace(-8, np.log10(5), 40)
-    differences = _rate_differences(gas, lambda: _own_batch(gas, NH3_MIX, 1000, 1, times), range(gas.n_reactions))
+    times = np.logspace(-8, np.log10(end), 40)
+    differences = _rate_differences(gas, lambda: _own_batch(gas, NH3_MIX, T, 1, times), range(gas.n_reactions))
     largest = np.abs(differences[:, :, gas.species_index('H(24)')]).max(axis=1)
     assert largest[NH3_FALSE_LEADER - 1] < 1e-4
     tenth = np.sort(largest)[-10]
@@ -220,7 +222,7 @@ def test_default_tolerance_ranks_nh3_by_right_coefficients_through_the_ignition(
         assert largest[number - 1] >= 0.98 * tenth, f'reaction {number} is not among the ten'
 
 
-DEFAULT_ATOL = {'CanteraConstantTP': 1e-12, 'CanteraJSR': 1e-12, 'CanteraPFR': 1e-12, 'CanteraPFRTProfile': 1e-12,
+DEFAULT_ATOL = {'CanteraConstantTP': 1e-14, 'CanteraPFR': 1e-14, 'CanteraPFRTProfile': 1e-14, 'CanteraJSR': 1e-12,
                 'CanteraConstantHP': 1e-6, 'CanteraConstantUV': 1e-6, 'CanteraIDT': 1e-6, 'CanteraRCM': 1e-6}
 
 
@@ -262,7 +264,7 @@ def test_tolerance_of_the_rmg_adapter(tmp_path, given, expected):
         assert f'sens_atol={expected}, sens_rtol=0.0001)' in f.read()
 
 
-@pytest.mark.parametrize('given, expected', [({}, [1e-12, 1e-6]), ({'atol': 1e-8}, [1e-8, 1e-8])])
+@pytest.mark.parametrize('given, expected', [({}, [1e-14, 1e-6]), ({'atol': 1e-8}, [1e-8, 1e-8])])
 def test_two_adapters_of_one_iteration_have_their_own_tolerances(tmp_path, networks, given, expected):
     """
     T3's own main loop with the ignition delay as a global observable: the reactor at a given temperature and the ignition run get
@@ -293,21 +295,29 @@ IDT_FORWARD = {'global_observables': ['IDT'], 'idt_sa_method': 'forward'}
     ({}, [], []),
     ({'adapter': 'CanteraConstantHP'}, [], []),
     ({'rtol': 1e-2}, [], []),
-    ({'atol': 1e-12}, [], []),
+    ({'atol': 1e-14}, [], []),
+    ({'atol': 1e-12}, ['CanteraConstantTP'], []),
+    ({'atol': 1e-16}, [], []),
+    ({'atol': 1e-17}, [], ['CanteraConstantTP']),
+    ({'adapter': 'CanteraPFRTProfile', 'atol': 1e-17}, [], ['CanteraPFRTProfile']),
+    ({'adapter': 'CanteraJSR', 'atol': 1e-12}, [], []),
+    ({'adapter': 'CanteraJSR', 'atol': 1e-13}, [], ['CanteraJSR']),
+    ({'adapter': 'RMGConstantTP', 'atol': 1e-17}, [], []),  # Not measured.
     ({'atol': 1e-6}, ['CanteraConstantTP'], []),
     ({'adapter': 'CanteraConstantHP', 'atol': 1e-6}, [], []),
     ({'adapter': 'CanteraConstantHP', 'atol': 1e-5}, ['CanteraConstantHP'], []),
     ({'adapter': 'CanteraConstantUV', 'atol': 1e-9}, [], []),
     ({'adapter': 'CanteraConstantUV', 'atol': 1e-10}, [], ['CanteraConstantUV']),
-    ({'atol': 1e-12, **IDT_FORWARD}, [], ['CanteraIDT']),
+    ({'atol': 1e-14, **IDT_FORWARD}, [], ['CanteraIDT']),
     ({'atol': 1e-7, **IDT_FORWARD}, ['CanteraConstantTP'], []),
     ({'adapter': 'CanteraIDT', 'atol': 1e-12, **IDT_FORWARD}, [], ['CanteraIDT']),
-    ({'atol': 1e-12, 'global_observables': ['IDT']}, [], []),  # Brute force: no coefficients from the solver.
+    ({'atol': 1e-14, 'global_observables': ['IDT']}, [], []),  # Brute force: no coefficients from the solver.
 ])
 def test_warnings_of_the_tolerance(tmp_path, given, loose, tight):
     """
     The user's atol is compared with the default of each adapter that uses it: one warning if it is looser, and another one if it is
-    so tight that a run with the energy on may crawl. No warning without a value of the user.
+    so tight that a run of this kind of reactor may crawl, which says whether T3 ends such a run. No warning without a value of the
+    user.
     """
     input_dict = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
     with mock.patch('t3.logger.Logger.warning') as warning:
@@ -316,10 +326,14 @@ def test_warnings_of_the_tolerance(tmp_path, given, loose, tight):
     assert len(lines) == len(loose) + len(tight)
     for adapter, line in zip(loose, lines):
         assert adapter in line and f"{given['atol']:g}" in line and f'{DEFAULT_ATOL[adapter]:g}' in line
-        assert 'may be wrong' in line and 'crawl' not in line
+        assert 'may be wrong' in line and 'crawl' not in line and 'very long time' not in line
     for adapter, line in zip(tight, lines[len(loose):]):
         assert adapter in line and f"{given['atol']:g}" in line and f'{DEFAULT_ATOL[adapter]:g}' in line
-        assert 'crawl after the ignition' in line and 'may be wrong' not in line
+        assert 'may be wrong' not in line
+        if DEFAULT_ATOL[adapter] == 1e-6:  # With the energy on.
+            assert 'crawl after the ignition; it ends with an error then' in line
+        else:
+            assert 'very long time' in line and 'T3 does not end it' in line and 'ignition' not in line
     assert t3.t3['sensitivity']['atol'] == given.get('atol')
 
 

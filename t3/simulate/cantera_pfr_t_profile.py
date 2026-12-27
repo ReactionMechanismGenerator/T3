@@ -88,7 +88,7 @@ Advanced users have two equally good options:
 import cantera as ct
 import numpy as np
 
-from t3.common import SA_ATOL_FIXED_TEMPERATURE
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.rmg_shim import GenericData
@@ -188,14 +188,15 @@ class CanteraPFRTProfile(CanteraBase):
         logger (Logger): Instance of T3's Logger class.
         atol (float): Absolute tolerance for the time integrator.
         rtol (float): Relative tolerance for the time integrator.
-        observable_list (Optional[list]): Species used for SA. Not supported.
-        sa_atol (float): Absolute tolerance for SA. Not supported.
-        sa_rtol (float): Relative tolerance for SA. Not supported.
+        observable_list (Optional[list]): Species used for SA.
+        sa_atol (float, optional): Absolute tolerance for SA. ``None``: 1e-14, as for every closed reactor at a given temperature.
+        sa_rtol (float): Relative tolerance for SA.
         global_observables (Optional[List[str]]): Global observables. Not supported.
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
     default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 
     def create_reactor(self):
         """
