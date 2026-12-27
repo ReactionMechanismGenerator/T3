@@ -1251,6 +1251,10 @@ class T3:
         # iteration: that marker describes results this run is about to replace. Leaving it would
         # make process_arc_run() treat the new run as already finalized and skip it entirely.
         self._clear_arc_finalization_marker()
+        # The same holds for ARC's info file, from which process_arc_run() takes the results. A restart from ARC's own
+        # restart file goes on with the same run, so the file stays then.
+        if input_file_path != self.paths['ARC restart']:
+            self._clear_arc_info()
 
         if input_file_path is not None:
             arc_kwargs = read_yaml_file(input_file_path)
@@ -1946,6 +1950,18 @@ class T3:
         marker_path = self.paths['ARC finalization marker']
         if os.path.isfile(marker_path):
             os.remove(marker_path)
+
+    def _clear_arc_info(self):
+        """
+        Remove the info file of an earlier ARC run in the current iteration, if one exists.
+
+        Called when a new ARC run starts. ARC writes this file at the end of a run, so if the new run breaks before
+        that, a restart of T3 would take the results of the earlier run for those of the new one.
+        """
+        info_path = self.paths['ARC info']
+        if os.path.isfile(info_path):
+            os.remove(info_path)
+            self.logger.info(f'Removed the info file of an earlier ARC run: {info_path}')
 
     def _clear_pdep_budget_record(self):
         """
