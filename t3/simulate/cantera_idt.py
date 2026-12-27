@@ -1661,13 +1661,18 @@ class CanteraIDT(SimulateAdapter):
                 comparisons.append(comparison)
                 continue
 
+            # The solver chooses the samples, and most of them are just after the ignition, so the end of a run is its last three
+            # samples and not a share of them. Not so for the criterion 'max' without a volume history: at the flat end of a run
+            # the noise of the solver decides where the maximum is, and with three samples a time far after the ignition could pass.
+            end_is_three_samples = (point.volume_history is not None
+                                    or point.ignition_definition.type.value != 'max')
             if (simulated_idt is not None
                     and not source_defined_idt_is_resolved(
                         detection_times,
                         trace,
                         point.ignition_definition.type,
                         target,
-                        adaptive_sampling=point.volume_history is not None,
+                        adaptive_sampling=end_is_three_samples,
                     )):
                 reason = ExperimentalIDTRefusalReason.ignition_not_resolved.value
                 comparison['refusal'] = {
@@ -2441,10 +2446,12 @@ def source_defined_idt_is_resolved(times,
                                    ) -> bool:
     """Return whether a source-defined target event is complete within its trace.
 
-    Adaptive traces use the final three samples plus a time-normalized end rate for
-    a boundary peak's settled-tail check. A fixed sample count can cover only a
-    fraction of a millisecond when solver steps cluster at the horizon, despite the
-    trace still rising. Fixed-grid, history-free traces retain their existing behavior.
+    With ``adaptive_sampling``, the end of the trace is its final three samples, plus a
+    time-normalized end rate for a boundary peak's settled-tail check. A fixed sample
+    count can cover only a fraction of a millisecond when solver steps cluster at the
+    horizon, despite the trace still rising. Without it, the end is the last tenth of the
+    samples, at least three. The solver chooses the samples of every trace, also of one
+    without a volume history, and the last tenth of them can begin just after the ignition.
     The end rate is read at the last samples at which the solver did not stand still.
     """
     criterion_type = getattr(criterion_type, 'value', criterion_type)
