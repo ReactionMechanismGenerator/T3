@@ -872,6 +872,8 @@ class T3:
             # states queued, so capture_ts_artifacts is never even called) look like unowned content
             # to _refuse_unowned_capture_dir the next time a capture with real records is attempted.
             'ARC finalization marker': os.path.join(iteration_path, 'arc_finalization_complete.marker'),
+            # Written directly before ARC executes: the proof that this T3 started the ARC run whose log is there.
+            'ARC start file': os.path.join(iteration_path, 'arc_started.marker'),
             'ARC': os.path.join(iteration_path, 'ARC'),
             'ARC input': os.path.join(iteration_path, 'ARC', 'input.yml'),
             'ARC restart': os.path.join(iteration_path, 'ARC', 'restart.yml'),
@@ -924,7 +926,9 @@ class T3:
         says that the results of ARC were taken, so that these results get into a model.
         If the end marker is of an older T3, the results are first taken again, with the checks that were added
         since. If ARC's files do not allow that, a warning says why and what the older T3 stored is kept.
-        Without an end marker the results are taken only if the iteration queued P-dep transition states.
+        Without an end marker that T3 can read, the results are taken if T3 left its start file, which says that it
+        started this ARC run, or if the iteration queued P-dep transition states. If neither is there, a warning
+        says that the results are not taken up. A warning also says if ARC was started and left nothing to resume.
         Sets ``self.iteration`` to the latest existing iteration, also when the returned number is the next one.
 
         Returns:
@@ -961,19 +965,21 @@ class T3:
         # silently replay through run_arc()/process_arc_run() without ever capturing the completed
         # run -- and ARC deletes calcs/statmech/kinetics/ on its next rate pass, so the artifacts
         # would then be gone for good.
-        # Without a marker, this is deliberately scoped to iterations that queued P-dep transition
-        # states, i.e. that left a join sidecar behind. An absent marker cannot on its own distinguish
-        # "T3 crashed before finalizing" from "finalized by an earlier T3 that never wrote a marker", so
-        # keying off its absence alone would re-finalize every project completed before this feature
-        # existed, re-appending RMG library entries and advancing the iteration under them. The sidecar
-        # is the positive evidence that finalization has something to rescue; without one there are no
-        # artifacts to capture, and the iteration is replayed as it always was. The same holds for a
-        # marker that says nothing: an empty or unreadable one, or one of a newer T3.
+        # Without a marker, this is deliberately scoped to iterations with a start file or a join sidecar.
+        # An absent marker cannot on its own distinguish "T3 crashed before finalizing" from "finalized by
+        # an earlier T3 that never wrote a marker", so keying off its absence alone would re-finalize every
+        # project completed before this feature existed, re-appending RMG library entries and advancing the
+        # iteration under them. The start file is the positive evidence: only a T3 that also writes a marker
+        # leaves one, and run_arc() writes it after ARC moved the log of an earlier run away, so the end line
+        # in the log is that of the run that this file is about. A sidecar, which an iteration that queued
+        # P-dep transition states leaves, says that there are artifacts to rescue. Without either of them the
+        # iteration is replayed as it always was, and a warning says that ARC's results are not taken up. The
+        # same holds for a marker that says nothing: an empty or unreadable one, or one of a newer T3.
         # A marker of the present version does say that this iteration is over: T3 stopped before the next
         # RMG run began, so the entries that this ARC run added to the libraries are in no model yet.
         # Replaying the iteration would not start that RMG run if no species asks for more calculations.
         # A marker of an older version says the same, but that T3 did not do every step of today. So the
-        # results are taken again, with or without a sidecar, which is safe since every step can be done
+        # results are taken again, with or without these two files, which is safe since every step can be done
         # twice (see ARC_FINALIZATION_MARKER_VERSION). If ARC's files are gone or partial, nothing is
         # taken: the older T3 did take the results once, and T3 goes on as over a present marker.
         rmg_and_arc_ended = rmg_terminated and arc_began and arc_terminated
@@ -985,7 +991,17 @@ class T3:
                                 f'{retake_obstacle}. The end marker is of an older T3, and the states are those that '
                                 f'the older T3 stored, without the checks that were added since.')
             arc_results_taken = True
-        finalize_arc = rmg_and_arc_ended and not arc_results_taken and (older_marker or self.has_pending_ts_join())
+        arc_was_started = os.path.isfile(self.paths['ARC start file'])
+        finalize_arc = rmg_and_arc_ended and not arc_results_taken \
+            and (older_marker or arc_was_started or self.has_pending_ts_join())
+        if rmg_and_arc_ended and not arc_results_taken and not finalize_arc:
+            self.logger.warning(f'ARC ended in {self.paths["ARC"]}, but T3 found no end marker that it can read and no '
+                                f'sign that a T3 of today started this run. The results of this ARC run are not taken '
+                                f'up. T3 may start ARC again in this folder, which writes over them.')
+        if run_arc and arc_was_started:
+            self.logger.warning(f'ARC was started here and left no restart file: {self.paths["ARC"]}. Jobs of this '
+                                f'start may still be on the server. The species and reactions of this iteration are '
+                                f'not queued again.')
 
         if run_rmg:
             self.logger.info(f"RMG has not run for iteration {i_max}. Preparing to start RMG.")
@@ -999,8 +1015,8 @@ class T3:
             self.logger.info(f"The end marker of iteration {i_max} is of an older T3. Taking the results of ARC again, "
                              f"with the checks that were added since.")
         elif finalize_arc:
-            self.logger.info(f"ARC terminated for iteration {i_max}, but ARC finalization (transition state "
-                             f"capture) did not complete. Preparing to finalize.")
+            self.logger.info(f"ARC terminated for iteration {i_max}, but ARC finalization did not complete. "
+                             f"Preparing to finalize.")
 
         text = 'restarting RMG' if restart_rmg else 'running RMG' if run_rmg \
             else 'restarting ARC' if restart_arc else 'finalizing ARC' if finalize_arc \
@@ -1285,10 +1301,11 @@ class T3:
         Whether the current iteration queued P-dep transition states to ARC, evidenced by a join
         sidecar on disk.
 
-        This is what scopes the finalization-gap branch in ``restart()`` for an iteration without a
-        readable finalization marker. The sidecar is written before ARC starts and survives a crash, so
-        its presence means captureable artifacts may exist; its absence means there is nothing for
-        capture to rescue and the legacy restart behavior must be preserved untouched. An iteration with
+        For an iteration without a readable finalization marker, this is one of the two signs that let
+        ``restart()`` finalize an ended ARC run; the other one is the start file that ``run_arc()``
+        writes. The sidecar is written before ARC starts and survives a crash, so its presence means
+        captureable artifacts may exist; its absence means there is nothing for capture to rescue, and
+        without a start file too the legacy restart behavior must be preserved. An iteration with
         the marker of an older T3 is finalized again with or without a sidecar
         (see ``has_older_arc_finalization_marker()``).
 
@@ -1303,6 +1320,7 @@ class T3:
         (transition state capture + ARC-info processing) never completed, or was completed by an older
         T3 without the steps that were added since, then advance to the next iteration.
 
+        ``restart()`` calls this over a start file, a join sidecar or the end marker of an older T3.
         ARC itself does not need to be re-invoked here -- only ``process_arc_run()``, which reads
         the durable join sidecar, if any, and the ARC project directory that already exist on disk from
         the completed run, and writes the completion marker as its last step.
@@ -1378,6 +1396,11 @@ class T3:
 
         self.logger.info(f'\nRunning ARC (iteration {self.iteration})...')
 
+        # The start file of an earlier run goes first: T3 may stop at any step from here to ARC's execution, and
+        # this file must never stand beside results that the end marker no longer covers.
+        if os.path.isfile(self.paths['ARC start file']):
+            os.remove(self.paths['ARC start file'])
+
         # A new ARC run invalidates any finalization marker left by an earlier run in this same
         # iteration: that marker describes results this run is about to replace. Leaving it would
         # make process_arc_run() treat the new run as already finalized and skip it entirely.
@@ -1413,6 +1436,9 @@ class T3:
         if not os.path.isfile(self.paths['ARC input']):
             save_yaml_file(path=self.paths['ARC input'], content=arc.as_dict())
 
+        # Not before the constructor of ARC, which moves the log of an earlier run away: if it raised, the start file
+        # would stand beside the end line of that earlier run, and a restart would take the old results for new ones.
+        self._write_marker(path=self.paths['ARC start file'], text='ARC started')
         try:
             arc.execute()
         except Exception as e:
@@ -1696,7 +1722,7 @@ class T3:
         that case is a deliberate no-op, not an error being suppressed.
 
         A verified capture already on disk is authoritative for replay: ``run_arc()`` never
-        modifies or clears the capture directory (it only ever clears the finalization marker), so
+        modifies or clears the capture directory (it only ever clears T3's two marker files), so
         if a capture from an earlier attempt at this same iteration already holds a verified,
         identity-matched, non-empty result, re-running ``capture_ts_artifacts`` here would be
         redundant at best and dangerous at worst if ARC has since deleted the artifacts it read the
@@ -2068,8 +2094,8 @@ class T3:
         whether an existing capture is ambiguous enough that finalizing must be refused outright.
 
         Locked design (not to be relitigated): a verified capture is authoritative for replay --
-        ``run_arc()`` never clears or modifies the capture directory itself, only the finalization
-        marker, so any capture found here was either written by this iteration or is stale from an
+        ``run_arc()`` never clears or modifies the capture directory itself, only T3's two marker
+        files, so any capture found here was either written by this iteration or is stale from an
         unrelated one. A proven new ARC run may supersede a prior capture ONLY transactionally, from
         inside ``capture_ts_artifacts``'s own backstop refusal (which refuses to overwrite a valid
         non-empty capture with an empty one when ``supersede=False``) -- this method must never pass
@@ -2272,19 +2298,30 @@ class T3:
         ``check_arc_finalization_complete()`` for why the marker's presence must mean finalization
         is fully done.
         """
-        marker_path = self.paths['ARC finalization marker']
-        marker_dir = os.path.dirname(marker_path)
+        self._write_marker(path=self.paths['ARC finalization marker'], text=ARC_FINALIZATION_MARKER_TEXT)
+
+    @staticmethod
+    def _write_marker(path: str, text: str):
+        """
+        Write a marker file of one line, the text and the time.
+
+        Written atomically. A partially written marker is indistinguishable from a complete one by
+        existence alone, and a restart goes by these files.
+
+        Args:
+            path (str): The path of the marker file.
+            text (str): What the marker says.
+        """
+        marker_dir = os.path.dirname(path)
         if not os.path.isdir(marker_dir):
             os.makedirs(marker_dir)
-        # Written atomically. A partially written marker is indistinguishable from a complete one by
-        # existence alone, and would make finalization be skipped forever for this iteration.
-        fd, staged_path = tempfile.mkstemp(prefix='.arc-finalization-', dir=marker_dir)
+        fd, staged_path = tempfile.mkstemp(prefix='.arc-marker-', dir=marker_dir)
         try:
             with os.fdopen(fd, 'w') as f:
-                f.write(f'{ARC_FINALIZATION_MARKER_TEXT} at {datetime.datetime.now().isoformat()}\n')
+                f.write(f'{text} at {datetime.datetime.now().isoformat()}\n')
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(staged_path, marker_path)
+            os.replace(staged_path, path)
         finally:
             if os.path.isfile(staged_path):
                 os.remove(staged_path)
