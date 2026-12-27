@@ -38,7 +38,7 @@ import cantera as ct
 from t3.common import SA_ATOL_STIRRED, SA_ATOL_STIRRED_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
-from t3.utils.cantera_network import steady_state_samples
+from t3.utils.cantera_network import check_residence_time, steady_state_samples
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +116,10 @@ class CanteraJSR(CanteraBase):
         ``self._jsr_residence_time_iter``, which is initialized by
         :meth:`simulate` (or any other entry point that loops over
         ``self.conditions``).
+
+        Raises:
+            ValueError: If the residence time is not a finite number above zero,
+                or 100 times it is not finite.
         """
         # Set inlet conditions on self.model so that the inlet Reservoir
         # captures the feed state.
@@ -125,6 +129,7 @@ class CanteraJSR(CanteraBase):
             self.model.TDX = T0, 1 / V0, X0
 
         residence_time = next(self._jsr_residence_time_iter)
+        check_residence_time(residence_time)
 
         # Build flow devices.  Reservoirs and devices are stashed on self
         # to keep them alive for the duration of the simulation (Cantera does
@@ -133,8 +138,6 @@ class CanteraJSR(CanteraBase):
         self._jsr_exhaust = ct.Reservoir(self.model)
         self.cantera_reactor = ct.IdealGasReactor(self.model, energy='off', volume=VOLUME)
 
-        if residence_time <= 0:
-            raise ValueError(f'Invalid residence time: {residence_time}')
         self._jsr_mfc = ct.MassFlowController(
             upstream=self._jsr_inlet,
             downstream=self.cantera_reactor,

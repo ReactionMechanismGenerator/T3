@@ -12,7 +12,7 @@ import pydot
 
 from arc.molecule.draw import MoleculeDrawer
 
-from t3.utils.cantera_network import load_model, steady_state_samples
+from t3.utils.cantera_network import check_residence_time, load_model, steady_state_samples
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.libraries import load_rmg_species_dictionary_file
 
@@ -573,7 +573,10 @@ def run_jsr(gas: ct.Solution,
 
     Raises:
         NoSteadyStateError: If the reactor has no steady state after 100 residence times.
+        ValueError: If one of the times is not a finite number above zero, or 100 times it is not finite. No reactor runs then.
     """
+    for tau in times:
+        check_residence_time(tau)
     profiles = dict()
     stoichiometry = get_rxn_stoichiometry(gas)
     for tau in times:

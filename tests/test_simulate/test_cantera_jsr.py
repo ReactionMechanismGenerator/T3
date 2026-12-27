@@ -277,6 +277,18 @@ def test_mass_flow_rate_matches_residence_time():
     np.testing.assert_allclose(mdot, expected_mdot, rtol=1e-3)
 
 
+@pytest.mark.parametrize('residence_time, name', [(float('nan'), 'nan'), (float('inf'), 'inf'), (0, '0'), (-1.0, '-1.0'),
+                                                  (1e307, '1e+307')])
+def test_residence_time_that_is_not_finite_is_refused(residence_time, name):
+    """A residence time that is not a finite number above zero, or 100 times which is not finite, is refused by its value."""
+    adapter = _make_jsr()
+    condition = adapter.conditions[0]
+    adapter._jsr_residence_time_iter = iter([residence_time])
+    with pytest.raises(ValueError, match='residence time') as error:
+        adapter.reinitialize_simulation(T0=1000, P0=1e5, X0=condition.mol_frac)
+    assert f'time: {name}. ' in str(error.value)
+
+
 def test_pressure_controller_primary_is_mfc():
     """The PressureController's outflow is the MassFlowController's flow plus the pressure correction."""
     adapter = _make_jsr()

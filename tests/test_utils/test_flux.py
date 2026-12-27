@@ -126,6 +126,19 @@ def test_jsr_physics_and_profiles(hocho_simulation_data):
     assert len(profiles[keys[1]]['ROPs']['H(3)']) == 842
 
 
+@pytest.mark.parametrize('time, name', [(float('nan'), 'nan'), (float('inf'), 'inf'), (0, '0'), (-1.0, '-1.0'), (1e307, '1e+307')])
+def test_jsr_refuses_a_time_that_is_not_finite_before_the_first_run(monkeypatch, time, name):
+    """All residence times are looked at before the first one runs: here the second one is not finite, or 100 times it is not."""
+    def run(**_):
+        raise AssertionError('a reactor was made')
+
+    monkeypatch.setattr(flux, 'set_jsr', run)
+    gas = ct.Solution(os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml'))
+    with pytest.raises(ValueError, match='residence time') as error:
+        flux.run_jsr(gas=gas, times=[0.5, time], composition={'N2': 1.0}, T=1000, P=1)
+    assert f'time: {name}. ' in str(error.value)
+
+
 def test_pfr_physics_and_profiles():
     """
     Test getting ROPs from a PFR reactor

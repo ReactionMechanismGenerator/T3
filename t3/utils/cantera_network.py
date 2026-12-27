@@ -293,6 +293,21 @@ def step_within(network: ct.ReactorNet, end: float) -> None:
         network.max_steps = max_steps
 
 
+def check_residence_time(residence_time: float) -> None:
+    """
+    Refuse a residence time with which a stirred reactor has no end that it could come to.
+
+    Args:
+        residence_time (float): The residence time in seconds.
+
+    Raises:
+        ValueError: If it is not a finite number above zero, or if ``STEADY_STATE_MAX_RESIDENCE_TIMES`` times it is not finite.
+    """
+    if not (residence_time > 0 and math.isfinite(STEADY_STATE_MAX_RESIDENCE_TIMES * residence_time)):
+        raise ValueError(f'Invalid residence time: {residence_time}. It has to be a finite number of seconds above zero, and so has '
+                         f'{STEADY_STATE_MAX_RESIDENCE_TIMES} times it, the longest run to a steady state.')
+
+
 def steady_state_samples(network: ct.ReactorNet,
                          phase: ct.Solution,
                          residence_time: float,

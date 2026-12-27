@@ -763,6 +763,14 @@ def test_rmg_species_role_fields():
         RMGSpecies(label='O2', smiles='[O][O]', role='oxidizer', oxidizer_fraction=0)
 
 
+@pytest.mark.parametrize('time', [float('nan'), float('inf'), 0, -1.0])
+def test_termination_time_that_is_not_a_finite_time_is_refused(time):
+    """The termination time of a reactor is a finite number above zero, however large."""
+    with pytest.raises(ValidationError, match='termination_time'):
+        RMGReactor(type='gas batch constant T P', T=1000, P=1, termination_time=[time, 's'])
+    assert RMGReactor(type='gas batch constant T P', T=1000, P=1, termination_time=[1e307, 's']).termination_time == (1e307, 's')
+
+
 def test_rmg_reactors_schema():
     """Test creating an instance of RMGReactor"""
     rmg_reactor = RMGReactor(type='gas batch constant T P',

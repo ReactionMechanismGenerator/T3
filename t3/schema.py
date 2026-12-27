@@ -746,7 +746,7 @@ class RMGReactor(BaseModel):
     P: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     V: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     termination_conversion: dict[str, Annotated[float, Field(gt=0, lt=1)]] | None = None
-    termination_time: tuple[Annotated[float, Field(gt=0)], TerminationTimeEnum] | None = None
+    termination_time: tuple[Annotated[float, Field(gt=0, allow_inf_nan=False)], TerminationTimeEnum] | None = None
     termination_rate_ratio: Annotated[float, Field(gt=0, lt=1)] | None = None
     conditions_per_iteration: Annotated[int, Field(gt=0)] = 12
     idt_mode: IDTModeEnum = IDTModeEnum.matrix
