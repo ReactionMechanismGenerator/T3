@@ -716,7 +716,8 @@ together for reference purposes.</p>
 <span class="w">                         </span><span class="c1"># default: 'T3lib'</span>
 <span class="w">    </span><span class="nt">shared_library_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">T3_shared</span><span class="w">  </span><span class="c1"># optional, name of RMG libraries (kinetics and thermo) created</span>
 <span class="w">                                    </span><span class="c1"># inside the respective RMG database paths that several T3</span>
-<span class="w">                                    </span><span class="c1"># concurrent projects may share, default: None</span>
+<span class="w">                                    </span><span class="c1"># concurrent projects may share, default: None. A thermo entry</span>
+<span class="w">                                    </span><span class="c1"># that ARC marked as not reliable is not copied there.</span>
 <span class="w">    </span><span class="nt">external_library_path</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">null</span><span class="w">  </span><span class="c1"># optional, path to an external RMG library to use for saving shared</span>
 <span class="w">                                 </span><span class="c1"># libraries, default: None (i.e., use the RMG database path)</span>
 <span class="w">    </span><span class="nt">num_sa_per_temperature_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">  </span><span class="c1"># optional, if a range of temperatures is given this argument</span>
