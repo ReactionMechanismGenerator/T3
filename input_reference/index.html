@@ -786,14 +786,16 @@ together for reference purposes.</p>
 <span class="w">                              </span><span class="c1"># 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt</span>
 <span class="w">    </span><span class="nt">idt_sa_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">brute_force</span><span class="w">  </span><span class="c1"># optional, SA method for IDT.</span>
 <span class="w">                                </span><span class="c1"># 'brute_force' (default): perturb each parameter, re-simulate</span>
-<span class="w">                                </span><span class="c1"># 'adjoint': Cantera built-in adjoint SA (faster, single sim per condition)</span>
+<span class="w">                                </span><span class="c1"># 'forward': Cantera built-in forward SA (one simulation per condition,</span>
+<span class="w">                                </span><span class="c1">#   whose cost grows with the number of reactions and species)</span>
+<span class="w">                                </span><span class="c1"># 'adjoint': deprecated alias of 'forward', runs the same method and warns</span>
 <span class="w">    </span><span class="nt">idt_sa_top_rop_reactions</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span><span class="w">  </span><span class="c1"># optional, brute-force IDT SA only: perturb, at each working point,</span>
 <span class="w">                                  </span><span class="c1"># only the N reactions with the largest |net rate of progress| at the</span>
 <span class="w">                                  </span><span class="c1"># ignition of the unperturbed run. T3 picks them for each point in each</span>
 <span class="w">                                  </span><span class="c1"># iteration, and re-runs a reaction only at the points that picked it.</span>
 <span class="w">                                  </span><span class="c1"># 0 perturbs no reaction. default: None (all reactions).</span>
 <span class="w">                                  </span><span class="c1"># Must be an integer &gt;= 0 when given; booleans are refused, and so is</span>
-<span class="w">                                  </span><span class="c1"># setting it together with idt_sa_method: adjoint.</span>
+<span class="w">                                  </span><span class="c1"># setting it together with idt_sa_method: forward.</span>
 <span class="w">    </span><span class="nt">idt_sa_top_rop_species</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">20</span><span class="w">  </span><span class="c1"># optional, the same for species enthalpies: the N species with the</span>
 <span class="w">                                </span><span class="c1"># largest sum of |net rate of progress| over the reactions that hold</span>
 <span class="w">                                </span><span class="c1"># them as a reactant or a product (a third-body collider does not count).</span>
