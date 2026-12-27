@@ -298,16 +298,17 @@ def test_idt_criterion_enum():
 def test_idt_sa_method_enum():
     """Test IDTSAMethodEnum values, defaults, and validation."""
     assert IDTSAMethodEnum.brute_force.value == 'brute_force'
+    assert IDTSAMethodEnum.forward.value == 'forward'
     assert IDTSAMethodEnum.adjoint.value == 'adjoint'
 
     # Accept all valid values
-    for val in ('brute_force', 'adjoint'):
+    for val in ('brute_force', 'forward', 'adjoint'):
         s = T3Sensitivity(idt_sa_method=val)
         assert s.idt_sa_method.value == val
 
     # Serializes to plain string
-    d = T3Sensitivity(idt_sa_method='adjoint').model_dump()
-    assert d['idt_sa_method'] == 'adjoint'
+    d = T3Sensitivity(idt_sa_method='forward').model_dump()
+    assert d['idt_sa_method'] == 'forward'
     assert isinstance(d['idt_sa_method'], str)
 
     # Default
@@ -321,7 +322,10 @@ def test_idt_sa_method_enum():
 
 @pytest.mark.parametrize('key', ['idt_sa_top_rop_reactions', 'idt_sa_top_rop_species'])
 def test_t3_sensitivity_idt_sa_top_rop(key):
-    """The top-rate-of-progress keys default to None, accept strict integers >= 0, and refuse the adjoint method."""
+    """
+    The top-rate-of-progress keys default to None, accept strict integers >= 0, and refuse the forward method, also
+    under its deprecated name ``adjoint``.
+    """
     assert getattr(T3Sensitivity(), key) is None
     for value in (None, 0, 5):
         assert getattr(T3Sensitivity(**{key: value}), key) == value
@@ -331,10 +335,11 @@ def test_t3_sensitivity_idt_sa_top_rop(key):
             T3Sensitivity(**{key: value})
         assert [entry['loc'] for entry in error.value.errors()] == [(key,)]
         assert error.value.errors()[0]['type'] != 'extra_forbidden'
-    for value in (0, 5):
-        with pytest.raises(ValidationError, match=f'{key}.*adjoint'):
-            T3Sensitivity(**{key: value, 'idt_sa_method': 'adjoint'})
-    assert T3Sensitivity(**{key: None, 'idt_sa_method': 'adjoint'}).idt_sa_method == IDTSAMethodEnum.adjoint
+    for method in ('forward', 'adjoint'):
+        for value in (0, 5):
+            with pytest.raises(ValidationError, match=f'{key}.*idt_sa_method: {method}'):
+                T3Sensitivity(**{key: value, 'idt_sa_method': method})
+        assert T3Sensitivity(**{key: None, 'idt_sa_method': method}).idt_sa_method == IDTSAMethodEnum(method)
 
 
 def test_t3_sensitivity_save_sa_yaml():

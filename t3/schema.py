@@ -133,7 +133,8 @@ class IDTCriterionEnum(str, Enum):
 class IDTSAMethodEnum(str, Enum):
     """SA method for IDT sensitivity analysis."""
     brute_force = 'brute_force'
-    adjoint = 'adjoint'
+    forward = 'forward'
+    adjoint = 'adjoint'  # Deprecated alias of forward: it runs the same method, and the adapter warns.
 
 
 class TemperatureUnitEnum(str, Enum):
@@ -544,12 +545,12 @@ class T3Sensitivity(BaseModel):
 
     @model_validator(mode='after')
     def check_idt_sa_top_rop(self) -> T3Sensitivity:
-        """Refuse the top-rate-of-progress keys with the adjoint IDT SA, which perturbs nothing."""
-        if self.idt_sa_method == IDTSAMethodEnum.adjoint:
+        """Refuse the top-rate-of-progress keys with the forward IDT SA (alias: adjoint), which perturbs nothing."""
+        if self.idt_sa_method in (IDTSAMethodEnum.forward, IDTSAMethodEnum.adjoint):
             for key in ('idt_sa_top_rop_reactions', 'idt_sa_top_rop_species'):
                 if getattr(self, key) is not None:
                     raise ValueError(f'{key} applies to brute-force IDT SA only, it cannot be set together with '
-                                     f'idt_sa_method: adjoint. Got {key} = {getattr(self, key)}.')
+                                     f'idt_sa_method: {self.idt_sa_method.value}. Got {key} = {getattr(self, key)}.')
         return self
 
 
