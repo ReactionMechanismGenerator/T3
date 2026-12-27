@@ -18,6 +18,7 @@ from t3.chem import T3Species
 from t3.common import TEST_DATA_BASE_PATH
 from t3.utils.libraries import (
     append_to_rmg_libraries,
+    find_covering_entries,
     load_rmg_species_dictionary_file,
     _update_species_dictionary_atomic,
 )
@@ -702,10 +703,10 @@ class _Interrupt(BaseException):
     """Stands for an interruption that ``except Exception`` does not catch."""
 
 
-def _publish(token: str, src: str, dest: str):
+def _publish(token: str, src: str, dest: str, **kwargs):
     """Call append_to_rmg_libraries() for a single shared ``token`` library."""
     append_to_rmg_libraries(library_name="TestLib", shared_library_name="T3_test_dest",
-                            paths={f'ARC {token} lib': src, f'shared T3 {token} lib': dest}, logger=logger)
+                            paths={f'ARC {token} lib': src, f'shared T3 {token} lib': dest}, logger=logger, **kwargs)
 
 
 def _write_part_of(src: str, dst: str):
@@ -860,3 +861,101 @@ def test_new_library_has_the_permission_bits_of_its_source(tmp_path, file_mode, 
     for folder in (tmp_path / 'shared' / 'lib', repaired):
         for name in ('dictionary.txt', 'reactions.py'):
             assert _mode(folder / name) == file_mode
+
+
+def test_covering_entries_of_a_library(caplog):
+    """An entry covers a species by its own label first, then by an isomorphic structure."""
+    molecules = {'HO2': Molecule(smiles='[O]O'),        # its own label
+                 'H2O2': None,                          # its own label, without a structure
+                 's3_H2': Molecule(smiles='[H][H]'),    # the structure of 'Hydrogen'
+                 's4_CH4': Molecule(smiles='C'),        # not in the library
+                 's5': None}                            # neither a label nor a structure to go by
+    assert find_covering_entries(library_path=REAL_SRC_THERMO_PATH, molecules=molecules, logger=logger) == \
+        {'HO2': 'HO2', 'H2O2': 'H2O2', 's3_H2': 'Hydrogen', 's4_CH4': None, 's5': None}
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_covering_entries_tell_multiplicities_apart(tmp_path):
+    """An entry of the same atoms and bonds with another multiplicity does not cover a species."""
+    triplet = Molecule().from_adjacency_list('multiplicity 3\n1 C u2 p0 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}')
+    singlet = Molecule().from_adjacency_list('multiplicity 1\n1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}')
+    path = str(tmp_path / 'lib.py')
+    _write_thermo_lib_file(path, 'lib', [rmg_shim.Entry(index=1, label='CH2', molecule=triplet.to_adjacency_list(),
+                                                        thermo=_create_mock_shim_thermo_data(93.0, 46.0))])
+    assert find_covering_entries(library_path=path, molecules={'T': triplet, 'S': singlet}, logger=logger) == \
+        {'T': 'CH2', 'S': None}
+
+
+@pytest.mark.parametrize('text, errors', [(None, 0), ('entry(index = 1, label = ', 1)])
+def test_covering_entries_without_a_readable_library(tmp_path, caplog, text, errors):
+    """Without a library, or with one that cannot be parsed, no species is covered; only the latter is an error."""
+    path = tmp_path / 'lib.py'
+    if text is not None:
+        path.write_text(text)
+    assert find_covering_entries(library_path=str(path), molecules={'H': Molecule(smiles='[H]'), 'x': None},
+                                 logger=logger) == {'H': None, 'x': None}
+    assert len([record for record in caplog.records if record.levelno == logging.ERROR]) == errors
+
+
+def test_covering_entries_with_an_invalid_structure(tmp_path):
+    """An entry whose structure cannot be read covers a species by its label only."""
+    path = str(tmp_path / 'lib.py')
+    _write_thermo_lib_file(path, 'lib', [rmg_shim.Entry(index=1, label='bad', molecule='1 H u7 p0 c0'),
+                                         rmg_shim.Entry(index=2, label='none')])
+    assert find_covering_entries(library_path=path, logger=logger,
+                                 molecules={'bad': None, 'none': None, 'H': Molecule(smiles='[H]')}) == \
+        {'bad': 'bad', 'none': 'none', 'H': None}
+
+
+@pytest.mark.parametrize('has_shared_file', [False, True])
+@pytest.mark.parametrize('not_shared', [None, set(), {'not in the library'}])
+def test_not_shared_without_a_matching_entry(tmp_path, has_shared_file, not_shared):
+    """Without an entry to leave out, the shared library is byte for byte the same as without the argument."""
+    shared, expected = tmp_path / 'shared.py', tmp_path / 'expected.py'
+    if has_shared_file:
+        shutil.copy(REAL_DEST_THERMO_PATH, shared)
+        shutil.copy(REAL_DEST_THERMO_PATH, expected)
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(expected))
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(shared), not_shared=not_shared)
+    assert shared.read_bytes() == expected.read_bytes()
+
+
+@pytest.mark.parametrize('has_shared_file', [False, True])
+def test_not_shared_every_entry(tmp_path, has_shared_file):
+    """If nothing is left to share, no shared library is made, and an existing one does not change."""
+    parent = tmp_path / 'shared'
+    parent.mkdir()
+    shared = parent / 'lib.py'
+    if has_shared_file:
+        shutil.copy(REAL_DEST_THERMO_PATH, shared)
+    before = _read_files(str(parent))
+    with open(REAL_SRC_THERMO_PATH) as f:
+        labels = {entry.label for entry in rmg_shim.parse_rmg_library(f.read()).entries}
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(shared), not_shared=labels)
+    assert _read_files(str(parent)) == before
+
+
+def test_not_shared_one_entry_of_a_new_library(tmp_path):
+    """A new shared library without one entry has the others unchanged, and the permission bits of its source."""
+    src, own, shared = tmp_path / 'src.py', tmp_path / 'own.py', tmp_path / 'shared' / 'lib.py'
+    shutil.copy(REAL_SRC_THERMO_PATH, src)
+    os.chmod(src, 0o700)
+    append_to_rmg_libraries(library_name="TestLib", shared_library_name="T3_test_dest", logger=logger,
+                            paths={'ARC thermo lib': str(src), 'T3 thermo lib': str(own),
+                                   'shared T3 thermo lib': str(shared)}, not_shared={'HO2'})
+    assert own.read_bytes() == src.read_bytes()
+    source_entries = rmg_shim.parse_rmg_library(src.read_text()).entries
+    assert [repr(entry) for entry in rmg_shim.parse_rmg_library(shared.read_text()).entries] == \
+        [repr(entry) for entry in source_entries if entry.label != 'HO2']
+    assert len(source_entries) == 3
+    assert _mode(shared) == 0o700
+    assert os.listdir(shared.parent) == ['lib.py']
+
+
+def test_not_shared_from_a_library_that_cannot_be_parsed(tmp_path, caplog):
+    """A library whose entries cannot be told apart is not copied to a new shared library."""
+    src, shared = tmp_path / 'src.py', tmp_path / 'shared' / 'lib.py'
+    src.write_text('entry(index = 1, label = ')
+    _publish('thermo', str(src), str(shared), not_shared={'HO2'})
+    assert not shared.exists()
+    assert 'Not copying' in caplog.text

@@ -24,6 +24,8 @@ After running a project, the local project folder will contain the following dir
         - *arc.log*: The ARC log file for iteration x.
         - **calcs**: All spawned jobs sorted by species name (including transition states).
         - **output**: Additional ARC output files and folders.
+    - *arc_started.marker*: Says that T3 started the ARC run of iteration x (written directly before ARC executes).
+    - *arc_finalization_complete.marker*: Says that T3 processed the results of this ARC run.
 
 
 ## Key output files
@@ -81,3 +83,14 @@ python ~/Code/T3/T3.py input.yml
 
 T3 will scan for `iteration_*` folders and continue from the latest completed iteration.
 This includes the last RMG run, the one that T3 does after the final iteration to put the latest calculations into the model.
+
+If an ARC run ended while T3 was down, T3 takes up its results and goes on at the RMG run of the next iteration.
+In a folder of an older T3, which has no `arc_started.marker`, T3 may not be able to tell whether the results were processed; it then does not take them up and logs a warning.
+Do not remove the two marker files from an iteration folder.
+If ARC's log or its whole folder was removed after T3 took the results, T3 goes on at the RMG run of the next iteration.
+
+If T3 stops while ARC is still being set up, before any job is submitted, there is no `arc_started.marker` and no warning about this start; T3 asks for the same species and reactions again at the next start.
+If T3 stops after it started ARC and before ARC wrote its *restart.yml*, the next start of T3 starts this ARC run again from *ARC/input.yml* and logs a warning: jobs that were submitted before T3 stopped may run a second time on the server.
+
+T3 does not ask again for a species or a reaction that it asked for before and that ARC did not compute (its status stays *Pending*); it names each of them in a warning, and starts ARC only if there is something new to compute.
+To have them computed, remove both *species.yml* and *reactions.yml* from the project folder and start T3 again: T3 then forgets the status of every species and reaction, also of those that were computed or that failed, and asks ARC for all that it selects from the latest model; if T3 already did its last RMG run, also raise `max_T3_iterations`; if T3 goes on in the latest iteration, the new ARC run writes over the files in the ARC folder of that iteration.

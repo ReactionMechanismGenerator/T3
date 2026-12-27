@@ -14,6 +14,7 @@ Todo:
       A + OH <=> C + D, we shouldn't store thermo for OH, it's already well-known and our numbers will be inferior.
 """
 
+import ast
 import datetime
 import inspect
 import os
@@ -28,7 +29,8 @@ from typing import NamedTuple
 import cantera as ct
 import yaml
 
-from arc.common import (get_number_with_ordinal_indicator,
+from arc.common import (from_yaml,
+                        get_number_with_ordinal_indicator,
                         get_ordinal_indicator,
                         key_by_val,
                         read_yaml_file,
@@ -127,9 +129,14 @@ from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import _registered_simulate_adapters, simulate_factory
 from t3.simulate.sa_check import check_sa_coefficients, get_top_sa_parameters
 from t3.utils.fix_cantera import fix_cantera
-from t3.utils.arc_status import read_arc_failure_causes
+from t3.utils.arc_status import (NOTHING_RECORDED,
+                                 read_arc_failure_causes,
+                                 read_arc_rate_failures,
+                                 read_arc_thermo_marks,
+                                 )
 from t3.utils.flux import generate_flux
-from t3.utils.libraries import append_to_rmg_libraries
+from t3.utils.libraries import append_to_rmg_libraries, find_covering_entries, read_kinetics_library_labels
+from t3.utils.rmg_shim import parse_rmg_library
 from t3.utils.writer import write_pdep_network_file, write_rmg_input_file
 from t3.utils.cantera_parser import load_cantera_yaml_file
 from t3.utils.uncertainty import is_this_reaction_uncertain
@@ -141,7 +148,8 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # it is recoverable, silently trusting a stale marker is not. Redoing is safe only because EVERY
 # step of process_arc_run() is individually idempotent, each for its own reason, not because of any
 # single guard: the capture is protected by the authoritative-capture check, the hybrid write is a
-# deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, and the RMG
+# deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, the checks of
+# ARC's thermo marks and libraries read files that stay and give the same states and causes, and the RMG
 # library append skips entries whose label is already in the destination (see
 # t3.utils.libraries.append_to_rmg_library, and the idempotency tests in
 # tests/test_utils/test_libraries.py). Bumping this version is only safe while that stays true of
@@ -153,7 +161,11 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # the marker-version redo now leans on it, so it is recorded here rather than left implicit.
 # v2: finalization now also writes the hybrid P-dep network inputs; a v1 (unversioned) marker
 # predates them.
-ARC_FINALIZATION_MARKER_VERSION = 2
+# v3: finalization now also sets a species whose thermo ARC left out of its library, or marked as not
+# reliable, to SKIPPED, and keeps a marked entry out of the shared library; a v2 marker predates this.
+# v4: finalization now also sets a reaction whose rate ARC left out of its library to SKIPPED, and stores
+# the cause with each species and reaction that is not converged; a v3 marker predates this.
+ARC_FINALIZATION_MARKER_VERSION = 4
 # Leading text of the durable ARC finalization marker. Its presence is what tells a restart that an
 # already-terminated ARC run was fully finalized; the content is checked so that an empty or
 # truncated file reads as "not finalized" rather than as done. The version token is part of the
@@ -161,6 +173,12 @@ ARC_FINALIZATION_MARKER_VERSION = 2
 # version -- older or newer -- fails the check and finalization is redone rather than skipped. The
 # closing parenthesis keeps the match exact: 'v2)' can never prefix-match a hypothetical 'v20)'.
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
+
+# The states of a species that T3 is done with: it is not computed again and asks for no further iteration.
+# A failed species is among them, since T3 sends no species to ARC twice.
+SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED, T3Status.FAILED)
+# The thermo methods that are estimates, for which T3 asks ARC to compute the thermo of a species.
+ESTIMATED_THERMO_METHODS = (ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML)
 
 
 class RMGRunStatus(NamedTuple):
@@ -451,6 +469,8 @@ class T3:
         sa_dict (dict): Dictionary with keys of `kinetics`, `thermo`, and `time`.
         idt_refusal_summaries (Dict[int, str]): What was logged on the IDT working points without a detected ignition,
                                                 keyed by T3 iteration. An iteration without such points has no entry.
+        named_pending_labels (set): The QM labels of the pending species and reactions that a warning of this T3 run
+                                    already named.
     """
 
     def __init__(self,
@@ -467,6 +487,7 @@ class T3:
         self.sa_dict = None
         self.sa_dict_idt = None
         self.idt_refusal_summaries = dict()
+        self.named_pending_labels = set()
         self.sa_observables = list()
         self.t0 = datetime.datetime.now()  # initialize the timer as datetime object
 
@@ -647,7 +668,8 @@ class T3:
         If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
         If RMG was stopped before it wrote its model, that error is logged, and raised at the end.
-        The species, reaction and refused IDT point summaries are logged in each of these cases.
+        The species, reaction and refused IDT point summaries, and what was not refined, are logged in each of
+        these cases.
 
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
@@ -664,6 +686,7 @@ class T3:
         self.logger.log_species_summary(species_dict=self.species)
         self.logger.log_reactions_summary(reactions_dict=self.reactions)
         self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
+        self.logger.log_refinement_outcome(species_dict=self.species, reactions_dict=self.reactions)
         self.logger.log_footer()
         delete_root_rmg_log(project_directory=self.project_directory)
         if rmg_stop_error is not None:
@@ -884,6 +907,8 @@ class T3:
             # states queued, so capture_ts_artifacts is never even called) look like unowned content
             # to _refuse_unowned_capture_dir the next time a capture with real records is attempted.
             'ARC finalization marker': os.path.join(iteration_path, 'arc_finalization_complete.marker'),
+            # Written directly before ARC executes: the proof that this T3 started the ARC run whose log is there.
+            'ARC start file': os.path.join(iteration_path, 'arc_started.marker'),
             'ARC': os.path.join(iteration_path, 'ARC'),
             'ARC input': os.path.join(iteration_path, 'ARC', 'input.yml'),
             'ARC restart': os.path.join(iteration_path, 'ARC', 'restart.yml'),
@@ -931,7 +956,17 @@ class T3:
     def restart(self) -> tuple[int, bool, bool]:
         """
         Restart T3 by looking for existing iteration folders.
-        Restarts ARC if it ran and did not terminate.
+        Restarts ARC if it ran and did not terminate. If T3 started this ARC run and ARC left no restart file, ARC is
+        started again from the input file that T3 saved, and a warning says that submitted jobs may run twice.
+        Goes on at the RMG run of the next iteration if RMG and ARC of the latest one ended and the end marker
+        says that the results of ARC were taken, so that these results get into a model.
+        If the end marker is of an older T3, the results are first taken again, with the checks that were added
+        since. If ARC's files do not allow that, a warning says why and what the older T3 stored is kept.
+        An end marker that T3 can read also proves that ARC ended if ARC's log is gone. ARC is then not started.
+        Without an end marker that T3 can read, the results are taken if T3 left its start file, which says that it
+        started this ARC run, or if the iteration queued P-dep transition states. If neither is there, a warning
+        says that the results are not taken up. A warning also says if ARC was started and left neither a restart file
+        nor an input file, unless an end marker says that the results were taken once.
         Sets ``self.iteration`` to the latest existing iteration, also when the returned number is the next one.
 
         Returns:
@@ -954,6 +989,12 @@ class T3:
         if rmg_status.walltime_stop is not None:
             self.record_rmg_walltime_stop(iteration=i_max, walltime_stop=rmg_status.walltime_stop)
         arc_began, arc_terminated = self.check_arc_status()
+        has_present_marker = self.check_arc_finalization_complete()
+        has_older_marker = self.has_older_arc_finalization_marker()
+        if (has_present_marker or has_older_marker) and not os.path.isfile(self.paths['ARC log']):
+            # Either marker proves that ARC ended and that T3 took its results once, so the log, or the whole ARC
+            # folder, was removed since. A restart file that is still there is that of the ended run.
+            arc_began, arc_terminated = True, True
 
         run_rmg = not rmg_began
         run_arc = rmg_terminated and not arc_began
@@ -968,38 +1009,86 @@ class T3:
         # silently replay through run_arc()/process_arc_run() without ever capturing the completed
         # run -- and ARC deletes calcs/statmech/kinetics/ on its next rate pass, so the artifacts
         # would then be gone for good.
-        # Deliberately scoped to iterations that queued P-dep transition states, i.e. that left a
-        # join sidecar behind. An absent marker cannot on its own distinguish "T3 crashed before
-        # finalizing" from "finalized by an earlier T3 that never wrote a marker", so keying off the
-        # marker alone would re-finalize every project completed before this feature existed,
-        # re-appending RMG library entries and advancing the iteration under them. The sidecar is
-        # the positive evidence that finalization has something to rescue; without one there are no
-        # artifacts to capture, and the pre-existing behavior is preserved exactly.
-        finalize_arc = not run_rmg and not restart_rmg and not restart_arc \
-            and arc_began and arc_terminated and self.has_pending_ts_join() \
-            and not self.check_arc_finalization_complete()
+        # Without a marker, this is deliberately scoped to iterations with a start file or a join sidecar.
+        # An absent marker cannot on its own distinguish "T3 crashed before finalizing" from "finalized by
+        # an earlier T3 that never wrote a marker", so keying off its absence alone would re-finalize every
+        # project completed before this feature existed, re-appending RMG library entries and advancing the
+        # iteration under them. The start file is the positive evidence: only a T3 that also writes a marker
+        # leaves one, and run_arc() writes it after ARC moved the log of an earlier run away, so the end line
+        # in the log is that of the run that this file is about. A sidecar, which an iteration that queued
+        # P-dep transition states leaves, says that there are artifacts to rescue. Without either of them the
+        # iteration is replayed as it always was, and a warning says that ARC's results are not taken up. The
+        # same holds for a marker that says nothing: an empty or unreadable one, or one of a newer T3.
+        # A marker of the present version does say that this iteration is over: T3 stopped before the next
+        # RMG run began, so the entries that this ARC run added to the libraries are in no model yet.
+        # Replaying the iteration would not start that RMG run if no species asks for more calculations.
+        # A marker of an older version says the same, but that T3 did not do every step of today. So the
+        # results are taken again, with or without these two files, which is safe since every step can be done
+        # twice (see ARC_FINALIZATION_MARKER_VERSION). If a file that this needs is gone or partial, nothing is
+        # taken: the older T3 did take the results once, and T3 goes on as over a present marker.
+        rmg_and_arc_ended = rmg_terminated and arc_began and arc_terminated
+        arc_results_taken = rmg_and_arc_ended and has_present_marker
+        older_marker = rmg_and_arc_ended and has_older_marker
+        retake_obstacle = self._find_obstacle_to_retaking_arc_results() if older_marker else None
+        if retake_obstacle is not None:
+            self.logger.warning(f"The results of ARC's run of iteration {i_max} could not be taken again: "
+                                f'{retake_obstacle}. The end marker is of an older T3, and the states are those that '
+                                f'the older T3 stored, without the checks that were added since.')
+            arc_results_taken = True
+        arc_was_started = os.path.isfile(self.paths['ARC start file'])
+        finalize_arc = rmg_and_arc_ended and not arc_results_taken \
+            and (older_marker or arc_was_started or self.has_pending_ts_join())
+        if rmg_and_arc_ended and not arc_results_taken and not finalize_arc:
+            self.logger.warning(f'ARC ended in {self.paths["ARC"]}, but T3 found no end marker that it can read and no '
+                                f'sign that a T3 of today started this run. The results of this ARC run are not taken '
+                                f'up. T3 may start ARC again in this folder, which writes over them.')
+        # T3 started ARC, and ARC left neither its end line nor a restart file. The species and reactions of that run are
+        # stored as pending, so nothing would queue them again: the input file is the only way back to them. A readable
+        # end marker says that the results were taken once and that ARC's log was cut since, so no work was lost.
+        arc_left_nothing = run_arc and arc_was_started and not has_present_marker and not has_older_marker
+        start_arc_again = arc_left_nothing and os.path.isfile(self.paths['ARC input'])
+        if start_arc_again:
+            self.logger.warning(f'ARC was started here and left no restart file: {self.paths["ARC"]}. T3 starts this '
+                                f'ARC run again from {self.paths["ARC input"]}. Jobs that were submitted before T3 '
+                                f'stopped may run a second time on the server.')
+        elif arc_left_nothing:
+            self.logger.warning(f'ARC was started here and left no restart file: {self.paths["ARC"]}. Jobs of this '
+                                f'start may still be on the server. The species and reactions of this iteration are '
+                                f'not queued again.')
 
         if run_rmg:
             self.logger.info(f"RMG has not run for iteration {i_max}. Preparing to start RMG.")
         elif restart_rmg:
             self.logger.info(f"RMG did not terminate successfully for iteration {i_max}. Preparing to restart RMG.")
+        elif start_arc_again:
+            self.logger.info(f"ARC did not get to its restart file for iteration {i_max}. Preparing to start ARC again.")
         elif run_arc:
             self.logger.info(f"ARC has not run for iteration {i_max}. Preparing to start ARC.")
         elif restart_arc:
             self.logger.info(f"ARC did not terminate successfully for iteration {i_max}. Preparing to restart ARC.")
+        elif finalize_arc and older_marker:
+            self.logger.info(f"The end marker of iteration {i_max} is of an older T3. Taking the results of ARC again, "
+                             f"with the checks that were added since.")
         elif finalize_arc:
-            self.logger.info(f"ARC terminated for iteration {i_max}, but ARC finalization (transition state "
-                             f"capture) did not complete. Preparing to finalize.")
+            self.logger.info(f"ARC terminated for iteration {i_max}, but ARC finalization did not complete. "
+                             f"Preparing to finalize.")
 
         text = 'restarting RMG' if restart_rmg else 'running RMG' if run_rmg \
-            else 'restarting ARC' if restart_arc else 'finalizing ARC' if finalize_arc else 'skipping RMG'
+            else 'restarting ARC' if restart_arc else 'starting ARC again from its input file' if start_arc_again \
+            else 'finalizing ARC' if finalize_arc \
+            else f'RMG and ARC ended and the results of ARC were taken, going on at the RMG run of ' \
+                 f'iteration {i_max + 1}' if arc_results_taken else 'skipping RMG'
         self.logger.info(f"\nRestarting T3 from iteration {i_max}: {text}.")
 
-        if restart_arc:
-            i_max = self.handle_arc_restart(i_max)
+        if restart_arc or start_arc_again:
+            i_max = self.handle_arc_restart(i_max, self.paths['ARC restart' if restart_arc else 'ARC input'])
             run_rmg, restart_rmg = True, False
         elif finalize_arc:
             i_max = self.handle_arc_finalization_restart(i_max)
+            run_rmg, restart_rmg = True, False
+        elif arc_results_taken:
+            i_max += 1
+            self.set_paths(iteration=i_max)
             run_rmg, restart_rmg = True, False
 
         return i_max, run_rmg, restart_rmg
@@ -1141,25 +1230,142 @@ class T3:
         Returns:
             bool: True if a valid marker is present.
         """
+        return self._read_arc_finalization_marker().startswith(ARC_FINALIZATION_MARKER_TEXT)
+
+    def _read_arc_finalization_marker(self) -> str:
+        """
+        Read the ARC finalization marker of the current iteration.
+
+        Returns:
+            str: The text of the marker, empty if there is none or if it cannot be read as text.
+        """
         marker_path = self.paths['ARC finalization marker']
         if not os.path.isfile(marker_path):
-            return False
+            return ''
         try:
             with open(marker_path, 'r') as f:
-                content = f.read().strip()
-        except OSError:
-            return False
-        return content.startswith(ARC_FINALIZATION_MARKER_TEXT)
+                return f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            return ''
+
+    def has_older_arc_finalization_marker(self) -> bool:
+        """
+        Whether an older T3 left the ARC finalization marker of the current iteration, which proves that ARC
+        ended and that this T3 took its results once, without the steps that were added since.
+
+        Returns:
+            bool: True for a marker without a version, or with a version below ``ARC_FINALIZATION_MARKER_VERSION``.
+                  False for any other marker, also for one of a newer T3, and if there is none.
+        """
+        match = re.match(r'ARC finalization completed (?:\(v(\d+)\) )?at ', self._read_arc_finalization_marker())
+        return match is not None and (match.group(1) is None or int(match.group(1)) < ARC_FINALIZATION_MARKER_VERSION)
+
+    def _find_obstacle_to_retaking_arc_results(self) -> str | None:
+        """
+        Find out whether ``process_arc_run()`` can take the results of an ARC run again that an older T3 took
+        already. The files of ARC may have been removed or cut since. Without this check, a cut info file could read as
+        if a species had failed, a missing or an empty library as if ARC had left every species or reaction out of
+        it, and a lost ``output.yml`` as if ARC had marked no thermo as not reliable.
+
+        Not an obstacle, since ARC may leave these: a success of ``null`` in the info file, no ``output.yml``
+        (unless a stored state shows that a mark in it was lost), and a rate class that T3 does not know.
+
+        A file that was cut exactly between two whole entries cannot be told from a whole one. So the search for a
+        lost mark goes over all species that are stored as skipped, not only over those that the info file names.
+
+        Returns:
+            str | None: The file that is missing or partial and what is wrong with it, ``None`` if there is no obstacle.
+        """
+        info_path = self.paths['ARC info']
+        if not os.path.isfile(info_path):
+            return f'the file {info_path} was not found'
+        try:
+            with open(info_path, 'r') as f:
+                info_text = f.read()
+            content = from_yaml(info_text)
+        except Exception as e:
+            return f'could not read {info_path} ({type(e).__name__})'
+        # ARC ends this file with a line end. A last line that was cut may still be valid YAML with another value.
+        if not info_text.endswith('\n'):
+            return f'{info_path} is cut in its last line'
+        arc_labels = dict()
+        for kind, get_key in (('species', self.get_species_key), ('reactions', self.get_reaction_key)):
+            records = content.get(kind) if isinstance(content, dict) else None
+            if not isinstance(records, list):
+                return f'{info_path} has no list of {kind}'
+            if not all(isinstance(record, dict) and 'label' in record and 'success' in record for record in records):
+                return f'{info_path} has a record of {kind} without a label or without a success'
+            labels_by_key = {get_key(label=record['label']): record['label'] for record in records if record['success']}
+            arc_labels[kind] = {key: label for key, label in labels_by_key.items() if key is not None}
+
+        output_path, thermo_library_path = self._get_arc_output_path(), self.paths['ARC thermo lib']
+        marks, thermo_failures, _ = read_arc_thermo_marks(path=output_path)
+        judged_species = self._select_judged_species(arc_labels['species'])
+        if any(label not in thermo_failures for label in judged_species.values()):
+            library_damage = self._find_damage_of_library_file(thermo_library_path)
+            if library_damage is not None:
+                return library_damage
+            try:
+                with open(thermo_library_path, 'r', encoding='utf-8') as f:
+                    parse_rmg_library(f.read())
+            except (OSError, ValueError) as e:
+                return f'could not read {thermo_library_path} ({type(e).__name__})'
+
+        # The older T3 skipped a species that has an entry only for a mark on that entry. Without the mark, its entry
+        # would get into the shared library, also if the info file was cut before this species and does not name it.
+        # A species without an entry in this library, such as one that ARC computed no thermo for, is no obstacle.
+        skipped = {species.qm_label: species.mol for species in self.species.values()
+                   if species.t3_status == T3Status.SKIPPED}
+        if skipped:
+            covering_entries = find_covering_entries(library_path=thermo_library_path,
+                                                     molecules=skipped,
+                                                     logger=self.logger)
+            for label, entry_label in covering_entries.items():
+                if entry_label is not None and entry_label not in marks:
+                    return f'{output_path} is missing or does not say why the thermo of species {label} was skipped'
+
+        rate_failures = read_arc_rate_failures(path=output_path)
+        if any(label not in rate_failures for label in self._select_judged_reactions(arc_labels['reactions']).values()):
+            # An entry of a rate class that T3 does not know is no damage, so the entries are not looked at.
+            return self._find_damage_of_library_file(os.path.join(self.paths['ARC kinetics lib'], 'reactions.py'))
+        return None
+
+    @staticmethod
+    def _find_damage_of_library_file(path: str) -> str | None:
+        """
+        Find out whether an RMG library file that ARC wrote is whole: whether it is valid Python and sets ``name``,
+        which ARC writes first, also in a library without entries.
+
+        Args:
+            path (str): The path of the library file.
+
+        Returns:
+            str | None: The file and what is wrong with it, ``None`` if it is whole.
+        """
+        if not os.path.isfile(path):
+            return f'the file {path} was not found'
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                statements = ast.parse(f.read()).body
+        except (OSError, SyntaxError, ValueError) as e:
+            return f'could not read {path} ({type(e).__name__})'
+        if not any(isinstance(target, ast.Name) and target.id == 'name'
+                   for statement in statements if isinstance(statement, ast.Assign) for target in statement.targets):
+            return f'{path} is empty or partial, it does not set the name of the library'
+        return None
 
     def has_pending_ts_join(self) -> bool:
         """
         Whether the current iteration queued P-dep transition states to ARC, evidenced by a join
         sidecar on disk.
 
-        This is what scopes the finalization-gap branch in ``restart()``. The sidecar is written
-        before ARC starts and survives a crash, so its presence means captureable artifacts may
-        exist; its absence means there is nothing for capture to rescue and the legacy restart
-        behavior must be preserved untouched.
+        For an iteration without a readable finalization marker, this is one of the two signs that let
+        ``restart()`` finalize an ended ARC run; the other one is the start file that ``run_arc()``
+        writes. The sidecar is written before ARC starts and survives a crash, so its presence means
+        captureable artifacts may exist; its absence means there is nothing for capture to rescue, and
+        without a start file too the legacy restart behavior must be preserved. An iteration with
+        the marker of an older T3 is finalized again with or without a sidecar
+        (see ``has_older_arc_finalization_marker()``).
 
         Returns:
             bool: True if a join sidecar exists for this iteration.
@@ -1169,12 +1375,13 @@ class T3:
     def handle_arc_finalization_restart(self, i_max: int) -> int:
         """
         Finalize an ARC run that already terminated successfully but whose ARC finalization
-        (transition state capture + ARC-info processing) never completed, then advance to the next
-        iteration.
+        (transition state capture + ARC-info processing) never completed, or was completed by an older
+        T3 without the steps that were added since, then advance to the next iteration.
 
+        ``restart()`` calls this over a start file, a join sidecar or the end marker of an older T3.
         ARC itself does not need to be re-invoked here -- only ``process_arc_run()``, which reads
-        the durable join sidecar and the ARC project directory that already exist on disk from the
-        completed (but unfinalized) run, and writes the completion marker as its last step.
+        the durable join sidecar, if any, and the ARC project directory that already exist on disk from
+        the completed run, and writes the completion marker as its last step.
 
         Args:
             i_max (int): The current iteration number.
@@ -1187,18 +1394,19 @@ class T3:
         self.set_paths(iteration=i_max)
         return i_max
 
-    def handle_arc_restart(self, i_max: int) -> int:
+    def handle_arc_restart(self, i_max: int, input_file_path: str) -> int:
         """
-        Resume an interrupted ARC run from its restart file and advance to the next
-        iteration.
+        Resume an interrupted ARC run from its restart file, or start it again from its input file if ARC left no
+        restart file, and advance to the next iteration.
 
         Args:
             i_max (int): The current iteration number.
+            input_file_path (str): The path of ARC's restart file or of ARC's input file.
 
         Returns:
             int: The updated iteration number (``i_max + 1``).
         """
-        self.run_arc(input_file_path=self.paths['ARC restart'])
+        self.run_arc(input_file_path=input_file_path)
         self.process_arc_run()
         i_max += 1
         self.set_paths(iteration=i_max)
@@ -1227,10 +1435,12 @@ class T3:
         """
         Run ARC.
         Either ``input_file_path`` or ``arc_kwargs`` must be specified.
+        The states of the species and reactions are stored only after ARC was set up. If ARC's constructor raises, the
+        new ones are not stored as pending, and the next start of T3 asks for them again.
 
         Args:
-            input_file_path (Optional[str]): A path to an ARC input file.
-            arc_kwargs (Optional[dict]): ARC's arguments as a keyword argument dictionary.
+            input_file_path (Optional[str]): A path to an ARC input file or restart file, to take up an earlier run.
+            arc_kwargs (Optional[dict]): ARC's arguments as a keyword argument dictionary, for a new run.
                                          No need to remove the ``adapter`` key if present.
 
         Raises:
@@ -1247,6 +1457,13 @@ class T3:
 
         self.logger.info(f'\nRunning ARC (iteration {self.iteration})...')
 
+        # At a new run, the start file of an earlier run goes first: T3 may stop at any step from here to ARC's
+        # execution, and this file must never stand beside results that the end marker no longer covers.
+        # When ARC starts from a file, the start file stays. restart() does this only if ARC's log has no end line, so
+        # there are no such results, and without the start file a constructor that raises here would lose the way back.
+        if input_file_path is None and os.path.isfile(self.paths['ARC start file']):
+            os.remove(self.paths['ARC start file'])
+
         # A new ARC run invalidates any finalization marker left by an earlier run in this same
         # iteration: that marker describes results this run is about to replace. Leaving it would
         # make process_arc_run() treat the new run as already finalized and skip it entirely.
@@ -1258,8 +1475,6 @@ class T3:
 
         if input_file_path is not None:
             arc_kwargs = read_yaml_file(input_file_path)
-
-        self.dump_species_and_reactions()
 
         arc_kwargs = arc_kwargs.copy()
         if 'adapter' in arc_kwargs:
@@ -1276,17 +1491,22 @@ class T3:
             for spc_ in arc_kwargs['species']:
                 spc = T3Species(species_dict=spc_) if isinstance(spc_, dict) else spc_
                 key = self.get_species_key(species=spc)
-                if key is not None \
-                        and all('no need to compute thermo' in reason for reason in self.species[key].reasons):
+                if key is not None and self._reasons_switch_thermo_off(self.species[key]):
                     spc.compute_thermo = False
                 species.append(spc)
             arc_kwargs['species'] = species
 
         tic = datetime.datetime.now()
         arc = ARC(**arc_kwargs)
-        if not os.path.isfile(self.paths['ARC input']):
+        if input_file_path is None:
+            # Also over the input file of an earlier run in this folder: a restart may start ARC again from this file.
             save_yaml_file(path=self.paths['ARC input'], content=arc.as_dict())
 
+        # Neither of these two steps before the constructor of ARC. If it raised, the new species and reactions would be
+        # stored as pending, and T3 does not queue those again. And the constructor moves the log of an earlier run
+        # away: a start file beside the end line of that run would let a restart take the old results for new ones.
+        self.dump_species_and_reactions()
+        self._write_marker(path=self.paths['ARC start file'], text='ARC started')
         try:
             arc.execute()
         except Exception as e:
@@ -1296,11 +1516,21 @@ class T3:
         elapsed_time = time_lapse(tic)
         self.logger.info(f'ARC terminated, execution time: {elapsed_time}')
 
+    def _get_arc_output_path(self) -> str:
+        """
+        Get the path of the file in which ARC records what it computed for each species and reaction.
+
+        Returns:
+            str: The path of ARC's ``output.yml`` in the current iteration.
+        """
+        return os.path.join(self.paths['ARC'], 'output', 'output.yml')
+
     def _get_unconverged_species_causes(self,
                                         species_keys: list[int],
                                         ) -> dict[int, str]:
         """
-        Read the failure cause ARC recorded for each unconverged species from ARC's ``status.yml``.
+        Read the failure cause ARC recorded for each unconverged species: why it has no reliable thermo from ARC's
+        ``output.yml``, and what went wrong with its jobs from ARC's ``status.yml``.
 
         Reporting only: a missing or unreadable file yields a "cause unavailable" text, never an error.
 
@@ -1310,14 +1540,143 @@ class T3:
         Returns:
             dict[int, str]: A one-line cause description per species key.
         """
-        causes = read_arc_failure_causes(path=self.paths['ARC status'],
-                                         labels=[self.species[key].qm_label for key in species_keys])
-        return {key: causes[self.species[key].qm_label] for key in species_keys}
+        labels = {key: self.species[key].qm_label for key in species_keys}
+        job_causes = read_arc_failure_causes(path=self.paths['ARC status'], labels=list(labels.values()))
+        marks, thermo_failures, _ = read_arc_thermo_marks(path=self._get_arc_output_path())
+        causes = dict()
+        for key, label in labels.items():
+            thermo_causes = [recorded[label] for recorded in (thermo_failures, marks) if label in recorded]
+            if not thermo_causes or job_causes[label] != NOTHING_RECORDED:
+                thermo_causes.append(job_causes[label])
+            causes[key] = '; '.join(thermo_causes)
+        return causes
+
+    @staticmethod
+    def _reasons_switch_thermo_off(species: T3Species) -> bool:
+        """
+        Whether the reasons for computing a species all say that its thermo is not needed.
+
+        Args:
+            species (T3Species): The species.
+
+        Returns:
+            bool: Whether ARC should not compute the thermo of this species.
+        """
+        return all('no need to compute thermo' in reason for reason in species.reasons)
+
+    def _select_judged_species(self,
+                               arc_labels: dict[int, str],
+                               ) -> dict[int, str]:
+        """
+        Select the species that must have an entry in ARC's thermo library: those whose thermo T3 asked for.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
+
+        Returns:
+            dict[int, str]: The selected ones of ``arc_labels``.
+        """
+        return {key: label for key, label in arc_labels.items()
+                if self.species[key].thermo_method in ESTIMATED_THERMO_METHODS
+                and not self._reasons_switch_thermo_off(self.species[key])}
+
+    def _select_judged_reactions(self,
+                                 arc_labels: dict[int, str],
+                                 ) -> dict[int, str]:
+        """
+        Select the reactions that must have an entry in ARC's kinetics library. These are none if ARC was not asked
+        for rates. A path reaction of a P-dep network is not one of them: T3 uses its captured transition state.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each reaction that ARC reported as successful, by its T3 key.
+
+        Returns:
+            dict[int, str]: The selected ones of ``arc_labels``.
+        """
+        if not self.qm.get('compute_rates', True):
+            return dict()
+        return {key: label for key, label in arc_labels.items()
+                if not (self.reactions[key].is_pressure_dependent
+                        and (self.reactions[key].ts_label or '').startswith(ARC_TS_LABEL_PREFIX))}
+
+    def _judge_computed_thermo(self,
+                               arc_labels: dict[int, str],
+                               ) -> set[str]:
+        """
+        Set the status of species to ``T3Status.SKIPPED``, with a warning, if T3 asked for their thermo and ARC
+        left them out of its thermo library or marked their entry as not reliable. ARC reports success for these.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
+
+        Returns:
+            set[str]: The labels that ARC marked. Their entries must not reach the shared thermo library.
+        """
+        marks, thermo_failures, unread = read_arc_thermo_marks(path=self._get_arc_output_path())
+        judged = self._select_judged_species(arc_labels)
+        if judged:
+            if unread is not None:
+                self.logger.info(unread)
+            covering_entries = find_covering_entries(library_path=self.paths['ARC thermo lib'],
+                                                     molecules={label: self.species[key].mol
+                                                                for key, label in judged.items()},
+                                                     logger=self.logger)
+            for key, label in judged.items():
+                species, entry_label = self.species[key], covering_entries[label]
+                if entry_label is None:
+                    cause = '; '.join(causes[label] for causes in (marks, thermo_failures) if label in causes)
+                    self.logger.warning(f'The thermo of species {species.qm_label} is not refined: ARC left it out of '
+                                        f'its thermo library ({cause or "cause unknown"}). '
+                                        f'RMG will use its own estimate.')
+                    species.status_cause = cause or None
+                elif entry_label in marks:
+                    self.logger.warning(f'The thermo of species {species.qm_label} is not counted as refined: ARC '
+                                        f'marked it in its thermo library ({marks[entry_label]}). It is kept in this '
+                                        f"project's library only, not in the shared library.")
+                    species.status_cause = f"ARC marked its thermo, which is in this project's library: " \
+                                           f'{marks[entry_label]}'
+                else:
+                    continue
+                species.t3_status = T3Status.SKIPPED
+        return set(marks)
+
+    def _judge_computed_rates(self,
+                              arc_labels: dict[int, str],
+                              rate_failures: dict[str, str],
+                              ) -> None:
+        """
+        Set the status of reactions to ``T3Status.SKIPPED``, with a warning, if ARC left them out of its kinetics
+        library. ARC may report success for these, since that is the convergence of the transition state.
+
+        Not judged are all reactions if ARC was not asked for rates or if its library cannot be read, and a path
+        reaction of a P-dep network, for which T3 uses the captured transition state and not the library.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each reaction that ARC reported as successful, by its T3 key.
+            rate_failures (dict[str, str]): The cause per label of a reaction for which ARC has no rate.
+        """
+        judged = self._select_judged_reactions(arc_labels)
+        if not judged:
+            return
+        try:
+            covered_labels = read_kinetics_library_labels(library_path=self.paths['ARC kinetics lib'])
+        except (OSError, ValueError) as e:
+            self.logger.warning(f'Could not read the kinetics library {self.paths["ARC kinetics lib"]}, so T3 goes by '
+                                f'what ARC reported and does not check that each computed reaction has a rate: {e}')
+            return
+        for key, label in judged.items():
+            if label not in covered_labels:
+                reaction, cause = self.reactions[key], rate_failures.get(label)
+                self.logger.warning(f'The rate of reaction {reaction.qm_label} is not refined: ARC left it out of its '
+                                    f'kinetics library ({cause or "cause unknown"}). RMG will use its own estimate.')
+                reaction.t3_status, reaction.status_cause = T3Status.SKIPPED, cause
 
     def process_arc_run(self):
         """
         Process an ARC run.
         Sets the self.species[<key>]['converged'] and the self.rxns[<key>]['converged'] parameters.
+        A species whose thermo ARC left out of its library, or marked as not reliable, is not counted as converged,
+        and neither is a reaction whose rate ARC left out. The cause is kept with each that is not converged.
 
         Todo:
             - Check for non-physical species in unconverged species.
@@ -1352,6 +1711,8 @@ class T3:
 
         unconverged_spc_keys, converged_spc_keys = list(), list()
         unconverged_rxn_keys, converged_rxn_keys = list(), list()
+        arc_labels, arc_rxn_labels = dict(), dict()
+        rate_failures = read_arc_rate_failures(path=self._get_arc_output_path())
         if os.path.isfile(self.paths['ARC info']):
             content = read_yaml_file(path=self.paths['ARC info'])
             for species in content['species']:
@@ -1359,7 +1720,8 @@ class T3:
                 if key is not None:
                     if species['success']:
                         converged_spc_keys.append(key)
-                        self.species[key].t3_status = T3Status.CONVERGED
+                        arc_labels[key] = species['label']
+                        self.species[key].t3_status, self.species[key].status_cause = T3Status.CONVERGED, None
                     else:
                         unconverged_spc_keys.append(key)
                         self.species[key].t3_status = T3Status.FAILED
@@ -1368,27 +1730,35 @@ class T3:
                 if key is not None:
                     if reaction['success']:
                         converged_rxn_keys.append(key)
-                        self.reactions[key].t3_status = T3Status.CONVERGED
+                        arc_rxn_labels[key] = reaction['label']
+                        self.reactions[key].t3_status, self.reactions[key].status_cause = T3Status.CONVERGED, None
                     else:
                         unconverged_rxn_keys.append(key)
                         self.reactions[key].t3_status = T3Status.FAILED
+                        self.reactions[key].status_cause = rate_failures.get(reaction['label'])
         else:
             raise ValueError(f'ARC did not save a project_info.yml file (expected to find it in {self.paths["ARC info"]}, '
                              f'something must be wrong.')
+        species_causes = self._get_unconverged_species_causes(unconverged_spc_keys)
+        for key, cause in species_causes.items():
+            self.species[key].status_cause = cause
         self.logger.log_unconverged_species_and_reactions(
             species_keys=unconverged_spc_keys,
             species_dict=self.species,
             reaction_keys=unconverged_rxn_keys,
             reaction_dict=self.reactions,
             iteration=self.iteration,
-            species_causes=self._get_unconverged_species_causes(unconverged_spc_keys),
+            species_causes=species_causes,
         )
+        marked_labels = self._judge_computed_thermo(arc_labels)
+        self._judge_computed_rates(arc_rxn_labels, rate_failures)
         if len(converged_spc_keys) or len(converged_rxn_keys):
             # we calculated something, add to thermo/kinetic library
             append_to_rmg_libraries(library_name=self.t3['options']['library_name'],
                                     shared_library_name=self.t3['options']['shared_library_name'],
                                     paths=self.paths,
-                                    logger=self.logger)
+                                    logger=self.logger,
+                                    not_shared=marked_labels)
 
         # clear the calculated objects from self.qm:
         self.qm['species'], self.qm['reactions'] = list(), list()
@@ -1420,7 +1790,7 @@ class T3:
         that case is a deliberate no-op, not an error being suppressed.
 
         A verified capture already on disk is authoritative for replay: ``run_arc()`` never
-        modifies or clears the capture directory (it only ever clears the finalization marker), so
+        modifies or clears the capture directory (it only ever clears T3's two marker files), so
         if a capture from an earlier attempt at this same iteration already holds a verified,
         identity-matched, non-empty result, re-running ``capture_ts_artifacts`` here would be
         redundant at best and dangerous at worst if ARC has since deleted the artifacts it read the
@@ -1792,8 +2162,8 @@ class T3:
         whether an existing capture is ambiguous enough that finalizing must be refused outright.
 
         Locked design (not to be relitigated): a verified capture is authoritative for replay --
-        ``run_arc()`` never clears or modifies the capture directory itself, only the finalization
-        marker, so any capture found here was either written by this iteration or is stale from an
+        ``run_arc()`` never clears or modifies the capture directory itself, only T3's two marker
+        files, so any capture found here was either written by this iteration or is stale from an
         unrelated one. A proven new ARC run may supersede a prior capture ONLY transactionally, from
         inside ``capture_ts_artifacts``'s own backstop refusal (which refuses to overwrite a valid
         non-empty capture with an empty one when ``supersede=False``) -- this method must never pass
@@ -2008,19 +2378,30 @@ class T3:
         ``check_arc_finalization_complete()`` for why the marker's presence must mean finalization
         is fully done.
         """
-        marker_path = self.paths['ARC finalization marker']
-        marker_dir = os.path.dirname(marker_path)
+        self._write_marker(path=self.paths['ARC finalization marker'], text=ARC_FINALIZATION_MARKER_TEXT)
+
+    @staticmethod
+    def _write_marker(path: str, text: str):
+        """
+        Write a marker file of one line, the text and the time.
+
+        Written atomically. A partially written marker is indistinguishable from a complete one by
+        existence alone, and a restart goes by these files.
+
+        Args:
+            path (str): The path of the marker file.
+            text (str): What the marker says.
+        """
+        marker_dir = os.path.dirname(path)
         if not os.path.isdir(marker_dir):
             os.makedirs(marker_dir)
-        # Written atomically. A partially written marker is indistinguishable from a complete one by
-        # existence alone, and would make finalization be skipped forever for this iteration.
-        fd, staged_path = tempfile.mkstemp(prefix='.arc-finalization-', dir=marker_dir)
+        fd, staged_path = tempfile.mkstemp(prefix='.arc-marker-', dir=marker_dir)
         try:
             with os.fdopen(fd, 'w') as f:
-                f.write(f'{ARC_FINALIZATION_MARKER_TEXT} at {datetime.datetime.now().isoformat()}\n')
+                f.write(f'{text} at {datetime.datetime.now().isoformat()}\n')
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(staged_path, marker_path)
+            os.replace(staged_path, path)
         finally:
             if os.path.isfile(staged_path):
                 os.remove(staged_path)
@@ -2148,7 +2529,8 @@ class T3:
             self.executed_networks - via self.determine_species_from_pdep_network()
 
         Returns:
-            bool: Whether additional calculations are required.
+            bool: Whether additional calculations are required, that is, whether a species or a reaction is queued for
+                  ARC now. An entry that is pending from before and that nothing queues does not count.
         """
         species_keys, reaction_keys, coll_vio_spc_keys, coll_vio_rxn_keys = list(), list(), list(), list()
         rxn_idt_keys: list[int] | None = None
@@ -2214,10 +2596,13 @@ class T3:
         species_keys = list(set([key for key in species_keys if key is not None]))
         reaction_keys = list(set([key for key in reaction_keys if key is not None]))
 
-        additional_calcs_required = bool(len(species_keys)) or bool(len(reaction_keys)) \
-            or any(spc.t3_status != T3Status.CONVERGED for spc in self.species.values())
+        # Only what is queued now counts: an ARC run without a species and without a reaction computes nothing, and
+        # writes over an ended ARC run in the same folder.
+        additional_calcs_required = bool(self.qm['species'] or self.qm['reactions'])
 
         self.logger.info(f'Additional calculations required: {additional_calcs_required}\n')
+        if not additional_calcs_required:
+            self._warn_about_pending_entries()
         if len(species_keys):
             self.logger.log_species_to_calculate(species_keys, self.species)
         if len(reaction_keys):
@@ -2240,6 +2625,19 @@ class T3:
             self.logger.warning(f'The sensitivity coefficients could not be checked against finite differences: '
                                 f'{e.__class__.__name__}: {e}')
             self.logger.debug(traceback.format_exc())
+
+    def _warn_about_pending_entries(self) -> None:
+        """
+        Name the species and reactions that are still pending although nothing is queued for ARC. T3 queues only
+        entries that are new in its store, so these are not computed. Each is named once in a T3 run.
+        """
+        labels = [entry.qm_label for entry in list(self.species.values()) + list(self.reactions.values())
+                  if entry.t3_status == T3Status.PENDING and entry.qm_label not in self.named_pending_labels]
+        if labels:
+            self.named_pending_labels.update(labels)
+            self.logger.warning(f'These species and reactions were asked for before, were not computed, and are not '
+                                f'queued again: {", ".join(labels)}. What can be done about it is in the '
+                                f'documentation of the output, under "Restarting a project".')
 
     def determine_species_based_on_sa(self) -> list[int]:
         """
@@ -3404,8 +3802,8 @@ class T3:
         """
         if species is None:
             return False
-        if species.t3_status != T3Status.CONVERGED \
-                and species.thermo_method in [ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML]:
+        if species.t3_status not in SETTLED_SPECIES_STATUSES \
+                and species.thermo_method in ESTIMATED_THERMO_METHODS:
             return True
         return False
 
