@@ -30,6 +30,7 @@ from t3.utils import cantera_network
 from t3.utils.cantera_network import NoSteadyStateError, load_model, step_within
 from t3.utils.flux import run_jsr
 from tests.common import run_minimal
+from tests.test_simulate.test_experimental_idt import _adapter as make_experiment_adapter, _point, _rcm_history_point
 
 IN_ITERATION = os.path.join('RMG', 'cantera_from_ck', 'chem_annotated.yaml')
 H2_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test', 'iteration_0', IN_ITERATION)
@@ -676,7 +677,8 @@ def test_crawling_ignition_run_ends_with_an_error(tmp_path):
             adapter.get_sa_coefficients()
     (network,) = made
     assert f'T = {network.reactor.T:.2f} K' in str(error.value) and 'more steps' in str(error.value)
-    assert network.steps == network.stands_since + 5000
+    # The last steps before the crawl can move the temperature by less than 1 K already.
+    assert network.stands_since + 4990 <= network.steps <= network.stands_since + 5000
     assert adapter.idt_sa_dict == dict()
 
 
@@ -1011,6 +1013,72 @@ def test_ignition_time_has_one_rule_in_both_kinds_of_adapter(tmp_path, guard, re
             assert detection.refusal.value == clause
             assert result == {'idt': [None], 'idt_index': [None]}
             assert len(warnings) == 1 and clause in warnings[0]
+
+
+# ---------------------------------------------------------------------------
+# The absolute tolerance of an ignition run
+# ---------------------------------------------------------------------------
+
+IGNITION_METHODS = ['CanteraConstantUV', 'CanteraConstantHP', 'CanteraIDT', 'CanteraRCM']
+
+
+@pytest.mark.parametrize('method', IGNITION_METHODS)
+@pytest.mark.parametrize('given, expected', [(1e-16, 1e-20), (1e-12, 1e-20), (1e-24, 1e-24)])
+def test_ignition_time_has_a_tight_tolerance(tmp_path, networks, method, given, expected):
+    """
+    The solver gets 1e-20, or the user's tolerance if it is tighter. If it is not the user's, one line in the log gives both, right after
+    the line that starts the run.
+    """
+    mix = H2_IGNITION_MIX if method in ('CanteraIDT', 'CanteraRCM') else H2_MIX
+    t3 = _make_t3(tmp_path, H2_MODEL, mix, time=1e-6, max_idt=1e-6)
+    t3.rmg['model']['atol'] = given
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method=method)
+    adapter.simulate()
+    assert [network.atol for network in networks] == [expected]
+    start, *others = _log_lines(t3, 'info', '')[-2 if given != expected else -1:]
+    assert start.startswith('Running a simulation') and method in start
+    assert [f'atol = {expected:g}' in line and f'{given:g}' in line for line in others] == [True] * (given != expected)
+    assert len(_log_lines(t3, 'info', 'atol')) == len(others)
+
+
+def _run_ignition_adapter(tmp_path, kind):
+    """One run of the ignition adapter of the given kind, for a mixture that ignites. Returns the adapter and what the run returned."""
+    if kind in ('volume history', 'experimental point'):
+        adapter = make_experiment_adapter()
+        adapter.logger = mock.MagicMock()
+        point = _rcm_history_point() if kind == 'volume history' else _point()
+        (record,) = adapter._compare_versioned_experiment({'version': 1, 'points': [point]})['points']
+        return adapter, record
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method='brute_force', max_sa_workers=1, idt_sa_top_rop_reactions=2,
+                  idt_sa_top_rop_species=1)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    infile = t3.paths['cantera annotated']
+    if kind == 'prescan':
+        return adapter, adapter._prescan_radical(infile=infile, T=1000.0, P=1.0, X=H2_IGNITION_MIX)
+    if kind == 'forward':
+        return adapter, adapter._simulate_idt_forward_sa(r=0, t=1000.0, p=1.0, x=H2_IGNITION_MIX, phi=None, infile=infile)
+    adapter.simulate()
+    return adapter, adapter.get_sa_coefficients() if kind == 'brute force' else adapter.reactor_idt_dict
+
+
+@pytest.mark.parametrize('kind, n_networks', [('plain', 1), ('prescan', 1), ('forward', 1), ('brute force', 4),
+                                              ('volume history', 2), ('experimental point', 1)])
+def test_ignition_time_has_one_tolerance_in_every_kind_of_run(tmp_path, networks, kind, n_networks):
+    """Each run of the ignition adapter has 1e-20: brute force runs the point, two reactions and one species in this process."""
+    _run_ignition_adapter(tmp_path, kind)
+    assert [network.atol for network in networks] == [1e-20] * n_networks
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile', 'CanteraJSR'])
+def test_ignition_time_tolerance_is_not_that_of_a_given_temperature(tmp_path, networks, method):
+    """A reactor at a given temperature has the user's tolerance, here the default."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, time=1e-3)
+    t3.logger = mock.MagicMock()
+    _make_adapter(t3, method=method).simulate()
+    assert networks and {network.atol for network in networks} == {1e-16}
+    assert _log_lines(t3, 'info', 'atol') == []
 
 
 # ---------------------------------------------------------------------------

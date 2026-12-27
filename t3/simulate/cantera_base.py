@@ -194,7 +194,7 @@ class CanteraBase(SimulateAdapter):
         rmg (dict): The T3.rmg attribute, which is a dictionary containing the rmg block from the input yaml or API.
         paths (dict): The T3.paths attribute, which is a dictionary containing relevant paths.
         logger (Logger): Instance of T3's Logger class.
-        atol (float): The absolute tolerance used when integrating.
+        atol (float): The user's absolute tolerance. With the energy on, a tighter one can be used, see :meth:`resolve_atol`.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA. Entries are species labels as strings. Example: ['OH']
         sa_atol (float, optional): The absolute tolerance used when performing sensitivity analysis. ``None``: the adapter's own.
@@ -208,6 +208,7 @@ class CanteraBase(SimulateAdapter):
         cantera_reactor_type (str): String specifying the type of Cantera reactor to use.
         cantera_simulation (ct.ReactorNet): Cantera reactor net object.
         conditions (list): List whose entries are reaction conditions for simulation.
+        given_atol (float): The user's absolute tolerance.
         global_observables (List[str]): List of global observables ['IDT', 'ESR', 'SL'] used by Cantera adapters.
         inert_list (list): List of possible inert species in the model.
         inert_index_list (list): List of indices corresponding to the inert species present in the model.
@@ -247,7 +248,8 @@ class CanteraBase(SimulateAdapter):
         self.rmg = rmg
         self.paths = paths
         self.logger = logger
-        self.atol = atol
+        self.given_atol = atol
+        self.atol = self.resolve_atol(atol)
         self.rtol = rtol
         self.observable_list = observable_list or list()
         self.sa_atol = self.resolve_sa_atol(sa_atol)
@@ -457,6 +459,7 @@ class CanteraBase(SimulateAdapter):
                              f'sensitivity atol = {self.sa_atol:g}...')
         else:
             self.logger.info(f'Running a simulation using {self.__class__.__name__}...')
+        self.report_atol()
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]

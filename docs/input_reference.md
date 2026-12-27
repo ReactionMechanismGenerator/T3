@@ -372,7 +372,12 @@ rmg:
   model:
     # primary tolerances:
     core_tolerance: [0.05, 0.01]  # *required*, float or list (toleranceMoveToCore)
-    atol: 1e-16  # optional, default: 1e-16
+    atol: 1e-16  # optional, default: 1e-16. The absolute tolerance of the solver, for RMG and for T3's
+                 # own simulations. A Cantera run with the energy equation on ('CanteraIDT',
+                 # 'CanteraRCM', 'CanteraConstantHP', 'CanteraConstantUV') has 1e-20 if this value is
+                 # looser, and t3.log says so: at 1e-16 the solver now and then lost the time of the
+                 # ignition on one model of 184 species (n-octane, 20 bar, 750.00 to 750.15 K). This is
+                 # the tolerance of T3's adapter; RMG gets the value that is set here.
     rtol: 1e-8  # optional, default: 1e-8
     # filtering:
     filter_reactions: true  # optional, default: True

@@ -140,7 +140,7 @@ class CanteraIDT(SimulateAdapter):
         rmg (dict): The ``T3.rmg`` block (input yaml or API).
         paths (dict): The ``T3.paths`` dictionary.
         logger (Logger): A T3 ``Logger`` instance.
-        atol (float): Absolute integration tolerance.
+        atol (float): The user's absolute integration tolerance. A tighter one can be used, see :meth:`resolve_atol`.
         rtol (float): Relative integration tolerance.
         observable_list (Optional[list]): Currently unused; the IDT itself is the observable.
         sa_atol (float, optional): Absolute SA tolerance. ``None``: the adapter's own.
@@ -168,7 +168,8 @@ class CanteraIDT(SimulateAdapter):
         self.rmg = rmg
         self.paths = paths
         self.logger = logger
-        self.atol = atol
+        self.given_atol = atol
+        self.atol = self.resolve_atol(atol)
         self.rtol = rtol
         self.sa_atol = self.resolve_sa_atol(sa_atol)
         self.sa_rtol = sa_rtol
@@ -245,6 +246,7 @@ class CanteraIDT(SimulateAdapter):
         """
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
+        self.report_atol()
         detections: dict[tuple, Detection] = dict()
         selection = dict() if any(top is not None for top in self.idt_sa_top_rop.values()) else None
         self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
