@@ -3660,13 +3660,14 @@ def get_arc_output_path(t3: T3) -> str:
     return os.path.join(t3.paths['ARC'], 'output', 'output.yml')
 
 
-def build_project_with_a_marked_species(project_directory: str) -> dict[str, tuple]:
+def build_project_with_a_marked_species(project_directory: str, marked: str = MARKED_SPC) -> dict[str, tuple]:
     """
     Write the project of ``build_project_of_an_older_t3()`` as a T3 of version 3 left it if ARC marked the thermo of one
     species: this species is skipped without a cause, and its entry is in the project's library only.
 
     Args:
         project_directory (str): The per-test project directory.
+        marked (str): The label of the marked species.
 
     Returns:
         dict[str, tuple]: The stored states, see ``get_states()``.
@@ -3676,20 +3677,21 @@ def build_project_with_a_marked_species(project_directory: str) -> dict[str, tup
     t3.load_species_and_reactions()
     shutil.rmtree(os.path.join(project_directory, 'shared'))
     arc_output = read_yaml_file(get_arc_output_path(t3))
-    assert arc_output['species'][0]['label'] == MARKED_SPC
-    arc_output['species'][0].update(PENDING_CHANGE)
+    key = t3.get_species_key(label=marked)
+    assert arc_output['species'][key]['label'] == marked
+    arc_output['species'][key].update(PENDING_CHANGE)
     save_yaml_file(path=get_arc_output_path(t3), content=arc_output)
     t3.process_arc_run()
-    t3.species[0].status_cause = None
+    t3.species[key].status_cause = None
     t3.dump_species_and_reactions()
     with open(t3.paths['ARC finalization marker'], 'w') as f:
         f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
     states = get_states(t3)
     assert {label: state for label, state in states.items() if state != (T3Status.CONVERGED, None)} == \
-        {MARKED_SPC: (T3Status.SKIPPED, None)}
-    assert MARKED_SPC in read_thermo_library(t3.paths['T3 thermo lib'])
+        {marked: (T3Status.SKIPPED, None)}
+    assert marked in read_thermo_library(t3.paths['T3 thermo lib'])
     assert len(read_thermo_library(t3.paths['shared T3 thermo lib'])) == 5
-    assert MARKED_SPC not in read_thermo_library(t3.paths['shared T3 thermo lib'])
+    assert marked not in read_thermo_library(t3.paths['shared T3 thermo lib'])
     return states
 
 
@@ -4305,3 +4307,99 @@ def test_no_empty_arc_run_but_a_full_one_without_stored_states(minimal_project_d
     t3, arc_runs, asked = start(2 if final_run_done else limit)
     assert (arc_runs, asked) == ([2], [ALL_ASKED])
     assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+LAST_SPC = 's5_H2O'
+
+
+def cut_info_file_before_its_last_species(t3: T3):
+    """Cut ARC's info file exactly between two entries: it still reads, and does not name its last species."""
+    labels = [record['label'] for record in read_yaml_file(t3.paths['ARC info'])['species']]
+    cut_file(t3.paths['ARC info'], before='- ')
+    assert labels[-1] == LAST_SPC
+    assert [record['label'] for record in read_yaml_file(t3.paths['ARC info'])['species']] == labels[:-1]
+
+
+def execute_without_files_of_arc(project_directory: str, monkeypatch, lose) -> tuple[int, str]:
+    """
+    Execute T3 on a project of which files of ARC were lost, and check what holds for each loss: no library and no
+    status changes, ARC is not started, and T3 goes on at the RMG run of iteration 2.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        lose (Callable): Removes or cuts files of ARC. It is called with a T3 object.
+
+    Returns:
+        tuple[int, str]: How many times T3 took the results of ARC, and the text of ``t3.log``.
+    """
+    stored, _, _ = reopen_project(project_directory)
+    stored.load_species_and_reactions()
+    states, libraries = get_states(stored), read_library_files(project_directory)
+    t3, rmg_runs, arc_runs = reopen_project(project_directory)
+    lose(t3)
+    t3.process_arc_run = mock.Mock(side_effect=t3.process_arc_run)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert len(libraries) == 6 and read_library_files(project_directory) == libraries
+    assert (rmg_runs, arc_runs) == ([(2, False)], [])
+    taken, new_states = t3.process_arc_run.call_count, get_states(t3)
+    if taken:
+        # A cause that the older T3 did not record may be filled in.
+        states, new_states = ({label: status for label, (status, _) in both.items()} for both in (states, new_states))
+    assert len(states) == 8 and new_states == states
+    return taken, log
+
+
+def test_lost_files_of_arc_info_of_a_marked_species_and_its_mark(minimal_project_directory, monkeypatch):
+    """Two damaged files hide a species that ARC marked. Its entry does not get into the shared library."""
+    build_project_with_a_marked_species(minimal_project_directory, marked=LAST_SPC)
+    output_paths = []
+
+    def lose(t3: T3):
+        cut_info_file_before_its_last_species(t3)
+        output_paths.append(get_arc_output_path(t3))
+        os.remove(output_paths[0])
+
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
+    assert taken == 0
+    warnings = warnings_and_errors(log)
+    assert len(warnings) == 1
+    assert all(text in warnings[0] for text in ('could not be taken again', output_paths[0], LAST_SPC))
+
+
+def test_lost_files_of_arc_info_of_a_marked_species(minimal_project_directory, monkeypatch):
+    """The mark in ARC's output is enough to keep the entry of a species out that the cut info file does not name."""
+    build_project_with_a_marked_species(minimal_project_directory, marked=LAST_SPC)
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, cut_info_file_before_its_last_species)
+    assert taken == 1
+    assert 'could not be taken again' not in log
+
+
+def test_lost_files_of_arc_info_of_a_species_without_thermo(minimal_project_directory, monkeypatch):
+    """A species that was skipped since ARC computed no thermo has no entry that could be shared: it is no obstacle."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    share_libraries(t3)
+    for label in ('H + CH4 <=> H2 + CH3', REFINED_RXN):
+        t3.add_reaction(make_reaction(label), reasons='(i 1) the most sensitive reaction for H')
+    for species in t3.species.values():
+        species.thermo_method = ThermoMethod.GAV
+    write_arc_run(t3, species={species.qm_label: True for species in t3.species.values()},
+                  reactions={LEFT_OUT_RXN: True, KEPT_RXN: True}, rates=[LEFT_OUT_RXN, KEPT_RXN],
+                  thermo_failures={LAST_SPC: NO_THERMO})
+    t3.process_arc_run()
+    t3.species[t3.get_species_key(label=LAST_SPC)].status_cause = None
+    t3.dump_species_and_reactions()
+    with open(t3.paths['ARC finalization marker'], 'w') as f:
+        f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    assert {label: state for label, state in get_states(t3).items() if state != (T3Status.CONVERGED, None)} == \
+        {LAST_SPC: (T3Status.SKIPPED, None)}
+    assert LAST_SPC not in read_thermo_library(t3.paths['ARC thermo lib'])
+
+    def lose(t3: T3):
+        cut_info_file_before_its_last_species(t3)
+        os.remove(get_arc_output_path(t3))
+
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
+    assert taken == 1
+    assert 'could not be taken again' not in log

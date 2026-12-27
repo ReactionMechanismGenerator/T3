@@ -1233,7 +1233,8 @@ class T3:
         Not an obstacle, since ARC may leave these: a success of ``null`` in the info file, no ``output.yml``
         (unless a stored state shows that a mark in it was lost), and a rate class that T3 does not know.
 
-        A file that was cut exactly between two whole entries cannot be told from a whole one.
+        A file that was cut exactly between two whole entries cannot be told from a whole one. So the search for a
+        lost mark goes over all species that are stored as skipped, not only over those that the info file names.
 
         Returns:
             str | None: The file that is missing or partial and what is wrong with it, ``None`` if there is no obstacle.
@@ -1273,10 +1274,11 @@ class T3:
             except (OSError, ValueError) as e:
                 return f'could not read {thermo_library_path} ({type(e).__name__})'
 
-        # The older T3 skipped a species that has an entry only for a mark on that entry. Without the mark, the
-        # species would count as converged, and its entry would get into the shared library.
-        skipped = {label: self.species[key].mol for key, label in judged_species.items()
-                   if self.species[key].t3_status == T3Status.SKIPPED}
+        # The older T3 skipped a species that has an entry only for a mark on that entry. Without the mark, its entry
+        # would get into the shared library, also if the info file was cut before this species and does not name it.
+        # A species without an entry in this library, such as one that ARC computed no thermo for, is no obstacle.
+        skipped = {species.qm_label: species.mol for species in self.species.values()
+                   if species.t3_status == T3Status.SKIPPED}
         if skipped:
             covering_entries = find_covering_entries(library_path=thermo_library_path,
                                                      molecules=skipped,
