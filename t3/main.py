@@ -42,6 +42,7 @@ from arc.species.converter import check_xyz_dict
 from t3.chem import T3Species, T3Reaction, T3Status, ThermoMethod
 from t3.common import (DATA_BASE_PATH,
                        PROJECTS_BASE_PATH,
+                       SA_ATOL_MAY_CRAWL,
                        VALID_CHARS,
                        convert_termination_time_to_seconds,
                        delete_root_rmg_log,
@@ -123,7 +124,9 @@ from t3.runners.rmg_runner import (RMG_NO_WALLTIME,
                                   run_arkane_job,
                                   )
 from t3.schema import InputBase, T3Options
-from t3.simulate.factory import simulate_factory
+from t3.simulate.adapter import SimulateAdapter
+from t3.simulate.factory import _registered_simulate_adapters, simulate_factory
+from t3.simulate.sa_check import check_sa_coefficients, get_top_sa_parameters
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.arc_status import read_arc_failure_causes
 from t3.utils.flux import generate_flux
@@ -532,6 +535,33 @@ class T3:
             self.logger.info(f'Got: {self.rmg["model"]["core_tolerance"]}')
 
         self.compare_amounts_with_equivalence_ratios()
+        self.compare_sa_tolerance_with_defaults()
+
+    def compare_sa_tolerance_with_defaults(self):
+        """
+        Log a warning if the user's absolute tolerance of the sensitivity coefficients is looser than the default of an adapter
+        that uses it, or so tight that a run with the energy on may crawl after the ignition. Without a user's value, each
+        adapter takes its own default, and there is nothing to compare.
+        """
+        sensitivity = self.t3['sensitivity']
+        if sensitivity is None or sensitivity['atol'] is None:
+            return
+        atol = sensitivity['atol']
+        names = [sensitivity['adapter']] if sensitivity['adapter'] is not None else list()
+        if any(go.lower() == 'idt' for go in sensitivity['global_observables'] or list()) and 'CanteraIDT' not in names:
+            names.append('CanteraIDT')
+        if sensitivity['idt_sa_method'] == 'brute_force':  # The solver gives no coefficients then.
+            names = [name for name in names if name not in ('CanteraIDT', 'CanteraRCM')]
+        for name in names:
+            adapter = _registered_simulate_adapters[name]
+            if atol > adapter.default_sa_atol:
+                self.logger.warning(f'The atol of the sensitivity block, {atol:g}, is looser than the default of {name}, '
+                                    f'{adapter.default_sa_atol:g}. The sensitivity coefficients of trace species can be noise '
+                                    f'then, and the choice of species and reactions to calculate may be wrong.')
+            elif adapter.energy_on and atol < SA_ATOL_MAY_CRAWL:
+                self.logger.warning(f'The atol of the sensitivity block, {atol:g}, is much tighter than the default of {name}, '
+                                    f'{adapter.default_sa_atol:g}. The simulation with sensitivity analysis may crawl after the '
+                                    f'ignition; it ends with an error then.')
 
     def compare_amounts_with_equivalence_ratios(self):
         """
@@ -710,6 +740,7 @@ class T3:
                     self.sa_dict = simulate_adapter.get_sa_coefficients()
                     if self.sa_dict is not None:
                         self.dump_sa_coefficients()
+                        self.check_sa_coefficients(simulate_adapter)
                 if self.t3['sensitivity']['global_observables'] is not None \
                         and any(go.lower() == 'idt' for go in self.t3['sensitivity']['global_observables']):
                     idt_simulate_adapter = simulate_factory(simulate_method='CanteraIDT',
@@ -728,6 +759,7 @@ class T3:
                     if idt_simulate_adapter.refusal_summary is not None:
                         self.idt_refusal_summaries[self.iteration] = idt_simulate_adapter.refusal_summary
                     self.sa_dict_idt = idt_simulate_adapter.get_sa_coefficients()
+                    self.check_sa_coefficients(idt_simulate_adapter)
                     exp_path = self.t3['sensitivity'].get('experimental_idt_path')
                     if exp_path is not None:
                         comparison = idt_simulate_adapter.compare_with_experiment(exp_path)
@@ -2176,6 +2208,23 @@ class T3:
             self.logger.log_reactions_to_calculate(reaction_keys, self.reactions)
         return additional_calcs_required
 
+    def check_sa_coefficients(self, simulate_adapter: SimulateAdapter) -> None:
+        """
+        Compare the coefficients of the parameters that T3 takes from ``self.sa_dict`` with finite differences, and log the
+        result, see :func:`t3.simulate.sa_check.check_sa_coefficients`. A check that fails does not end the run.
+
+        Args:
+            simulate_adapter (SimulateAdapter): The adapter that gave the coefficients.
+        """
+        if not self.t3['sensitivity']['check_coefficients']:
+            return
+        try:
+            check_sa_coefficients(simulate_adapter, self.sa_dict, self.t3['sensitivity'], self.logger)
+        except Exception as e:
+            self.logger.warning(f'The sensitivity coefficients could not be checked against finite differences: '
+                                f'{e.__class__.__name__}: {e}')
+            self.logger.debug(traceback.format_exc())
+
     def determine_species_based_on_sa(self) -> list[int]:
         """
         Determine species to calculate based on sensitivity analysis.
@@ -2190,25 +2239,15 @@ class T3:
                               "Not performing refinement based on sensitivity analysis!")
             return species_keys
 
-        sa_dict_max = {'kinetics': dict(), 'thermo': dict()}
-        for sa_dict_key in ['kinetics', 'thermo']:
-            for condition_data in self.sa_dict[sa_dict_key]:
-                for observable_label in condition_data:
-                    if observable_label not in sa_dict_max[sa_dict_key]:
-                        sa_dict_max[sa_dict_key][observable_label] = list()
-                    for parameter in condition_data[observable_label]:
-                        entry = dict()
-                        entry['parameter'] = parameter  # rxn number (int) or spc label (str)
-                        entry['max_sa'] = max(condition_data[observable_label][parameter].max(),
-                                              abs(condition_data[observable_label][parameter].min()))
-                        sa_dict_max[sa_dict_key][observable_label].append(entry)
+        top_parameters = {'kinetics': dict(), 'thermo': dict()}
+        for sa_dict_key, top, sa_threshold in [
+                ('kinetics', self.t3['sensitivity']['top_SA_reactions'], self.t3['sensitivity']['SA_threshold']),
+                ('thermo', self.t3['sensitivity']['top_SA_species'], None)]:
+            top_parameters[sa_dict_key] = get_top_sa_parameters(self.sa_dict[sa_dict_key], top, sa_threshold)
 
-            for observable_label, sa_list in sa_dict_max['kinetics'].items():
-                sa_threshold = self.t3['sensitivity']['SA_threshold']
-                sa_list = [item for item in sa_list if item['max_sa'] > sa_threshold]
-                sa_list_sorted = sorted(sa_list, key=lambda item: item['max_sa'], reverse=True)
-                for i in range(min(self.t3['sensitivity']['top_SA_reactions'], len(sa_list_sorted))):
-                    reaction = get_reaction_by_index(sa_list_sorted[i]['parameter'] - 1, self.rmg_reactions)
+            for observable_label, sa_list_sorted in top_parameters['kinetics'].items():
+                for i in range(len(sa_list_sorted)):
+                    reaction = get_reaction_by_index(sa_list_sorted[i].parameter - 1, self.rmg_reactions)
                     if reaction is None:
                         continue
                     for species in reaction.r_species + reaction.p_species:
@@ -2223,12 +2262,11 @@ class T3:
                             and reaction not in [rxn_tup[0] for rxn_tup in pdep_rxns_to_explore] \
                             and self.t3['sensitivity']['pdep_SA_threshold'] is not None:
                         pdep_rxns_to_explore.append((reaction, i, observable_label))
-            for observable_label, sa_list in sa_dict_max['thermo'].items():
-                sa_list_sorted = sorted(sa_list, key=lambda item: item['max_sa'], reverse=True)
-                for i in range(min(self.t3['sensitivity']['top_SA_species'], len(sa_list_sorted))):
-                    species = get_species_by_label(sa_list_sorted[i]['parameter'], self.rmg_species)
+            for observable_label, sa_list_sorted in top_parameters['thermo'].items():
+                for i in range(len(sa_list_sorted)):
+                    species = get_species_by_label(sa_list_sorted[i].parameter, self.rmg_species)
                     if species is None:
-                        self.logger.error(f"Could not identify species {sa_list_sorted[i]['parameter']}!")
+                        self.logger.error(f"Could not identify species {sa_list_sorted[i].parameter}!")
                     if self.species_requires_refinement(species=species):
                         num = f'{i+1}{get_ordinal_indicator(i+1)} ' if i else ''
                         reason = f'(i {self.iteration}) the {num}most sensitive species thermo for {observable_label}'
@@ -2254,24 +2292,11 @@ class T3:
                               "Not performing refinement based on sensitivity analysis!")
             return reaction_keys
 
-        sa_dict_max = dict()
-        for condition_kinetics in self.sa_dict['kinetics']:
-            for observable_label in condition_kinetics.keys():
-                if observable_label not in sa_dict_max:
-                    sa_dict_max[observable_label] = list()
-                for parameter in condition_kinetics[observable_label].keys():
-                    entry = dict()
-                    entry['parameter'] = parameter  # rxn number (int)
-                    entry['max_sa'] = max(condition_kinetics[observable_label][parameter].max(),
-                                          abs(condition_kinetics[observable_label][parameter].min()))
-                    sa_dict_max[observable_label].append(entry)
-
-        sa_threshold = self.t3['sensitivity']['SA_threshold']
-        for observable_label, sa_list in sa_dict_max.items():
-            sa_list = [item for item in sa_list if item['max_sa'] > sa_threshold]
-            sa_list_sorted = sorted(sa_list, key=lambda item: item['max_sa'], reverse=True)
-            for i in range(min(self.t3['sensitivity']['top_SA_reactions'], len(sa_list_sorted))):
-                reaction = get_reaction_by_index(sa_list_sorted[i]['parameter'] - 1, self.rmg_reactions)
+        top_parameters = get_top_sa_parameters(self.sa_dict['kinetics'], self.t3['sensitivity']['top_SA_reactions'],
+                                               self.t3['sensitivity']['SA_threshold'])
+        for observable_label, sa_list_sorted in top_parameters.items():
+            for i in range(len(sa_list_sorted)):
+                reaction = get_reaction_by_index(sa_list_sorted[i].parameter - 1, self.rmg_reactions)
                 if self.reaction_requires_refinement(reaction):
                     num = f'{i+1}{get_ordinal_indicator(i+1)} ' if i else ''
                     reason = f'(i {self.iteration}) the {num}most sensitive reaction for {observable_label}'

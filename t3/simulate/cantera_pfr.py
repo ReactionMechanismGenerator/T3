@@ -24,6 +24,7 @@ Users can modify the constants below to configure the PFR for their application.
 import cantera as ct
 import numpy as np
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.rmg_shim import GenericData
@@ -63,6 +64,8 @@ class CanteraPFR(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    supports_sa_check = True  # Coefficients come from the Lagrangian method only.
 
     def create_reactor(self):
         """Create a constant-pressure reactor with the energy equation disabled (isothermal PFR)."""

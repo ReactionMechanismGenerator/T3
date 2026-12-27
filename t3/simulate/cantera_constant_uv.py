@@ -5,6 +5,7 @@ Used to run mechanism analysis with Cantera as an ideal gas in a batch reactor a
 
 import cantera as ct
 
+from t3.common import SA_ATOL_ENERGY_ON
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 
@@ -15,6 +16,9 @@ class CanteraConstantUV(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasReactor'
+    default_sa_atol = SA_ATOL_ENERGY_ON
+    energy_on = True
+    supports_sa_check = True
 
     def create_reactor(self):
         """Create a constant-volume ideal gas reactor (adiabatic)."""

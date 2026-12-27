@@ -22,6 +22,15 @@ IPYTHON_SIMULATOR_EXAMPLES_PATH = os.path.join(t3_path, 'ipython', 'simulator_ad
 PROJECTS_BASE_PATH = os.path.join(t3_path, 'Projects')
 VALID_CHARS = "-_=.,%s%s" % (string.ascii_letters, string.digits)
 
+# The default absolute tolerances of the sensitivity coefficients; each simulate adapter names its own. At a given temperature the
+# coefficients of a trace radical are about 1, and at 1e-6 the leading ones can be noise. With the energy on, those in the front
+# of an ignition are 200 to 1,000,000, far above such noise, and at a tight tolerance the solver can crawl for hours after it.
+SA_ATOL_FIXED_TEMPERATURE = 1e-12
+SA_ATOL_ENERGY_ON = 1e-6
+SA_ATOL_RMG = 1e-6  # Not measured.
+# With the energy on, a run at a tolerance that is tighter than this one may crawl after the ignition.
+SA_ATOL_MAY_CRAWL = 1e-9
+
 # The master-equation methods T3 knows how to ask Arkane for, mapping the shorthand a user writes
 # in ``T3.sensitivity.ME_methods`` to Arkane's own name for it. It lives here rather than beside
 # its main consumer in ``t3.utils.writer`` because ``t3.schema`` validates against it, and schema

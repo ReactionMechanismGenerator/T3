@@ -445,8 +445,11 @@ class T3Sensitivity(BaseModel):
     A class for validating input.T3.sensitivity arguments
     """
     adapter: Annotated[str, Field(max_length=255)] | None = 'CanteraConstantTP'
-    atol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-6
+    # None: by the adapter, each names its own default. A value goes to every adapter.
+    atol: Annotated[float, Field(gt=0, lt=1e-1)] | None = None
     rtol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-4
+    # Compare the coefficients of the chosen parameters with finite differences. It reports, and never changes the choice.
+    check_coefficients: bool = True
     global_observables: list[Annotated[str, Field(min_length=2, max_length=3)]] | None = None
     SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] = 0.01
     max_sa_workers: Annotated[int, Field(ge=1)] = 24

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from arc.common import read_yaml_file
 
-from t3.common import get_chem_to_rmg_rxn_index_map, get_values_within_range, time_lapse
+from t3.common import SA_ATOL_RMG, get_chem_to_rmg_rxn_index_map, get_values_within_range, time_lapse
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import register_simulate_adapter
 from t3.runners.rmg_runner import run_rmg_sa_incore
@@ -40,6 +40,8 @@ class RMGConstantTP(SimulateAdapter):
         global_observables (Optional[List[str]]): List of global observables ['IDT', 'ESR', 'SL'] used by Cantera adapters.
     """
 
+    default_sa_atol = SA_ATOL_RMG  # Not measured. The RMG input file gets it from write_rmg_input_file().
+
     def __init__(self,
                  t3: dict,
                  rmg: dict,
@@ -48,7 +50,7 @@ class RMGConstantTP(SimulateAdapter):
                  atol: float = 1e-16,
                  rtol: float = 1e-8,
                  observable_list: list | None = None,
-                 sa_atol: float = 1e-6,
+                 sa_atol: float | None = None,
                  sa_rtol: float = 1e-4,
                  global_observables: list[str] | None = None,
                  ):
@@ -60,7 +62,7 @@ class RMGConstantTP(SimulateAdapter):
         self.observable_list = observable_list or list()
         self.atol = atol
         self.rtol = rtol
-        self.sa_atol = sa_atol
+        self.sa_atol = self.resolve_sa_atol(sa_atol)
         self.sa_rtol = sa_rtol
         self.global_observables = global_observables
 
@@ -92,7 +94,8 @@ class RMGConstantTP(SimulateAdapter):
 
         num_conditions = len(rmg_config['reactors'])
         if self.observable_list:
-            self.logger.info(f'Running a simulation with SA using RMGConstantTP for {num_conditions} conditions...')
+            self.logger.info(f'Running a simulation with SA using RMGConstantTP for {num_conditions} conditions, '
+                             f'sensitivity atol = {self.sa_atol:g}...')
         else:
             self.logger.info('Running a simulation using RMGConstantTP...')
 

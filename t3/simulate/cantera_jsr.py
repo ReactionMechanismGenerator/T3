@@ -30,6 +30,7 @@ change the JSR volume for their application.
 
 import cantera as ct
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.cantera_network import steady_state_samples
@@ -80,6 +81,8 @@ class CanteraJSR(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    supports_sa_check = True
 
     def create_reactor(self):
         """
@@ -194,6 +197,11 @@ class CanteraJSR(CanteraBase):
                                  for observable, coefficients in condition_data.items()}
                                 for condition_data in sa_dict[section]]
         return sa_dict
+
+    def get_mole_fractions(self, condition_index, times):
+        """Run one condition again, the state alone, see :meth:`CanteraBase.get_mole_fractions`."""
+        self._jsr_residence_time_iter = iter([self.conditions[condition_index].reaction_time.value_si])
+        return super().get_mole_fractions(condition_index, times)
 
     def find_equilibrium(self, constrained_state_vars):
         """

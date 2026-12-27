@@ -21,9 +21,65 @@ STEADY_STATE_MIN_MOLE_FRACTION = 1e-9
 STEADY_STATE_MIN_RESIDENCE_TIMES = 5
 STEADY_STATE_MAX_RESIDENCE_TIMES = 100
 
+# A run with sensitivities stands still when this many steps in a row move the time by less than this fraction of it.
+STALL_STEPS = 500
+STALL_FRACTION = 1e-9
+# With the energy on, it crawls when this many steps in a row change the temperature by less than CRAWL_MAX_CHANGE (K), it is over
+# CRAWL_MIN_RISE (K) above its start, and at the pace of these steps it has more than CRAWL_MAX_STEPS_LEFT to its end.
+CRAWL_STEPS = 5000
+CRAWL_MAX_CHANGE = 1.0
+CRAWL_MIN_RISE = 400.0
+CRAWL_MAX_STEPS_LEFT = 1e6
+
 
 class NoSteadyStateError(RuntimeError):
     """A stirred reactor did not come to a steady state."""
+
+
+class SolverStalledError(RuntimeError):
+    """The solver goes on taking steps, but the time does not move, or so little that the run would not come to its end."""
+
+
+def check_solver_progress(times: list[float],
+                          temperatures: list[float],
+                          pressure: float,
+                          sa_atol: float,
+                          end: float | None = None,
+                          logger: Logger | None = None,
+                          ) -> None:
+    """
+    End a run with sensitivities that stands still, or that crawls after its ignition. Call it after each solver step.
+
+    Args:
+        times (list[float]): The time after each solver step so far, in seconds.
+        temperatures (list[float]): The temperature after each solver step so far, in K. The first one stands for the start.
+        pressure (float): The present pressure in Pa.
+        sa_atol (float): The absolute tolerance of the sensitivity coefficients.
+        end (float, optional): The end of the run in seconds, for a run with the energy on. ``None`` for a given temperature,
+            which has no ignition to crawl after.
+        logger (Logger, optional): T3's logger. The error stops T3, so its log has to say why.
+
+    Raises:
+        SolverStalledError: If the last ``STALL_STEPS`` steps moved the time by less than ``STALL_FRACTION`` of it in all, or if
+            the run crawls: see ``CRAWL_STEPS``.
+    """
+    if len(times) > STALL_STEPS and times[-1] - times[-1 - STALL_STEPS] < STALL_FRACTION * times[-1]:
+        # One known cause is a species whose thermo jumps at the temperature where its two polynomials meet.
+        what = 'stands still'
+        why = f'the last {STALL_STEPS} of them moved the time by less than {STALL_FRACTION:g} of it'
+    elif end is not None and len(times) > CRAWL_STEPS and temperatures[-1] - temperatures[0] > CRAWL_MIN_RISE \
+            and abs(temperatures[-1] - temperatures[-1 - CRAWL_STEPS]) < CRAWL_MAX_CHANGE \
+            and (end - times[-1]) * CRAWL_STEPS > CRAWL_MAX_STEPS_LEFT * (times[-1] - times[-1 - CRAWL_STEPS]):
+        what = 'crawls after the ignition'
+        steps_left = (end - times[-1]) * CRAWL_STEPS / (times[-1] - times[-1 - CRAWL_STEPS])
+        why = f'at the pace of the last {CRAWL_STEPS} of them, {steps_left:.3g} more steps are left to its end at {end:g} s'
+    else:
+        return
+    message = (f'The simulation with sensitivity analysis {what} at t = {times[-1]:.10g} s, T = {temperatures[-1]:.2f} K, '
+               f'P = {pressure / 1e5:.4g} bar, with sensitivity atol = {sa_atol:g}, after {len(times)} solver steps: {why}. '
+               f'No sensitivity coefficients are taken from this run. A looser atol in the sensitivity block may let it pass.')
+    (logger or py_logger).error(message)
+    raise SolverStalledError(message)
 
 
 def load_model(path: str, **kwargs) -> ct.Solution:

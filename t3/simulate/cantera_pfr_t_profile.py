@@ -88,6 +88,7 @@ Advanced users have two equally good options:
 import cantera as ct
 import numpy as np
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.rmg_shim import GenericData
@@ -194,6 +195,7 @@ class CanteraPFRTProfile(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
 
     def create_reactor(self):
         """
@@ -236,7 +238,7 @@ class CanteraPFRTProfile(CanteraBase):
         sa_enabled = bool(self.sensitive_species)
         self.logger.info(
             f'Running a PFR-with-T-profile Lagrangian-particle simulation '
-            f'{"(with SA) " if sa_enabled else ""}'
+            f'{f"(with SA, sensitivity atol = {self.sa_atol:g}) " if sa_enabled else ""}'
             f'using {self.__class__.__name__} (LENGTH={LENGTH} m, N_CELLS={N_CELLS})...')
 
         species_names_list = [species.name for species in self.model.species()]

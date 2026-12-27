@@ -13,7 +13,6 @@ t3:
     max_RMG_walltime: '00:00:10:00'
   sensitivity:
     adapter: CanteraConstantUV
-    atol: 1e-6
     rtol: 1e-4
     SA_threshold: 0.01
     global_observables: ['IDT']

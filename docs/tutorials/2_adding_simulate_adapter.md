@@ -9,7 +9,7 @@ All Cantera adapters in T3 share a common base class that handles mechanism load
 condition generation, time integration, sensitivity analysis, and data storage.
 A new adapter only needs to:
 
-1. Set the `cantera_reactor_type` class attribute.
+1. Set the `cantera_reactor_type` and `default_sa_atol` class attributes, and `energy_on = True` if the energy equation is on.
 2. Implement `create_reactor()` to return the appropriate Cantera reactor.
 3. Optionally override `get_idt_by_T()` if the default behavior is not appropriate.
 
@@ -26,6 +26,7 @@ Used to run mechanism analysis with Cantera as an ideal gas in a batch reactor a
 
 import cantera as ct
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 ```
@@ -33,6 +34,7 @@ from t3.simulate.factory import register_simulate_adapter
 These imports are the minimum required for any Cantera adapter:
 
 - `cantera` provides the reactor objects.
+- `SA_ATOL_FIXED_TEMPERATURE` is T3's default tolerance of the sensitivity coefficients at a given temperature.
 - `CanteraBase` provides all shared simulation logic.
 - `register_simulate_adapter` registers the adapter so T3 can find it by name.
 
@@ -48,6 +50,7 @@ class CanteraConstantTV(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
 
     def create_reactor(self):
         """Create a constant-volume reactor with the energy equation disabled (isothermal)."""
@@ -67,6 +70,9 @@ Key points:
 
 - **`cantera_reactor_type`**: A string identifying the Cantera reactor class. Used
   internally for logging and identification.
+- **`default_sa_atol`**: The absolute tolerance of the sensitivity coefficients when the user
+  gives none. Take `SA_ATOL_FIXED_TEMPERATURE` with `energy='off'`. With the energy equation on,
+  take `SA_ATOL_ENERGY_ON` from the same module, and set `energy_on = True` as well.
 - **`create_reactor()`**: The only required method. It returns a Cantera reactor instance.
   The `self.model` attribute (a `ct.Solution` object) is set up by `CanteraBase` during
   initialization with the mechanism and initial conditions.
@@ -98,6 +104,7 @@ Used to run mechanism analysis with Cantera as an ideal gas in a batch reactor a
 
 import cantera as ct
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 
@@ -110,6 +117,7 @@ class CanteraConstantTV(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
 
     def create_reactor(self):
         """Create a constant-volume reactor with the energy equation disabled (isothermal)."""

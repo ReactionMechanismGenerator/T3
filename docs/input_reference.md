@@ -82,8 +82,33 @@ t3:
                                 # Available adapters: 'CanteraConstantTP', 'CanteraConstantHP',
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
                                 # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'
-    atol: 1e-6  # optional, default: 1e-6
+    atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
+                # at a given temperature ('CanteraConstantTP', 'CanteraJSR', 'CanteraPFR',
+                # 'CanteraPFRTProfile') can pick other species and reactions than before. atol: 1e-6
+                # gives the old picks back; a value that is set here goes to every adapter.
+                # default: None, which is 1e-12 for these four adapters, and 1e-6, as before, for all
+                # others. At a given temperature the coefficients of a trace radical are about 1, and at
+                # 1e-6 the leading ones can be noise, with no error from the solver. With the energy on
+                # ('CanteraConstantHP', 'CanteraConstantUV', 'CanteraIDT', 'CanteraRCM') the coefficients
+                # in the ignition are 200 to 1,000,000, far above such noise, and a tight value can make the
+                # solver crawl for hours after the ignition.
+                # T3 warns if a value is looser than the default of the adapter that uses it, and if it
+                # is tighter than 1e-9 with the energy on. A run with the energy on that crawls after
+                # its ignition, with over a million solver steps left, ends with an error.
     rtol: 1e-4  # optional, default: 1e-4
+    check_coefficients: true  # optional, default: true. After the simulation, compare the coefficients of
+                              # the species and reactions that T3 takes with finite differences: the same
+                              # reactor without SA, with each parameter changed up and down. t3.log gets one
+                              # line with the number of mismatches and the time it took, and a warning if
+                              # there are any. The choice does not change.
+                              # At a given temperature, a rate coefficient changes by 1 % and an enthalpy
+                              # by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes
+                              # are smaller, since 1 % moves an ignition by more than its width, and all
+                              # values are divided by the leading one before they are compared, so an error
+                              # that all of them have in common is not seen.
+                              # A parameter whose own run fails is counted as not checked.
+                              # Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and
+                              # 'RMGConstantTP'.
     global_observables: ['IDT', 'ESR', 'SL']  # optional, only implemented in Cantera adapters,
                                                # default: None
                                                # IDT = ignition delay time

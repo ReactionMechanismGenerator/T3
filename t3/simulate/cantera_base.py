@@ -19,7 +19,7 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import load_model, step_within
+from t3.utils.cantera_network import check_solver_progress, load_model, step_within
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -101,8 +101,10 @@ class CanteraBase(SimulateAdapter):
 
     1. Set the class attribute ``cantera_reactor_type`` to the appropriate
        Cantera reactor type string.
-    2. Implement ``create_reactor()`` to return the desired ``ct.Reactor``.
-    3. Optionally override ``get_idt_by_T()`` (the default computes
+    2. Set ``default_sa_atol``, and ``energy_on`` if the energy equation is
+       on, see :class:`t3.simulate.adapter.SimulateAdapter`.
+    3. Implement ``create_reactor()`` to return the desired ``ct.Reactor``.
+    4. Optionally override ``get_idt_by_T()`` (the default computes
        max dT/dt; constant-T reactors should return empty lists).
 
     Args:
@@ -113,7 +115,7 @@ class CanteraBase(SimulateAdapter):
         atol (float): The absolute tolerance used when integrating.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA. Entries are species labels as strings. Example: ['OH']
-        sa_atol (float, optional): The absolute tolerance used when performing sensitivity analysis.
+        sa_atol (float, optional): The absolute tolerance used when performing sensitivity analysis. ``None``: the adapter's own.
         sa_rtol (float, optional): The relative tolerance used when performing sensitivity analysis.
         global_observables (Optional[List[str]]): List of global observables ['IDT', 'ESR', 'SL'] used by Cantera adapters.
 
@@ -154,7 +156,7 @@ class CanteraBase(SimulateAdapter):
                  atol: float = 1e-16,
                  rtol: float = 1e-8,
                  observable_list: list | None = None,
-                 sa_atol: float = 1e-6,
+                 sa_atol: float | None = None,
                  sa_rtol: float = 1e-4,
                  global_observables: list[str] | None = None,
                  ):
@@ -166,7 +168,7 @@ class CanteraBase(SimulateAdapter):
         self.atol = atol
         self.rtol = rtol
         self.observable_list = observable_list or list()
-        self.sa_atol = sa_atol
+        self.sa_atol = self.resolve_sa_atol(sa_atol)
         self.sa_rtol = sa_rtol
         self.global_observables = global_observables
 
@@ -363,9 +365,13 @@ class CanteraBase(SimulateAdapter):
         """
         Simulate the mechanism and store all results to the all_data attribute.
         If one condition ends with an error, ``all_data`` is empty.
+
+        Raises:
+            SolverStalledError: If a run with SA stands still, or crawls after its ignition, see :func:`check_solver_progress`.
         """
         if self.sensitive_species:
-            self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}...')
+            self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}, '
+                             f'sensitivity atol = {self.sa_atol:g}...')
         else:
             self.logger.info(f'Running a simulation using {self.__class__.__name__}...')
 
@@ -396,6 +402,9 @@ class CanteraBase(SimulateAdapter):
                 species_data.append(self.cantera_reactor.thermo.X[species_indices])
 
                 if self.sensitive_species:
+                    check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
+                                          end=condition.reaction_time.value_si if self.energy_on else None,
+                                          logger=self.logger)
                     # Cantera returns mass-based sensitivities.  Convert to mole-fraction basis:
                     #   d ln x_k = d ln w_k - sum_i (d ln w_i) * x_i   (over non-inert i)
 
@@ -496,6 +505,36 @@ class CanteraBase(SimulateAdapter):
 
             all_data.append((time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data))
         self.all_data = all_data
+
+    def get_mole_fractions(self, condition_index: int, times: list[float]) -> np.ndarray:
+        """
+        Run one condition again, the state alone, with the model as it is now, for a finite difference.
+        The reactor and the network are built anew; the stored results of :meth:`simulate` stay.
+        The tolerances are tighter than those of :meth:`simulate`: the mole fractions of two runs differ by as little as 1e-6,
+        and with the energy on the change of a parameter can be as small as 1e-7.
+
+        Args:
+            condition_index (int): The index of the condition.
+            times (list[float]): The times in seconds, ascending.
+
+        Returns:
+            np.ndarray: The mole fractions, one row per time and one column per species.
+        """
+        condition = self.conditions[condition_index]
+        T0, P0, V0 = self._get_initial_state(condition)
+        sensitive_species, self.sensitive_species = self.sensitive_species, list()
+        try:
+            self.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+        finally:
+            self.sensitive_species = sensitive_species
+        atol, rtol = (1e-28, 1e-11) if self.energy_on else (1e-22, 1e-10)
+        self.cantera_simulation.atol = min(self.atol, atol)
+        self.cantera_simulation.rtol = min(self.rtol, rtol)
+        mole_fractions = list()
+        for time in times:
+            self.cantera_simulation.advance(time)
+            mole_fractions.append(self.cantera_reactor.thermo.X)
+        return np.array(mole_fractions)
 
     def get_sa_coefficients(self):
         """

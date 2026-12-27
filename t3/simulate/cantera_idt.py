@@ -26,14 +26,14 @@ from arc.common import read_yaml_file, save_yaml_file
 from arc.constants import R
 
 from t3.chem import T3Species
-from t3.common import (convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
+from t3.common import (SA_ATOL_ENERGY_ON, convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
                        determine_concentrations_by_equivalence_ratios, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
 from t3.simulate.factory import register_simulate_adapter
-from t3.utils.cantera_network import load_model
+from t3.utils.cantera_network import check_solver_progress, load_model
 
 py_logger = logging.getLogger(__name__)
 
@@ -155,10 +155,13 @@ class CanteraIDT(SimulateAdapter):
         atol (float): Absolute integration tolerance.
         rtol (float): Relative integration tolerance.
         observable_list (Optional[list]): Currently unused; the IDT itself is the observable.
-        sa_atol (float): Absolute SA tolerance.
+        sa_atol (float, optional): Absolute SA tolerance. ``None``: the adapter's own.
         sa_rtol (float): Relative SA tolerance.
         global_observables (Optional[List[str]]): Forwarded global observables (e.g. ``['IDT']``).
     """
+
+    default_sa_atol = SA_ATOL_ENERGY_ON
+    energy_on = True
 
     def __init__(self,
                  t3: dict,
@@ -168,7 +171,7 @@ class CanteraIDT(SimulateAdapter):
                  atol: float = 1e-16,
                  rtol: float = 1e-8,
                  observable_list: list | None = None,
-                 sa_atol: float = 1e-6,
+                 sa_atol: float | None = None,
                  sa_rtol: float = 1e-4,
                  global_observables: list[str] | None = None,
                  ):
@@ -178,7 +181,7 @@ class CanteraIDT(SimulateAdapter):
         self.logger = logger
         self.atol = atol
         self.rtol = rtol
-        self.sa_atol = sa_atol
+        self.sa_atol = self.resolve_sa_atol(sa_atol)
         self.sa_rtol = sa_rtol
         self.observable_list = observable_list or list()
         self.global_observables = global_observables
@@ -1119,6 +1122,7 @@ class CanteraIDT(SimulateAdapter):
         Raises:
             RuntimeError: If Cantera cannot give a coefficient. Parameters count from 0, the reactions first and
                 then the species; steps count from 0.
+            SolverStalledError: If the run stands still, or crawls after the ignition, see :func:`check_solver_progress`.
         """
         max_idt = self._horizon(max_idt)
         model = load_model(infile)
@@ -1144,9 +1148,12 @@ class CanteraIDT(SimulateAdapter):
 
         obs_name = self._forward_observable(sa_observable)
 
-        time_, step = 0.0, 0
+        time_, step, times, temperatures = 0.0, 0, list(), list()
         while time_ < max_idt:
             time_ = net.step()
+            times.append(time_)
+            temperatures.append(reactor.T)
+            check_solver_progress(times, temperatures, reactor.thermo.P, self.sa_atol, end=max_idt, logger=self.logger)
             time_history.append(reactor.thermo.state, t=time_)
             # Extract SA for the observable at this time step
             n_params = n_reactions + n_species
@@ -1217,7 +1224,7 @@ class CanteraIDT(SimulateAdapter):
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
-            self.logger.info('Running forward IDT SA...')
+            self.logger.info(f'Running forward IDT SA using {type(self).__name__}, sensitivity atol = {self.sa_atol:g}...')
         if not self.reactor_idt_dict:
             self.simulate()
 
@@ -1796,7 +1803,7 @@ def worker(task: tuple,
            delta_k: float = DELTA_K,
            atol: float = 1e-16,
            rtol: float = 1e-8,
-           sa_atol: float = 1e-6,
+           sa_atol: float | None = None,
            sa_rtol: float = 1e-4,
            adapter_class: type[CanteraIDT] = CanteraIDT,
            points: set | None = None,

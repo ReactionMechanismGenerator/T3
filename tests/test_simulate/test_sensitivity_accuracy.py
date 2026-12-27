@@ -10,14 +10,20 @@ rate multiplied and divided by 1.01.
 
 import os
 import shutil
+from contextlib import nullcontext
 from unittest import mock
 
 import cantera as ct
 import numpy as np
 import pytest
+from arc.common import read_yaml_file
 
-from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
+from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
+from t3.main import T3
+from t3.schema import RMGSpecies, T3Sensitivity
+from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.factory import simulate_factory
+from t3.utils import cantera_network
 from t3.utils.cantera_network import NoSteadyStateError, step_within
 from t3.utils.flux import run_jsr
 from tests.common import run_minimal
@@ -26,7 +32,11 @@ IN_ITERATION = os.path.join('RMG', 'cantera_from_ck', 'chem_annotated.yaml')
 H2_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test', 'iteration_0', IN_ITERATION)
 NH3_MODEL = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
 H2_MIX = {'H2': 0.67, 'O2': 0.33}
+CH4_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_4', IN_ITERATION)
 NH3_MIX = {'NH3': 0.5, 'O2': 0.25, 'N2': 0.25}
+CH4_MIX = {'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': 7.52}  # Without equivalence ratios, the ignition adapter takes full names.
+# NH2(6) + OH(27) <=> H2O(29) + NH(S)(71), counted from 1 as T3 does.
+NH3_FALSE_LEADER = 460
 
 
 # ---------------------------------------------------------------------------
@@ -129,18 +139,569 @@ def _own_jsr(gas, mix, T, P, residence_time, n_residence_times=100, rtol=1e-11, 
     return samples[-1], (samples.max(axis=0) - samples.min(axis=0)) / np.maximum(samples.max(axis=0), 1e-30)
 
 
-def _rate_differences(gas, simulate, reactions):
+def _own_ignition(gas, mix, T, P, times=None, end=None):
+    """
+    An adiabatic batch reactor at constant P [bar]. Returns the mole fractions at the given times, one row per time, or, without
+    times, the time of the steepest temperature rise of a run to ``end``.
+    """
+    _set_inlet(gas, mix, T, P)
+    network = ct.ReactorNet([ct.IdealGasConstPressureReactor(gas, energy='on', clone=False)])
+    network.rtol, network.atol, network.max_steps = 1e-11, 1e-26, 10 ** 6
+    if times is not None:
+        rows = list()
+        for time in times:
+            network.advance(time)
+            rows.append(gas.X)
+        return np.array(rows)
+    times, temperatures = [0.0], [gas.T]
+    while times[-1] < end:
+        times.append(network.step())
+        temperatures.append(gas.T)
+    return times[int(np.argmax(np.diff(temperatures) / np.diff(times)))]
+
+
+def _rate_differences(gas, simulate, reactions, factor=1.01):
     """d ln(x) / d ln(k) of the given reactions, counted from 0, as (reaction, ..., species)."""
     differences = list()
     for j in reactions:
-        gas.set_multiplier(1.01, j)
+        gas.set_multiplier(factor, j)
         up = simulate()
-        gas.set_multiplier(1 / 1.01, j)
+        gas.set_multiplier(1 / factor, j)
         down = simulate()
         gas.set_multiplier(1.0, j)
         with np.errstate(divide='ignore', invalid='ignore'):
-            differences.append(np.log(up / down) / (2 * np.log(1.01)))
+            differences.append(np.log(up / down) / (2 * np.log(factor)))
     return np.array(differences)
+
+
+# ---------------------------------------------------------------------------
+# The default tolerance
+# ---------------------------------------------------------------------------
+
+def test_default_tolerance_ranks_nh3_by_right_coefficients(tmp_path):
+    """
+    With T3's default tolerances, the ten reactions that T3 takes for H are the ten with the largest finite differences.
+    """
+    t3, _ = _run_sa(tmp_path, NH3_MODEL, NH3_MIX, ['H'])
+    chosen = _chosen_reactions(t3, 'H(24)')
+    assert len(chosen) == 10
+    assert NH3_FALSE_LEADER not in chosen
+
+    gas = ct.Solution(t3.paths['cantera annotated'])
+    times = np.logspace(-8, np.log10(5), 40)
+    differences = _rate_differences(gas, lambda: _own_batch(gas, NH3_MIX, 1000, 1, times), range(gas.n_reactions))
+    largest = np.abs(differences[:, :, gas.species_index('H(24)')]).max(axis=1)
+    assert largest[NH3_FALSE_LEADER - 1] < 1e-4
+    tenth = np.sort(largest)[-10]
+    for number in chosen:  # 0.98: a tie is not a fault.
+        assert largest[number - 1] >= 0.98 * tenth, f'reaction {number} is not among the ten'
+
+
+def test_default_tolerance_ranks_nh3_by_right_coefficients_through_the_ignition(tmp_path):
+    """
+    NH3 with the energy on, 1400 K, 1 bar, to 1.05 times its ignition time, with T3's default tolerances: the ten reactions that
+    T3 takes for H are the ten with the largest finite differences. The largest coefficients, about 500, are in the front.
+    """
+    gas = ct.Solution(NH3_MODEL)
+    ignition = _own_ignition(gas, NH3_MIX, 1400, 1, end=0.015)
+    assert ignition == pytest.approx(0.0093183, rel=1e-3)
+    t3, _ = _run_sa(tmp_path, NH3_MODEL, NH3_MIX, ['H'], method='CanteraConstantHP', T=1400, time=1.05 * ignition)
+    chosen = _chosen_reactions(t3, 'H(24)')
+    assert len(chosen) == 10
+
+    times = np.concatenate([np.geomspace(1e-8, 0.99 * ignition, 30), np.linspace(0.995, 1.01, 150) * ignition, [1.05 * ignition]])
+    differences = _rate_differences(gas, lambda: _own_ignition(gas, NH3_MIX, 1400, 1, times), range(gas.n_reactions),
+                                    factor=1 + 1e-5)
+    largest = np.abs(differences[:, :, gas.species_index('H(24)')]).max(axis=1)
+    assert largest.max() > 100
+    tenth = np.sort(largest)[-10]
+    for number in chosen:  # 0.98: a tie is not a fault.
+        assert largest[number - 1] >= 0.98 * tenth, f'reaction {number} is not among the ten'
+
+
+DEFAULT_ATOL = {'CanteraConstantTP': 1e-12, 'CanteraJSR': 1e-12, 'CanteraPFR': 1e-12, 'CanteraPFRTProfile': 1e-12,
+                'CanteraConstantHP': 1e-6, 'CanteraConstantUV': 1e-6, 'CanteraIDT': 1e-6, 'CanteraRCM': 1e-6}
+
+
+@pytest.fixture
+def networks():
+    """All reactor networks that are made in a test, in their order. Those with sensitivities have ``n_sensitivity_params``."""
+    made, real_network = list(), ct.ReactorNet
+    with mock.patch.object(ct, 'ReactorNet', side_effect=lambda reactors: made.append(real_network(reactors)) or made[-1]):
+        yield made
+
+
+@pytest.mark.parametrize('given', [{}, {'atol': 3e-8}])
+@pytest.mark.parametrize('method', DEFAULT_ATOL)
+def test_tolerance_that_reaches_the_solver(tmp_path, networks, method, given):
+    """The solver gets the default of the adapter's kind of reactor, or the user's value whatever the adapter."""
+    is_ignition = method in ('CanteraIDT', 'CanteraRCM')
+    mix = {'H2(1)': 0.67, 'O2(2)': 0.33} if is_ignition else H2_MIX
+    t3 = _make_t3(tmp_path, H2_MODEL, mix, () if is_ignition else ['H'], time=1e-3, idt_sa_method='forward', max_idt=1e-6,
+                  save_sa_yaml=False, **given)
+    adapter = _make_adapter(t3, () if is_ignition else ['H'], method)
+    if is_ignition:
+        adapter.get_sa_coefficients()
+    else:
+        adapter.simulate()
+    values = [network.atol_sensitivity for network in networks if network.n_sensitivity_params]
+    assert values == [given.get('atol', DEFAULT_ATOL[method])]
+
+
+@pytest.mark.parametrize('given, expected', [({}, '1e-06'), ({'atol': 3e-8}, '3e-08')])
+def test_tolerance_of_the_rmg_adapter(tmp_path, given, expected):
+    """The RMG adapter, whose tolerance was not measured, keeps the old default. RMG reads the value from its input file."""
+    t3 = run_minimal(project_directory=str(tmp_path), iteration=1, set_paths=True)  # The writer needs the whole input.
+    t3.t3['sensitivity'].update(adapter='RMGConstantTP', **given)
+    os.makedirs(t3.paths['SA'])
+    adapter = _make_adapter(t3, ['H'], method='RMGConstantTP')
+    assert adapter.sa_atol == float(expected)
+    with open(t3.paths['SA input']) as f:
+        assert f'sens_atol={expected}, sens_rtol=0.0001)' in f.read()
+
+
+@pytest.mark.parametrize('given, expected', [({}, [1e-12, 1e-6]), ({'atol': 1e-8}, [1e-8, 1e-8])])
+def test_two_adapters_of_one_iteration_have_their_own_tolerances(tmp_path, networks, given, expected):
+    """
+    T3's own main loop with the ignition delay as a global observable: the reactor at a given temperature and the ignition run get
+    each its own default, and a user's value goes to both. The lines that start the two runs name the values.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, {'H2(1)': 0.67, 'O2(2)': 0.33}, ['H'], time=0.01, idt_sa_method='forward',
+                  global_observables=['IDT'], **given)
+    t3.rmg['species'] = [RMGSpecies(**{**species, 'smiles': '[H]'}).model_dump() for species in t3.rmg['species']]
+    os.makedirs(os.path.dirname(os.path.join(t3.paths['RMG'], 'cantera_from_ck', 'chem_annotated.yaml')))
+    shutil.copy(H2_MODEL, os.path.join(t3.paths['RMG'], 'cantera_from_ck', 'chem_annotated.yaml'))
+    t3.t3['options']['max_T3_iterations'] = 1
+    t3.restart = lambda: (1, False, False)  # (iteration_start, run_rmg_at_start, restart_rmg)
+    t3._generate_flux_diagrams = lambda: None
+    t3.determine_species_and_reactions_to_calculate = lambda: False
+    t3.logger = mock.MagicMock()
+    t3.execute()
+    assert [network.atol_sensitivity for network in networks if network.n_sensitivity_params] == expected
+    starts = _log_lines(t3, 'info', 'sensitivity atol')
+    assert len(starts) == 2
+    assert 'CanteraConstantTP' in starts[0] and f'{expected[0]:g}' in starts[0]
+    assert 'IDT' in starts[1] and f'{expected[1]:g}' in starts[1]
+
+
+IDT_FORWARD = {'global_observables': ['IDT'], 'idt_sa_method': 'forward'}
+
+
+@pytest.mark.parametrize('given, loose, tight', [
+    ({}, [], []),
+    ({'adapter': 'CanteraConstantHP'}, [], []),
+    ({'rtol': 1e-2}, [], []),
+    ({'atol': 1e-12}, [], []),
+    ({'atol': 1e-6}, ['CanteraConstantTP'], []),
+    ({'adapter': 'CanteraConstantHP', 'atol': 1e-6}, [], []),
+    ({'adapter': 'CanteraConstantHP', 'atol': 1e-5}, ['CanteraConstantHP'], []),
+    ({'adapter': 'CanteraConstantUV', 'atol': 1e-9}, [], []),
+    ({'adapter': 'CanteraConstantUV', 'atol': 1e-10}, [], ['CanteraConstantUV']),
+    ({'atol': 1e-12, **IDT_FORWARD}, [], ['CanteraIDT']),
+    ({'atol': 1e-7, **IDT_FORWARD}, ['CanteraConstantTP'], []),
+    ({'adapter': 'CanteraIDT', 'atol': 1e-12, **IDT_FORWARD}, [], ['CanteraIDT']),
+    ({'atol': 1e-12, 'global_observables': ['IDT']}, [], []),  # Brute force: no coefficients from the solver.
+])
+def test_warnings_of_the_tolerance(tmp_path, given, loose, tight):
+    """
+    The user's atol is compared with the default of each adapter that uses it: one warning if it is looser, and another one if it is
+    so tight that a run with the energy on may crawl. No warning without a value of the user.
+    """
+    input_dict = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
+    with mock.patch('t3.logger.Logger.warning') as warning:
+        t3 = T3(project='test', project_directory=str(tmp_path), rmg=input_dict['rmg'], t3={'sensitivity': given})
+    lines = [call.args[0] for call in warning.call_args_list if 'atol' in call.args[0]]
+    assert len(lines) == len(loose) + len(tight)
+    for adapter, line in zip(loose, lines):
+        assert adapter in line and f"{given['atol']:g}" in line and f'{DEFAULT_ATOL[adapter]:g}' in line
+        assert 'may be wrong' in line and 'crawl' not in line
+    for adapter, line in zip(tight, lines[len(loose):]):
+        assert adapter in line and f"{given['atol']:g}" in line and f'{DEFAULT_ATOL[adapter]:g}' in line
+        assert 'crawl after the ignition' in line and 'may be wrong' not in line
+    assert t3.t3['sensitivity']['atol'] == given.get('atol')
+
+
+# ---------------------------------------------------------------------------
+# The check of the chosen coefficients
+# ---------------------------------------------------------------------------
+
+def _check(t3, adapter):
+    """Run T3's check with a mocked logger."""
+    t3.logger = mock.MagicMock()
+    t3.check_sa_coefficients(adapter)
+
+
+def _log_lines(t3, level, text):
+    """The messages with ``text`` in them that were given to a method of T3's logger, which has to be a mock."""
+    return [call.args[0] for call in getattr(t3.logger, level).call_args_list if text in call.args[0]]
+
+
+def test_check_reports_a_mismatch_and_leaves_the_choice(tmp_path):
+    """NH3 at a loose tolerance: the check warns, and what T3 takes is the same before and after it."""
+    t3, adapter = _run_sa(tmp_path, NH3_MODEL, NH3_MIX, ['H', 'NH2'], atol=1e-6)
+    before = {observable: _chosen_reactions(t3, observable) for observable in ('H(24)', 'NH2(6)')}
+    values = {number: series.copy() for number, series in t3.sa_dict['kinetics'][0]['H(24)'].items()}
+    assert NH3_FALSE_LEADER in before['H(24)']
+    _check(t3, adapter)
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert ' 0 mismatches' not in line
+    assert len(_log_lines(t3, 'warning', 'finite differences')) == 1
+    assert {observable: _chosen_reactions(t3, observable) for observable in before} == before
+    for number, series in values.items():
+        np.testing.assert_array_equal(t3.sa_dict['kinetics'][0]['H(24)'][number], series)
+
+
+@pytest.mark.parametrize('method, time', [('CanteraConstantTP', 5), ('CanteraPFR', 5), ('CanteraJSR', 5),
+                                          ('CanteraConstantHP', 1e-4), ('CanteraConstantUV', 1e-4)])
+def test_check_finds_no_mismatch_at_the_default(tmp_path, method, time):
+    """
+    H2 with the defaults: the leading reactions and species for each of the two observables are checked, none is a mismatch,
+    and the line gives the seconds. The adapter gives the same results after the check as before it. The adiabatic runs end
+    before the ignition; they take five species, since the coefficients of the last ones are the solver's noise, 1e-19.
+    """
+    species = 5 if method in ('CanteraConstantHP', 'CanteraConstantUV') else 10
+    t3, adapter = _run_sa(tmp_path, H2_MODEL, H2_MIX, ['H', 'OH'], method=method, time=time, top_SA_species=species)
+    before = adapter.get_sa_coefficients()
+    _check(t3, adapter)
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert ' 0 mismatches' in line and line.endswith('seconds.'), t3.logger.warning.call_args_list
+    n_reactions = [len(_chosen_reactions(t3, observable)) for observable in ('H(3)', 'OH(4)')]
+    assert min(n_reactions) >= 2 and int(line.split()[1]) == sum(n_reactions) + 2 * species
+    assert _log_lines(t3, 'warning', 'finite differences') == []
+    adapter.simulate()
+    after = adapter.get_sa_coefficients()
+    np.testing.assert_array_equal(after['time'][0], before['time'][0])
+    for section in ('kinetics', 'thermo'):
+        for parameter, series in before[section][0]['H(3)'].items():
+            np.testing.assert_array_equal(after[section][0]['H(3)'][parameter], series)
+
+
+def test_check_can_be_turned_off(tmp_path):
+    """``check_coefficients: false``: no line, and the reactor does not run again."""
+    assert T3Sensitivity().check_coefficients is True
+    t3, adapter = _run_sa(tmp_path, H2_MODEL, H2_MIX, ['H'], check_coefficients=False)
+    with mock.patch.object(adapter, 'get_mole_fractions', side_effect=AssertionError('the check ran')):
+        _check(t3, adapter)
+    assert t3.logger.method_calls == []
+
+
+def test_check_says_that_an_adapter_is_not_checked(tmp_path):
+    """An adapter that the check does not know gets one info line."""
+    t3, adapter = _run_sa(tmp_path, H2_MODEL, H2_MIX, ['H'], method='CanteraPFRTProfile', time=0.01)
+    _check(t3, adapter)
+    assert len(t3.logger.method_calls) == 1
+    assert len(_log_lines(t3, 'info', 'not checked')) == 1
+
+
+@pytest.mark.parametrize('section', ['kinetics', 'thermo'])
+def test_check_reports_a_wrong_coefficient(tmp_path, section):
+    """The largest coefficient of an adapter that doubles it is the one mismatch, and the warning names it."""
+    class DoublingAdapter(CanteraConstantTP):
+        def get_sa_coefficients(self):
+            sa_dict = super().get_sa_coefficients()
+            coefficients = sa_dict[section][0]['H(3)']
+            self.wrong = max(coefficients, key=lambda parameter: np.abs(coefficients[parameter]).max())
+            coefficients[self.wrong] = 2 * coefficients[self.wrong]
+            return sa_dict
+
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, ['H', 'OH'])
+    adapter = DoublingAdapter(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger, observable_list=['H', 'OH'])
+    adapter.simulate()
+    t3.sa_dict = adapter.get_sa_coefficients()
+    _check(t3, adapter)
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert ' 1 mismatches' in line, t3.logger.warning.call_args_list
+    (warning,) = _log_lines(t3, 'warning', 'finite differences')
+    assert (f'k{adapter.wrong},' if section == 'kinetics' else f'H({adapter.wrong})') in warning
+
+
+@pytest.fixture(scope='module')
+def h2_ignition(tmp_path_factory):
+    """T3's SA of H2 with the energy on, through the ignition at 0.468152 s, with the default tolerances."""
+    return _run_sa(tmp_path_factory.mktemp('h2_ignition'), H2_MODEL, H2_MIX, ['H', 'OH'], method='CanteraConstantHP', time=0.47)
+
+
+def test_check_finds_no_mismatch_through_an_ignition(h2_ignition):
+    """
+    The coefficients in the front are over 100,000, and a change of a rate by 1 % would move the ignition by much more than its
+    width. The check finds no mismatch, and checks every chosen reaction and species for both observables.
+    """
+    t3, adapter = h2_ignition
+    assert adapter.all_data[0][1][0].data[-1] > 3000
+    assert max(np.abs(series).max() for series in t3.sa_dict['kinetics'][0]['H(3)'].values()) > 1e5
+    _check(t3, adapter)
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert ' 0 mismatches' in line and 'not checked' not in line, t3.logger.warning.call_args_list
+    assert int(line.split()[1]) == 2 * (10 + 10)
+    assert _log_lines(t3, 'warning', 'finite differences') == []
+
+
+@pytest.mark.parametrize('section', ['kinetics', 'thermo'])
+def test_check_reports_a_wrong_coefficient_through_an_ignition(h2_ignition, section):
+    """One coefficient times 2, not the leading one: one mismatch, and the warning names it."""
+    t3, adapter = h2_ignition
+    right = t3.sa_dict
+    largest = {parameter: np.abs(series).max() for parameter, series in right[section][0]['H(3)'].items()}
+    leading = max(largest.values())
+    wrong = max((parameter for parameter in largest if largest[parameter] < 0.4 * leading), key=largest.get)
+    assert largest[wrong] > 0.01 * leading
+    coefficients = {**right[section][0]['H(3)'], wrong: 2 * right[section][0]['H(3)'][wrong]}
+    t3.sa_dict = {**right, section: [{**right[section][0], 'H(3)': coefficients}]}
+    try:
+        _check(t3, adapter)
+    finally:
+        t3.sa_dict = right
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert ' 1 mismatches' in line, t3.logger.warning.call_args_list
+    (warning,) = _log_lines(t3, 'warning', 'finite differences')
+    assert (f'H(3) to k{wrong},' if section == 'kinetics' else f'H(3) to H({wrong})') in warning
+
+
+def test_check_does_not_count_a_common_factor_through_an_ignition(h2_ignition):
+    """
+    All coefficients of H times 1.5, as if they were read at another point of the front: the order of the reactions is the same, and
+    the check, which divides by the leading one, finds no mismatch.
+    """
+    t3, adapter = h2_ignition
+    right = t3.sa_dict
+    t3.sa_dict = {**right, 'kinetics': [{**right['kinetics'][0], 'H(3)': {parameter: 1.5 * series for parameter, series
+                                                                          in right['kinetics'][0]['H(3)'].items()}}]}
+    try:
+        _check(t3, adapter)
+    finally:
+        t3.sa_dict = right
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert ' 0 mismatches' in line, t3.logger.warning.call_args_list
+
+
+def test_check_goes_on_when_a_run_of_its_own_fails(h2_ignition):
+    """
+    The solver fails in the runs of the leading reaction of H: this one is counted as not checked, without a warning about the
+    choice, and the others are still checked, also those that would be compared with it.
+    """
+    t3, adapter = h2_ignition
+    coefficients = t3.sa_dict['kinetics'][0]['H(3)']
+    leading = max(coefficients, key=lambda parameter: np.abs(coefficients[parameter]).max())
+    get_mole_fractions = adapter.get_mole_fractions
+
+    def fail_for_the_leading_one(*args):
+        if adapter.model.multiplier(leading - 1) != 1:
+            raise ct.CanteraError('CVodes error encountered. Error code: -3')
+        return get_mole_fractions(*args)
+
+    with mock.patch.object(adapter, 'get_mole_fractions', side_effect=fail_for_the_leading_one):
+        _check(t3, adapter)
+    (line,) = _log_lines(t3, 'info', 'finite differences')
+    assert line.startswith('Checked 38 ') and ' 0 mismatches, 2 not checked, ' in line, t3.logger.warning.call_args_list
+    assert _log_lines(t3, 'warning', '') == []
+    assert adapter.model.multiplier(leading - 1) == 1
+
+
+# ---------------------------------------------------------------------------
+# A run that stands still or crawls
+# ---------------------------------------------------------------------------
+
+REAL_NETWORK = ct.ReactorNet
+
+
+class StandingNetwork:
+    """
+    A real ``ReactorNet`` that stands still after 50 solver steps: each further step moves the time by 1e-13 of it. It ends the
+    run by itself after 5000 steps, so that a loop without a guard comes to its end.
+    """
+    step_fraction, max_steps_in_all = 1e-13, 5000
+
+    def __init__(self, reactors):
+        self.__dict__.update(network=REAL_NETWORK(reactors), reactor=reactors[0], steps=0, stands_since=None, stood_at=None)
+
+    def __getattr__(self, name):
+        return getattr(self.network, name)
+
+    def __setattr__(self, name, value):
+        setattr(self.network, name, value)
+
+    def _stands(self):
+        return self.steps >= 50
+
+    @property
+    def time(self):
+        if self.steps >= self.max_steps_in_all:
+            return 1e9
+        if self.stands_since is None:
+            return self.network.time
+        return self.stood_at * (1 + self.step_fraction * (self.steps - self.stands_since))
+
+    def _move(self, move, *args):
+        """Let the real network move, or stand still. Returns whether it stands."""
+        if not self._stands():
+            before = self.network.time
+            try:
+                move(*args)
+            finally:
+                self.__dict__['steps'] += self.network.time > before
+            return False
+        if self.stands_since is None:
+            self.__dict__.update(stands_since=self.steps, stood_at=self.network.time)
+        self.__dict__['steps'] += 1
+        return True
+
+    def step(self):
+        self._move(self.network.step)
+        return self.time
+
+    def advance(self, time):
+        """With one step allowed, a standing network does not reach a later time: the error of the real one."""
+        if self._stands() and time == self.time:
+            return
+        if self._move(self.network.advance, time) and self.steps < self.max_steps_in_all:
+            raise ct.CanteraError('Maximum number of timesteps (1) taken without reaching output time')
+
+
+class CrawlingNetwork(StandingNetwork):
+    """
+    Goes through the ignition of a mixture at 1000 K, and crawls once it is over 3000 K: each further step moves the time by 1e-8
+    of it, too much for a run that stands still, and changes nothing else. It ends the run by itself after 20,000 steps.
+    """
+    step_fraction, max_steps_in_all = 1e-8, 20000
+
+    def _stands(self):
+        return self.stands_since is not None or self.reactor.T > 3000
+
+
+def _assert_facts(message, network, temperature, pressure, atol):
+    """The error gives the time, the temperature, the pressure, atol, the number of steps, and one way out."""
+    assert f't = {network.time:.10g} s' in message
+    assert f'T = {temperature}' in message
+    assert f'P = {pressure} bar' in message
+    assert f'atol = {atol:g}' in message
+    assert f'after {network.steps} solver steps' in message
+    assert 'looser atol' in message and 'thermo' not in message
+
+
+@pytest.mark.parametrize('fraction, stands', [(1.02e-9, False), (0.98e-9, True)])
+def test_guard_tells_a_slow_run_from_a_standing_one(fraction, stands):
+    """
+    A made run of many small steps: 500 of them move the time by a little more, or a little less, than 1e-9 of it. The first
+    500 steps, from a time near 0, never end a run.
+    """
+    first_steps = [1e-12 * 1.05 ** i for i in range(501)]
+    slow_steps = [first_steps[-1] * (1 + fraction / 500 * i) for i in range(1, 3001)]
+    times = list()
+    with pytest.raises(cantera_network.SolverStalledError) if stands else nullcontext():
+        for time in first_steps + slow_steps:
+            times.append(time)
+            cantera_network.check_solver_progress(times, temperatures=[1000.0] * len(times), pressure=1e5, sa_atol=1e-12)
+    assert len(times) == (1001 if stands else 3501)
+
+
+@pytest.mark.parametrize('case, hot, rise, end, crawls', [('crawls', 2000.0, 0.99, 2.0, True),
+                                                          ('still heats', 2000.0, 1.01, 2.0, False),
+                                                          ('before its ignition', 1399.0, 0.0, 2.0, False),
+                                                          ('comes to its end', 2000.0, 0.0, 1.00005, False),
+                                                          ('at a given temperature', 2000.0, 0.0, None, False)])
+def test_guard_tells_a_crawling_run_from_others(case, hot, rise, end, crawls):
+    """
+    A made run: 99 steps at 1000 K, then 6000 steps from 1 s on, of 1e-10 s each, 5000 of which heat it by ``rise`` K. It crawls if
+    it is hot, does not heat any more, and has over a million steps left, which are 1e-4 s.
+    """
+    steps = [(0.01 * i, 1000.0) for i in range(1, 100)] + [(1 + 1e-10 * i, hot + rise * i / 5000) for i in range(6000)]
+    times, temperatures = list(), list()
+    with pytest.raises(cantera_network.SolverStalledError) if crawls else nullcontext() as error:
+        for time, temperature in steps:
+            times.append(time)
+            temperatures.append(temperature)
+            cantera_network.check_solver_progress(times, temperatures, pressure=1e5, sa_atol=1e-12, end=end)
+    assert len(times) == (99 + 5001 if crawls else len(steps)), case
+    if crawls:
+        message = str(error.value)
+        assert 't = 1.0000005 s' in message and 'T = 2000.99 K' in message and 'atol = 1e-12' in message
+        assert '1e+10 more steps' in message and 'looser atol' in message
+
+
+def test_standing_run_ends_with_an_error(tmp_path):
+    """The base loop ends a run with sensitivities that stands still, and gives no coefficients then."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, ['H'])
+    adapter = _make_adapter(t3, ['H'])
+    adapter.generate_conditions(['IdealGasConstPressureReactor'], ([5], 's'), [adapter.initialconds], ([1000, 1100], 'K'),
+                                ([1e5], 'Pa'))
+    networks = [REAL_NETWORK, StandingNetwork]  # The first condition runs to its end.
+    with mock.patch.object(ct, 'ReactorNet', side_effect=lambda reactors: networks.pop(0)(reactors)):
+        with pytest.raises(cantera_network.SolverStalledError) as error:
+            adapter.simulate()
+    _assert_facts(str(error.value), adapter.cantera_simulation, '1100.00 K', 1, adapter.sa_atol)
+    assert adapter.cantera_simulation.steps <= 600
+    assert adapter.get_sa_coefficients() == {'kinetics': [], 'thermo': [], 'time': []}
+
+
+def test_crawling_run_ends_with_an_error(tmp_path):
+    """The base loop ends a run with the energy on that crawls after its ignition, and gives no coefficients then."""
+    adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, H2_MIX, ['H']), ['H'], method='CanteraConstantHP')
+    with mock.patch.object(ct, 'ReactorNet', side_effect=CrawlingNetwork):
+        with pytest.raises(cantera_network.SolverStalledError) as error:
+            adapter.simulate()
+    network = adapter.cantera_simulation
+    _assert_facts(str(error.value), network, f'{network.reactor.T:.2f} K', 1, adapter.sa_atol)
+    assert network.steps == network.stands_since + 5000
+    assert 'more steps' in str(error.value)
+    assert adapter.get_sa_coefficients() == {'kinetics': [], 'thermo': [], 'time': []}
+
+
+def test_crawling_ignition_run_ends_with_an_error(tmp_path):
+    """The loop of the forward ignition-delay SA ends such a run too, here one whose ignition time is not known before."""
+    t3 = _make_t3(tmp_path, H2_MODEL, {'H2(1)': 0.67, 'O2(2)': 0.33}, idt_sa_method='forward')
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.reactor_idt_dict = {0: {0: {1: {1000: 0.378}}}}
+    made = list()
+    with mock.patch.object(ct, 'ReactorNet', side_effect=lambda reactors: made.append(CrawlingNetwork(reactors)) or made[-1]):
+        with pytest.raises(cantera_network.SolverStalledError) as error:
+            adapter.get_sa_coefficients()
+    (network,) = made
+    assert f'T = {network.reactor.T:.2f} K' in str(error.value) and 'more steps' in str(error.value)
+    assert network.steps == network.stands_since + 5000
+    assert adapter.idt_sa_dict == dict()
+
+
+def test_standing_ignition_run_ends_with_an_error(tmp_path):
+    """The loop of the forward ignition-delay SA ends such a run too."""
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1200, P=10, idt_sa_method='forward')
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.reactor_idt_dict = {0: {0: {10: {1200: 1e-3}}}}
+    made = list()
+    with mock.patch.object(ct, 'ReactorNet', side_effect=lambda reactors: made.append(StandingNetwork(reactors)) or made[-1]):
+        with pytest.raises(cantera_network.SolverStalledError) as error:
+            adapter.get_sa_coefficients()
+    _assert_facts(str(error.value), made[-1], '1200.00 K', 10, adapter.sa_atol)
+    assert made[-1].steps <= 600
+    assert adapter.idt_sa_dict == dict()
+
+
+def test_run_without_sensitivities_is_not_guarded(tmp_path):
+    """The loop without sensitivities has no guard: the stand-in ends it by itself."""
+    adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, H2_MIX))
+    with mock.patch.object(ct, 'ReactorNet', side_effect=StandingNetwork):
+        adapter.simulate()
+    assert adapter.cantera_simulation.steps >= 5000
+
+
+@pytest.mark.parametrize('model, mix, observable, method, T, P, time',
+                         [(H2_MODEL, H2_MIX, 'H', 'CanteraConstantTP', 1000, 1, 5),
+                          (H2_MODEL, H2_MIX, 'H', 'CanteraConstantHP', 1000, 1, 0.468156),  # It ignites at 0.468152 s.
+                          (NH3_MODEL, NH3_MIX, 'H', 'CanteraConstantTP', 1000, 1, 5),
+                          (CH4_MODEL, CH4_MIX, 'OH', 'CanteraConstantTP', 1200, 10, 0.05)])
+def test_moving_run_is_not_ended(tmp_path, model, mix, observable, method, T, P, time):
+    """A run that moves goes to its end, through its first steps and through an ignition."""
+    mix = {label.split('(')[0]: x for label, x in mix.items()}
+    _, adapter = _run_sa(tmp_path, model, mix, [observable], method=method, T=T, P=P, time=time)
+    assert adapter.all_data[0][0].data[-1] >= time * (1 - 1e-9)
+    if method == 'CanteraConstantHP':
+        assert adapter.all_data[0][1][0].data[-1] > T + 1000
+
+
+def test_moving_ignition_run_is_not_ended(tmp_path):
+    """The forward ignition-delay SA of methane at 1200 K goes through the ignition."""
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1200, P=10, idt_sa_method='forward', save_sa_yaml=False, max_idt=0.01)
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    assert len(adapter.get_sa_coefficients()['kinetics']['IDT'][0][0][10][1200]) == 10
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +897,7 @@ def _assert_no_steady_state(error, largest_mover):
 def test_jsr_that_does_not_settle_is_an_error(tmp_path, oscillating_model):
     """No results and no coefficients from a JSR that oscillates, also not from another condition of the run."""
     model, largest_mover = oscillating_model
-    t3 = _make_t3(tmp_path, model, OSCILLATING_MIX, ['X'], time=20)
+    t3 = _make_t3(tmp_path, model, OSCILLATING_MIX, ['X'], time=20, atol=1e-6)  # At 1e-12 the solver itself gives up here.
     adapter = _make_adapter(t3, ['X'], method='CanteraJSR')
     settles = [{'I': 1.0}, adapter.conditions[0].mol_frac]  # The first condition has nothing that reacts.
     adapter.generate_conditions([adapter.cantera_reactor_type], ([20], 's'), settles, ([1000], 'K'), ([1e5], 'Pa'))
