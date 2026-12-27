@@ -1071,6 +1071,49 @@ def test_profile_reactor_without_sensitivities_goes_from_end_to_end(tmp_path):
     np.testing.assert_array_equal(np.column_stack([species.data for species in adapter.all_data[0][1][2:]]), mole_fractions)
 
 
+class PassingNetwork:
+    """
+    A real ``ReactorNet`` that ends the last cell but one of a tube with one temperature as late as the step limit allows: it
+    goes to just before the planned end of this cell, and from there one whole step limit on.
+    """
+    cells = 5
+
+    def __init__(self, reactors):
+        self.__dict__.update(network=REAL_NETWORK(reactors), limits=list())
+
+    def __getattr__(self, name):
+        return getattr(self.network, name)
+
+    def __setattr__(self, name, value):
+        setattr(self.network, name, value)
+        if name == 'max_time_step':
+            self.limits.append(value)  # With one temperature, the limit is the time of the cell.
+
+    def step(self):
+        """One step of the solver, but in the last cell but one the two that are said above."""
+        if len(self.limits) < self.cells - 1:
+            return self.network.step()
+        before_the_end = sum(self.limits) - 1e-6 * self.limits[-1]
+        self.network.advance(before_the_end if self.network.time < before_the_end else self.network.time + self.limits[-1])
+        return self.network.time
+
+
+def test_profile_reactor_whose_solver_passed_the_end_of_the_tube(tmp_path):
+    """
+    The gas gets lighter along the tube, so the last cell is shorter than the step limit of the cell before. If the solver passed
+    the end of the tube with its last step there, the run ends where the solver stands, and does not go back in time.
+    """
+    with mock.patch.multiple(cantera_pfr_t_profile, N_CELLS=PassingNetwork.cells, temperature_profile=lambda z: 1400), \
+            mock.patch.object(ct, 'ReactorNet', PassingNetwork):
+        t3, adapter = _run_sa(tmp_path, NH3_MODEL, {'NH3': 1}, ['H'], method='CanteraPFRTProfile', T=1400, time=0.1)
+    times = np.array(t3.sa_dict['time'][0])
+    limits = adapter.cantera_simulation.limits
+    assert len(times) == 5 and times[-1] == times[-2] == pytest.approx(sum(limits) + limits[-1], rel=1e-5)
+    values = np.array(list(t3.sa_dict['kinetics'][0]['H(24)'].values()))
+    assert values.shape[1] == 5 and np.isfinite(values).all()
+    np.testing.assert_allclose(values[:, -1], values[:, -2], rtol=1e-12)
+
+
 # ---------------------------------------------------------------------------
 # The stirred reactor at its steady state
 # ---------------------------------------------------------------------------
