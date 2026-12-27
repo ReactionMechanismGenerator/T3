@@ -7,9 +7,11 @@ t3 tests test_arc_status module
 
 import os
 
+import pytest
+
 from arc.common import save_yaml_file
 
-from t3.utils.arc_status import read_arc_failure_causes
+from t3.utils.arc_status import read_arc_failure_causes, read_arc_thermo_marks
 
 
 def arc_status_entry(job_types: dict, errors: str = '') -> dict:
@@ -122,3 +124,90 @@ def test_readable_errors_beside_unreadable_job_types(tmp_path):
     save_yaml_file(path=path, content={'s1': {'job_types': ['opt'], 'errors': 'SCF failed'}})
     causes = read_arc_failure_causes(path=path, labels=['s1'])
     assert causes['s1'] == 'ARC errors: SCF failed'
+
+
+def arc_output_record(label: str, **fields) -> dict:
+    """Build one record of the ``species`` list of ARC's ``output/output.yml``, without a mark by default."""
+    return {'label': label, 'aec_method_mismatch': None, 'conformer_verified': True, 'conformer_verified_cause': None,
+            'conformer_change_pending': None, 'statmech_failure': None, **fields}
+
+
+def test_thermo_marks_missing_file(tmp_path):
+    """Test that a missing output file gives no mark and one line that names it"""
+    path = os.path.join(tmp_path, 'output.yml')
+    marks, thermo_failures, unread = read_arc_thermo_marks(path=path)
+    assert marks == dict() and thermo_failures == dict()
+    assert f'the file {path} was not found' in unread
+    assert '\n' not in unread
+
+
+@pytest.mark.parametrize('text, reason', [('species: [unclosed\n  :::\n', 'could not parse'),
+                                          ('- just\n- a list\n', 'has no list of species'),
+                                          ('', 'has no list of species'),
+                                          ('species: {s1: {}}\n', 'has no list of species')])
+def test_thermo_marks_unreadable_file(tmp_path, text, reason):
+    """Test that a file that is no YAML, or has another shape, gives no mark and one line"""
+    path = os.path.join(tmp_path, 'output.yml')
+    with open(path, 'w') as f:
+        f.write(text)
+    marks, thermo_failures, unread = read_arc_thermo_marks(path=path)
+    assert marks == dict() and thermo_failures == dict()
+    assert reason in unread
+    assert '\n' not in unread
+
+
+def test_thermo_marks_malformed_record(tmp_path):
+    """Test that a record that is no mapping, or has no label, is named and does not hide the other records"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'species': ['text', {'conformer_verified': False},
+                                                   arc_output_record('s1', conformer_change_pending=2)]})
+    marks, _, unread = read_arc_thermo_marks(path=path)
+    assert marks == {'s1': 'a lower conformer was found and never judged'}
+    assert '2 species record(s)' in unread
+
+
+@pytest.mark.parametrize('mismatch', [True, 'gfn2 / cbs-qb3', ['gfn2'], {'other': 'keys'}])
+def test_thermo_marks_mismatch_of_another_shape(tmp_path, mismatch):
+    """Test that a mismatch that is not null and has an unknown shape is still a mark, and names the value"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'species': [arc_output_record('s1', aec_method_mismatch=mismatch)]})
+    marks, _, unread = read_arc_thermo_marks(path=path)
+    assert marks == {'s1': f'the energy and the atom energies are of two methods: {mismatch!r}'}
+    assert unread is None
+
+
+def test_thermo_marks_only_the_missing_fields_are_named(tmp_path):
+    """Test that a missing field is named and is no mark, while a mark in a field that is there counts"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'species': [{'label': 's1', 'conformer_verified': False},
+                                                   {'label': 's2', 'conformer_verified': None}]})
+    marks, _, unread = read_arc_thermo_marks(path=path)
+    assert marks == {'s1': 'a lower conformer is known and was not reached'}
+    assert 'lack aec_method_mismatch, conformer_change_pending.' in unread
+
+
+@pytest.mark.parametrize('step, expected', [('thermo', {'s1': 'ARC computed no thermo: Arkane failed'}),
+                                            ('e0', dict()),
+                                            ('kinetics', dict())])
+def test_thermo_marks_failed_step(tmp_path, step, expected):
+    """Test that only a failure of the thermo step is a cause, and that it is no mark"""
+    path = os.path.join(tmp_path, 'output.yml')
+    failure = {'step': step, 'cause': 'Arkane\n failed'}
+    save_yaml_file(path=path, content={'species': [arc_output_record('s1', statmech_failure=failure)]})
+    assert read_arc_thermo_marks(path=path) == (dict(), expected, None)
+
+
+def test_thermo_marks_all_at_once(tmp_path):
+    """Test that several marks of one species give one text, and that fields without a mark give none"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'species': [
+        arc_output_record('s1', aec_method_mismatch={'sp_method': 'gfn2', 'aec_method': 'cbs-qb3'},
+                          conformer_verified=False, conformer_verified_cause='conformer 3 failed',
+                          conformer_change_pending=1),
+        arc_output_record('s2', conformer_verified=None, conformer_change_pending=0)]})
+    marks, thermo_failures, unread = read_arc_thermo_marks(path=path)
+    assert marks == {'s1': 'the energy and the atom energies are of two methods: gfn2 and cbs-qb3; '
+                           'a lower conformer is known and was not reached: conformer 3 failed; '
+                           'a lower conformer was found and never judged'}
+    assert thermo_failures == dict()
+    assert unread is None
