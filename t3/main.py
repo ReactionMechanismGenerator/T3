@@ -921,14 +921,16 @@ class T3:
     def restart(self) -> tuple[int, bool, bool]:
         """
         Restart T3 by looking for existing iteration folders.
-        Restarts ARC if it ran and did not terminate.
+        Restarts ARC if it ran and did not terminate. If T3 started this ARC run and ARC left no restart file, ARC is
+        started again from the input file that T3 saved, and a warning says that submitted jobs may run twice.
         Goes on at the RMG run of the next iteration if RMG and ARC of the latest one ended and the end marker
         says that the results of ARC were taken, so that these results get into a model.
         If the end marker is of an older T3, the results are first taken again, with the checks that were added
         since. If ARC's files do not allow that, a warning says why and what the older T3 stored is kept.
         Without an end marker that T3 can read, the results are taken if T3 left its start file, which says that it
         started this ARC run, or if the iteration queued P-dep transition states. If neither is there, a warning
-        says that the results are not taken up. A warning also says if ARC was started and left nothing to resume.
+        says that the results are not taken up. A warning also says if ARC was started and left neither a restart file
+        nor an input file, unless an end marker says that the results were taken once.
         Sets ``self.iteration`` to the latest existing iteration, also when the returned number is the next one.
 
         Returns:
@@ -983,8 +985,10 @@ class T3:
         # twice (see ARC_FINALIZATION_MARKER_VERSION). If ARC's files are gone or partial, nothing is
         # taken: the older T3 did take the results once, and T3 goes on as over a present marker.
         rmg_and_arc_ended = rmg_terminated and arc_began and arc_terminated
-        arc_results_taken = rmg_and_arc_ended and self.check_arc_finalization_complete()
-        older_marker = rmg_and_arc_ended and self.has_older_arc_finalization_marker()
+        has_present_marker = self.check_arc_finalization_complete()
+        has_older_marker = self.has_older_arc_finalization_marker()
+        arc_results_taken = rmg_and_arc_ended and has_present_marker
+        older_marker = rmg_and_arc_ended and has_older_marker
         retake_obstacle = self._find_obstacle_to_retaking_arc_results() if older_marker else None
         if retake_obstacle is not None:
             self.logger.warning(f"The results of ARC's run of iteration {i_max} could not be taken again: "
@@ -998,7 +1002,16 @@ class T3:
             self.logger.warning(f'ARC ended in {self.paths["ARC"]}, but T3 found no end marker that it can read and no '
                                 f'sign that a T3 of today started this run. The results of this ARC run are not taken '
                                 f'up. T3 may start ARC again in this folder, which writes over them.')
-        if run_arc and arc_was_started:
+        # T3 started ARC, and ARC left neither its end line nor a restart file. The species and reactions of that run are
+        # stored as pending, so nothing would queue them again: the input file is the only way back to them. A readable
+        # end marker says that the results were taken once and that ARC's files were removed since, so no work was lost.
+        arc_left_nothing = run_arc and arc_was_started and not has_present_marker and not has_older_marker
+        start_arc_again = arc_left_nothing and os.path.isfile(self.paths['ARC input'])
+        if start_arc_again:
+            self.logger.warning(f'ARC was started here and left no restart file: {self.paths["ARC"]}. T3 starts this '
+                                f'ARC run again from {self.paths["ARC input"]}. Jobs that were submitted before T3 '
+                                f'stopped may run a second time on the server.')
+        elif arc_left_nothing:
             self.logger.warning(f'ARC was started here and left no restart file: {self.paths["ARC"]}. Jobs of this '
                                 f'start may still be on the server. The species and reactions of this iteration are '
                                 f'not queued again.')
@@ -1007,6 +1020,8 @@ class T3:
             self.logger.info(f"RMG has not run for iteration {i_max}. Preparing to start RMG.")
         elif restart_rmg:
             self.logger.info(f"RMG did not terminate successfully for iteration {i_max}. Preparing to restart RMG.")
+        elif start_arc_again:
+            self.logger.info(f"ARC did not get to its restart file for iteration {i_max}. Preparing to start ARC again.")
         elif run_arc:
             self.logger.info(f"ARC has not run for iteration {i_max}. Preparing to start ARC.")
         elif restart_arc:
@@ -1019,13 +1034,14 @@ class T3:
                              f"Preparing to finalize.")
 
         text = 'restarting RMG' if restart_rmg else 'running RMG' if run_rmg \
-            else 'restarting ARC' if restart_arc else 'finalizing ARC' if finalize_arc \
+            else 'restarting ARC' if restart_arc else 'starting ARC again from its input file' if start_arc_again \
+            else 'finalizing ARC' if finalize_arc \
             else f'RMG and ARC ended and the results of ARC were taken, going on at the RMG run of ' \
                  f'iteration {i_max + 1}' if arc_results_taken else 'skipping RMG'
         self.logger.info(f"\nRestarting T3 from iteration {i_max}: {text}.")
 
-        if restart_arc:
-            i_max = self.handle_arc_restart(i_max)
+        if restart_arc or start_arc_again:
+            i_max = self.handle_arc_restart(i_max, self.paths['ARC restart' if restart_arc else 'ARC input'])
             run_rmg, restart_rmg = True, False
         elif finalize_arc:
             i_max = self.handle_arc_finalization_restart(i_max)
@@ -1336,18 +1352,19 @@ class T3:
         self.set_paths(iteration=i_max)
         return i_max
 
-    def handle_arc_restart(self, i_max: int) -> int:
+    def handle_arc_restart(self, i_max: int, input_file_path: str) -> int:
         """
-        Resume an interrupted ARC run from its restart file and advance to the next
-        iteration.
+        Resume an interrupted ARC run from its restart file, or start it again from its input file if ARC left no
+        restart file, and advance to the next iteration.
 
         Args:
             i_max (int): The current iteration number.
+            input_file_path (str): The path of ARC's restart file or of ARC's input file.
 
         Returns:
             int: The updated iteration number (``i_max + 1``).
         """
-        self.run_arc(input_file_path=self.paths['ARC restart'])
+        self.run_arc(input_file_path=input_file_path)
         self.process_arc_run()
         i_max += 1
         self.set_paths(iteration=i_max)
@@ -1376,10 +1393,12 @@ class T3:
         """
         Run ARC.
         Either ``input_file_path`` or ``arc_kwargs`` must be specified.
+        The states of the species and reactions are stored only after ARC was set up. If ARC's constructor raises, the
+        new ones are not stored as pending, and the next start of T3 asks for them again.
 
         Args:
-            input_file_path (Optional[str]): A path to an ARC input file.
-            arc_kwargs (Optional[dict]): ARC's arguments as a keyword argument dictionary.
+            input_file_path (Optional[str]): A path to an ARC input file or restart file, to take up an earlier run.
+            arc_kwargs (Optional[dict]): ARC's arguments as a keyword argument dictionary, for a new run.
                                          No need to remove the ``adapter`` key if present.
 
         Raises:
@@ -1396,9 +1415,11 @@ class T3:
 
         self.logger.info(f'\nRunning ARC (iteration {self.iteration})...')
 
-        # The start file of an earlier run goes first: T3 may stop at any step from here to ARC's execution, and
-        # this file must never stand beside results that the end marker no longer covers.
-        if os.path.isfile(self.paths['ARC start file']):
+        # At a new run, the start file of an earlier run goes first: T3 may stop at any step from here to ARC's
+        # execution, and this file must never stand beside results that the end marker no longer covers.
+        # When ARC starts from a file, the start file stays. restart() does this only if ARC's log has no end line, so
+        # there are no such results, and without the start file a constructor that raises here would lose the way back.
+        if input_file_path is None and os.path.isfile(self.paths['ARC start file']):
             os.remove(self.paths['ARC start file'])
 
         # A new ARC run invalidates any finalization marker left by an earlier run in this same
@@ -1408,8 +1429,6 @@ class T3:
 
         if input_file_path is not None:
             arc_kwargs = read_yaml_file(input_file_path)
-
-        self.dump_species_and_reactions()
 
         arc_kwargs = arc_kwargs.copy()
         if 'adapter' in arc_kwargs:
@@ -1433,11 +1452,14 @@ class T3:
 
         tic = datetime.datetime.now()
         arc = ARC(**arc_kwargs)
-        if not os.path.isfile(self.paths['ARC input']):
+        if input_file_path is None:
+            # Also over the input file of an earlier run in this folder: a restart may start ARC again from this file.
             save_yaml_file(path=self.paths['ARC input'], content=arc.as_dict())
 
-        # Not before the constructor of ARC, which moves the log of an earlier run away: if it raised, the start file
-        # would stand beside the end line of that earlier run, and a restart would take the old results for new ones.
+        # Neither of these two steps before the constructor of ARC. If it raised, the new species and reactions would be
+        # stored as pending, and T3 does not queue those again. And the constructor moves the log of an earlier run
+        # away: a start file beside the end line of that run would let a restart take the old results for new ones.
+        self.dump_species_and_reactions()
         self._write_marker(path=self.paths['ARC start file'], text='ARC started')
         try:
             arc.execute()

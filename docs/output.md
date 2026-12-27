@@ -85,4 +85,5 @@ If an ARC run ended while T3 was down, T3 takes up its results and goes on at th
 In a folder of an older T3, which has no `arc_started.marker`, T3 may not be able to tell whether the results were processed; it then does not take them up and logs a warning.
 Do not remove the two marker files from an iteration folder.
 
-If T3 stops while ARC is still being set up, before any job is submitted, there is no `arc_started.marker` and no warning about this start.
+If T3 stops while ARC is still being set up, before any job is submitted, there is no `arc_started.marker` and no warning about this start; T3 asks for the same species and reactions again at the next start.
+If T3 stops after it started ARC and before ARC wrote its *restart.yml*, the next start of T3 starts this ARC run again from *ARC/input.yml* and logs a warning: jobs that were submitted before T3 stopped may run a second time on the server.
