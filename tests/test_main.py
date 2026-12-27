@@ -375,6 +375,7 @@ def test_set_paths(minimal_project_directory):
         'PDep QM budget': os.path.join(iteration_directory, 't3_pdep_qm_budget.yml'),
         'PDep network assessments': os.path.join(iteration_directory, 't3_pdep_network_assessments.yml'),
         'ARC finalization marker': os.path.join(iteration_directory, 'arc_finalization_complete.marker'),
+        'ARC start file': os.path.join(iteration_directory, 'arc_started.marker'),
         'RMG': os.path.join(iteration_directory, 'RMG'),
         'RMG PDep': os.path.join(iteration_directory, 'RMG', 'pdep'),
         'RMG coll vio': os.path.join(iteration_directory, 'RMG', 'collision_rate_violators.log'),
@@ -3211,16 +3212,18 @@ def test_arc_verdict_failed_species_ends_the_loop(minimal_project_directory, mon
     assert (asked, rmg_runs) == (expected_asked, expected_rmg_runs)
 
 
-def test_arc_verdict_pending_species_asks_for_arc(minimal_project_directory, monkeypatch):
-    """A species that is still pending does ask for ARC."""
+def test_arc_verdict_pending_species_that_nothing_queues_does_not_ask_for_arc(minimal_project_directory, monkeypatch):
+    """A species that is pending from before and that nothing queues starts no ARC run, and T3 says so."""
     t3, rmg_runs = build_t3_for_loop(minimal_project_directory)
     t3.species = {0: make_ho2(T3Status.PENDING)}
     asked = stand_in_for_arc(t3, species={'s0_HO2': True})
-    error, _ = _execute(t3, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
     assert error is None
-    assert len(asked) == 1
-    assert [iteration for iteration, _ in rmg_runs] == [1, 2]
-    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert asked == []
+    assert [iteration for iteration, _ in rmg_runs] == [1]
+    assert t3.species[0].t3_status == T3Status.PENDING
+    warnings = [line for line in log.splitlines() if line.startswith('WARNING')]
+    assert len(warnings) == 1 and 'not queued again: s0_HO2.' in warnings[0]
 
 
 def execute_mixed_run(project_directory: str, monkeypatch) -> tuple[T3, str]:
@@ -3277,6 +3280,7 @@ def test_arc_verdict_end_block_at_an_early_end(minimal_project_directory, monkey
     t3.idt_refusal_summaries = {1: 'one point'}
     stand_in_for_arc(t3, species={})
     if end == 'time limit':
+        t3.rmg['model']['core_tolerance'] = [0.1, 0.01]  # with one, the loop would end before the time check
         t3.t3['options']['max_T3_walltime'] = '00:00:01:00'
         t3.t0 = datetime.datetime.now() - datetime.timedelta(hours=1)
     elif end == 'time limit in a step':
@@ -3528,6 +3532,37 @@ def test_restart_over_a_marker_of_an_older_t3(minimal_project_directory, monkeyp
                                     reactions=[label for label in (LEFT_OUT_RXN, KEPT_RXN) if label not in causes])
 
 
+def test_restart_over_a_version_3_marker_without_a_recorded_cause(minimal_project_directory, monkeypatch):
+    """What ARC left out of its libraries without a recorded cause is not refined either, and T3 says so."""
+    build_project_of_an_older_t3(minimal_project_directory, left_out=True,
+                                 marker='ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    t3, rmg_runs, asked = reopen_project(minimal_project_directory)
+    output_path = os.path.join(t3.paths['ARC'], 'output', 'output.yml')
+    arc_output = read_yaml_file(output_path)
+    for record in arc_output['species']:
+        record['statmech_failure'] = None
+    for record in arc_output['reactions']:
+        record['kinetics'] = {'n': 2.0}
+    save_yaml_file(path=output_path, content=arc_output)
+    assert LEFT_OUT_SPC not in read_thermo_library(t3.paths['ARC thermo lib'])
+    with open(os.path.join(t3.paths['ARC kinetics lib'], 'reactions.py')) as f:
+        assert [entry.label for entry in parse_rmg_library(f.read()).entries] == [KEPT_RXN]
+
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert {label: state for label, state in get_states(t3).items() if state != (T3Status.CONVERGED, None)} == \
+        {LEFT_OUT_SPC: (T3Status.SKIPPED, None), LEFT_OUT_RXN: (T3Status.SKIPPED, None)}
+    assert [line for line in log.splitlines() if line.startswith('WARNING') and ' is not refined: ' in line] == [
+        f'WARNING: The thermo of species {LEFT_OUT_SPC} is not refined: ARC left it out of its thermo library '
+        f'(cause unknown). RMG will use its own estimate.',
+        f'WARNING: The rate of reaction {LEFT_OUT_RXN} is not refined: ARC left it out of its kinetics library '
+        f'(cause unknown). RMG will use its own estimate.']
+    assert end_block(log) == ['Not refined (2); RMG uses its own estimate unless the cause says otherwise:',
+                              f'{LEFT_OUT_SPC} (status: Skipped, cause: cause unknown)',
+                              f'{LEFT_OUT_RXN} (status: Skipped, cause: cause unknown)']
+
+
 @pytest.mark.parametrize('marker', [
     pytest.param(b'ARC finalization completed (v99) at 2026-12-01T00:00:00\n', id='version 99'),
     pytest.param(b'ARC finalization completed (v2', id='cut short'),
@@ -3625,13 +3660,14 @@ def get_arc_output_path(t3: T3) -> str:
     return os.path.join(t3.paths['ARC'], 'output', 'output.yml')
 
 
-def build_project_with_a_marked_species(project_directory: str) -> dict[str, tuple]:
+def build_project_with_a_marked_species(project_directory: str, marked: str = MARKED_SPC) -> dict[str, tuple]:
     """
     Write the project of ``build_project_of_an_older_t3()`` as a T3 of version 3 left it if ARC marked the thermo of one
     species: this species is skipped without a cause, and its entry is in the project's library only.
 
     Args:
         project_directory (str): The per-test project directory.
+        marked (str): The label of the marked species.
 
     Returns:
         dict[str, tuple]: The stored states, see ``get_states()``.
@@ -3641,20 +3677,21 @@ def build_project_with_a_marked_species(project_directory: str) -> dict[str, tup
     t3.load_species_and_reactions()
     shutil.rmtree(os.path.join(project_directory, 'shared'))
     arc_output = read_yaml_file(get_arc_output_path(t3))
-    assert arc_output['species'][0]['label'] == MARKED_SPC
-    arc_output['species'][0].update(PENDING_CHANGE)
+    key = t3.get_species_key(label=marked)
+    assert arc_output['species'][key]['label'] == marked
+    arc_output['species'][key].update(PENDING_CHANGE)
     save_yaml_file(path=get_arc_output_path(t3), content=arc_output)
     t3.process_arc_run()
-    t3.species[0].status_cause = None
+    t3.species[key].status_cause = None
     t3.dump_species_and_reactions()
     with open(t3.paths['ARC finalization marker'], 'w') as f:
         f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
     states = get_states(t3)
     assert {label: state for label, state in states.items() if state != (T3Status.CONVERGED, None)} == \
-        {MARKED_SPC: (T3Status.SKIPPED, None)}
-    assert MARKED_SPC in read_thermo_library(t3.paths['T3 thermo lib'])
+        {marked: (T3Status.SKIPPED, None)}
+    assert marked in read_thermo_library(t3.paths['T3 thermo lib'])
     assert len(read_thermo_library(t3.paths['shared T3 thermo lib'])) == 5
-    assert MARKED_SPC not in read_thermo_library(t3.paths['shared T3 thermo lib'])
+    assert marked not in read_thermo_library(t3.paths['shared T3 thermo lib'])
     return states
 
 
@@ -3754,3 +3791,686 @@ def test_restart_twice_over_a_marker_of_an_older_t3(minimal_project_directory):
     assert len(libraries) == 6 and read_library_files(minimal_project_directory) == libraries
     second.set_paths(iteration=1)
     assert_each_entry_is_there_once(second, species=['s0_H', 's2_H2', 's3_CH3', 's4_OH', 's5_H2O'], reactions=[KEPT_RXN])
+
+
+ASKED_SPECIES = ['s0_OH', 's1_CH4', 's2_H2O', 's3_CH3']
+ASKED_RXN = 's0_OH + s1_CH4 <=> s2_H2O + s3_CH3'
+ALL_ASKED_CONVERGED = {label: (T3Status.CONVERGED, None) for label in ASKED_SPECIES + [ASKED_RXN]}
+NOT_TAKEN_UP_WARNING = 'and no sign that a T3 of today started this run'
+NO_RESTART_FILE_WARNING = 'ARC was started here and left no restart file'
+
+
+def build_t3_that_asks_for_arc(project_directory: str, iteration: int = 1) -> T3:
+    """Return a T3 object after the RMG run of an iteration. It asks ARC for four species and their reaction."""
+    t3, _ = _build_t3_with_rmg_folders(project_directory, {i: COMPLETED_RMG_RUN for i in range(1, iteration + 1)})
+    share_libraries(t3)
+    t3.iteration = iteration
+    t3.set_paths()
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='the most sensitive reaction for H')
+    for species in t3.species.values():
+        species.thermo_method = ThermoMethod.GAV
+    t3.dump_species_and_reactions()
+    assert get_states(t3) == {label: (T3Status.PENDING, None) for label in ASKED_SPECIES + [ASKED_RXN]}
+    return t3
+
+
+def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Exception | None = None,
+                      asked: list | None = None, **arc_run) -> list:
+    """
+    Put a class in the place of ARC that treats its log as ARC does: the constructor moves an old one away and
+    opens a new one, and ``execute()`` ends it. ``T3.run_arc()`` is not replaced.
+
+    Args:
+        t3 (T3): The T3 object that starts ARC.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        watch (Callable): Called with 'constructor' and with 'execute' as each of them begins.
+        constructor_error (Exception): Raised by the constructor before it touches the log.
+        asked (list): Filled with the labels of the species and of the reactions that each ARC run gets.
+        **arc_run: Arguments of ``write_arc_run()``. By default all that ARC is asked for is computed.
+
+    Returns:
+        list: Filled with the iteration and the project name of each ARC run.
+    """
+    runs = []
+
+    class ARCStandIn:
+        # T3 reads the names of these arguments, and removes any other key from its qm block.
+        def __init__(self, project=None, project_directory=None, species=None, reactions=None, job_types=None,
+                     level_of_theory=None):
+            if watch is not None:
+                watch('constructor')
+            if constructor_error is not None:
+                raise constructor_error
+            self.project = project
+            # Entries that are read from a file are dictionaries, also for ARC.
+            self.dicts = {'species': [spc if isinstance(spc, dict) else spc.as_dict() for spc in species or []],
+                          'reactions': [rxn if isinstance(rxn, dict) else rxn.as_dict() for rxn in reactions or []]}
+            self.species = [spc['label'] for spc in self.dicts['species']]
+            self.reactions = [rxn['label'] for rxn in self.dicts['reactions']]
+            if os.path.isfile(t3.paths['ARC log']):
+                os.replace(t3.paths['ARC log'], f'{t3.paths["ARC log"]}.old')
+            with open(t3.paths['ARC log'], 'w') as f:
+                f.write('ARC execution initiated on Sat Nov  7 09:00:00 2026\n')
+
+        def as_dict(self):
+            return {'project': self.project, **self.dicts}
+
+        def execute(self):
+            if watch is not None:
+                watch('execute')
+            runs.append((t3.iteration, self.project))
+            if asked is not None:
+                asked.append((self.species, self.reactions))
+            write_arc_run(t3, **{'species': {label: True for label in self.species},
+                                 'reactions': {label: True for label in self.reactions},
+                                 'rates': self.reactions or None, **arc_run})
+
+    monkeypatch.setattr(t3_main, 'ARC', ARCStandIn)
+    return runs
+
+
+def start_t3_again(project_directory: str, monkeypatch, max_iterations: int = 4, **arc_run) -> tuple[T3, list, list]:
+    """Return a new T3 object on the folder of a T3 that died, and the lists of its RMG runs and of its ARC runs."""
+    t3, rmg_runs = build_t3_for_loop(project_directory, max_iterations=max_iterations)
+    share_libraries(t3)
+    return t3, rmg_runs, replace_arc_class(t3, monkeypatch, **arc_run)
+
+
+def write_ended_arc_run(t3: T3):
+    """Leave the files of an ARC run that ended and computed all that ``t3`` asks for."""
+    write_arc_run(t3, species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True}, rates=[ASKED_RXN])
+
+
+def write_interrupted_arc_log(t3: T3):
+    """Leave the log of an ARC run that did not end."""
+    os.makedirs(t3.paths['ARC'])
+    with open(t3.paths['ARC log'], 'w') as f:
+        f.write('ARC execution initiated on Sat Nov  7 09:00:00 2026\n')
+
+
+def write_start_file(project_directory: str):
+    """Leave the file that says that a T3 of today started the ARC run of iteration 1."""
+    with open(os.path.join(project_directory, 'iteration_1', 'arc_started.marker'), 'w') as f:
+        f.write('ARC started at 2026-12-01T00:00:00\n')
+
+
+def warnings_and_errors(log: str) -> list[str]:
+    """Return the warnings and the errors of a log."""
+    return [line for line in log.splitlines() if line.startswith(('WARNING', 'ERROR'))]
+
+
+def assert_arc_results_are_not_taken_up(project_directory: str, monkeypatch, iteration: int = 1):
+    """Check that a restart does not process the ended ARC run of the latest iteration, and says so once."""
+    t3, _, _ = start_t3_again(project_directory, monkeypatch)
+    t3.process_arc_run = mock.Mock()
+    assert t3.restart() == (iteration, False, False)
+    t3.process_arc_run.assert_not_called()
+    warnings = warnings_and_errors(read_t3_log(t3))
+    assert len(warnings) == 1
+    assert NOT_TAKEN_UP_WARNING in warnings[0]
+    assert os.path.join(project_directory, f'iteration_{iteration}', 'ARC') in warnings[0]
+    assert 'T3 may start ARC again in this folder, which writes over them' in warnings[0]
+
+
+@pytest.mark.parametrize('max_iterations', [4, 1])
+def test_arc_start_file_t3_dies_after_arc_ended(minimal_project_directory, monkeypatch, max_iterations):
+    """T3 dies after ARC ended and before it processed the run: a restart takes the results and starts no ARC run."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    first_runs = replace_arc_class(first, monkeypatch)
+    first.run_arc(arc_kwargs=first.qm)
+    assert len(first_runs) == 1
+    with open(first.paths['ARC info'], 'rb') as f:
+        arc_info = f.read()
+
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, max_iterations=max_iterations)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert (rmg_runs, arc_runs) == ([(2, False)], [])
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert warnings_and_errors(log) == []
+    assert end_block(log) == ['All 4 species and 1 reactions that T3 asked for were refined.']
+    with open(first.paths['ARC info'], 'rb') as f:
+        assert f.read() == arc_info
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+
+
+def test_arc_start_file_t3_dies_after_arc_failed_on_a_species(minimal_project_directory, monkeypatch):
+    """An ARC run in which a species failed ended normally too, and is taken up with its cause."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    replace_arc_class(first, monkeypatch, species={label: label != 's1_CH4' for label in ASKED_SPECIES},
+                      errors={'s1_CH4': 'SCF failed'})
+    first.run_arc(arc_kwargs=first.qm)
+
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert (rmg_runs, arc_runs) == ([(2, False)], [])
+    assert get_states(t3) == {**ALL_ASKED_CONVERGED, 's1_CH4': (T3Status.FAILED, 'ARC errors: SCF failed')}
+    assert 'The following species did not converge in iteration 1:\n1: s1_CH4 ' in log
+
+
+def test_arc_start_file_t3_dies_after_the_library_step(minimal_project_directory, monkeypatch):
+    """T3 dies after it wrote to the libraries and before it stored the states: a restart adds no entry again."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    replace_arc_class(first, monkeypatch)
+    first.run_arc(arc_kwargs=first.qm)
+    first.dump_species_and_reactions = mock.Mock(side_effect=OSError('No space left on device'))
+    with pytest.raises(OSError, match='No space left on device'):
+        first.process_arc_run()
+    assert_each_entry_is_there_once(first, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    assert t3.restart() == (2, True, False)
+    assert arc_runs == []
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+
+
+def test_arc_start_file_is_of_the_run_that_executes(minimal_project_directory, monkeypatch):
+    """Both files of an earlier run are gone before ARC is set up, and the new start file is there before ARC executes."""
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_start_file(minimal_project_directory)
+    folder = os.path.join(minimal_project_directory, 'iteration_1')
+    with open(os.path.join(folder, 'arc_finalization_complete.marker'), 'w') as f:
+        f.write(f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    seen = {}
+
+    def watch(step: str):
+        seen[step] = [name for name in sorted(os.listdir(folder)) if name.endswith('.marker')]
+
+    replace_arc_class(t3, monkeypatch, watch=watch)
+    t3.run_arc(arc_kwargs=t3.qm)
+    assert seen == {'constructor': [], 'execute': ['arc_started.marker']}
+
+
+def test_arc_start_file_arc_breaks_in_its_constructor(minimal_project_directory, monkeypatch):
+    """The end line of an earlier ARC run is not taken for that of a run that broke before ARC opened its log."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(first)
+    replace_arc_class(first, monkeypatch, constructor_error=ValueError('a wrong setting'))
+    with pytest.raises(ValueError, match='a wrong setting'):
+        first.run_arc(arc_kwargs=first.qm)
+    assert_arc_results_are_not_taken_up(minimal_project_directory, monkeypatch)
+
+
+def test_arc_start_file_absent_in_an_old_folder(minimal_project_directory, monkeypatch):
+    """An ended ARC run without any file of T3 may be of an older T3: it is not taken up, and T3 says so."""
+    write_ended_arc_run(build_t3_that_asks_for_arc(minimal_project_directory))
+    assert_arc_results_are_not_taken_up(minimal_project_directory, monkeypatch)
+
+
+def test_arc_start_file_of_an_earlier_iteration(minimal_project_directory, monkeypatch):
+    """The files of iteration 1 say nothing about the ARC run of iteration 2."""
+    write_ended_arc_run(build_t3_that_asks_for_arc(minimal_project_directory, iteration=2))
+    write_start_file(minimal_project_directory)
+    with open(os.path.join(minimal_project_directory, 'iteration_1', 'arc_finalization_complete.marker'), 'w') as f:
+        f.write(f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    assert_arc_results_are_not_taken_up(minimal_project_directory, monkeypatch, iteration=2)
+
+
+def test_arc_start_file_of_an_interrupted_arc_run(minimal_project_directory, monkeypatch):
+    """An ARC run that did not end is resumed from its restart file, as without a start file."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    write_start_file(minimal_project_directory)
+    save_yaml_file(path=first.paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                     species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True},
+                                     rates=[ASKED_RXN])
+    assert t3.restart() == (2, True, False)
+    assert arc_runs == [(1, 'named_in_the_restart_file')]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert warnings_and_errors(read_t3_log(t3)) == []
+
+
+def test_arc_start_file_without_a_restart_file_of_arc(minimal_project_directory, monkeypatch):
+    """ARC was started and left nothing to resume from: T3 says so, and that jobs may still be on the server."""
+    write_interrupted_arc_log(build_t3_that_asks_for_arc(minimal_project_directory))
+    write_start_file(minimal_project_directory)
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    assert t3.restart() == (1, False, False)
+    warnings = warnings_and_errors(read_t3_log(t3))
+    assert len(warnings) == 1
+    assert NO_RESTART_FILE_WARNING in warnings[0]
+    assert os.path.join(minimal_project_directory, 'iteration_1', 'ARC') in warnings[0]
+    assert 'Jobs of this start may still be on the server' in warnings[0]
+
+
+def test_arc_start_file_beside_a_valid_end_marker(minimal_project_directory, monkeypatch):
+    """The end marker says that the results were taken, and a start file does not change that."""
+    write_ended_arc_run(build_t3_that_asks_for_arc(minimal_project_directory))
+    write_start_file(minimal_project_directory)
+    with open(os.path.join(minimal_project_directory, 'iteration_1', 'arc_finalization_complete.marker'), 'w') as f:
+        f.write(f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.process_arc_run = mock.Mock()
+    assert t3.restart() == (2, True, False)
+    t3.process_arc_run.assert_not_called()
+    assert warnings_and_errors(read_t3_log(t3)) == []
+
+
+@pytest.mark.parametrize('marker', [pytest.param('', id='empty'),
+                                    pytest.param('ARC finalization completed (v99) at 2026-12-01T00:00:00\n',
+                                                 id='version 99')])
+def test_arc_start_file_beside_an_end_marker_that_says_nothing(minimal_project_directory, monkeypatch, marker):
+    """The start file is enough if the end marker cannot be read or is of a newer T3."""
+    write_ended_arc_run(build_t3_that_asks_for_arc(minimal_project_directory))
+    write_start_file(minimal_project_directory)
+    with open(os.path.join(minimal_project_directory, 'iteration_1', 'arc_finalization_complete.marker'), 'w') as f:
+        f.write(marker)
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    assert t3.restart() == (2, True, False)
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+
+
+def test_arc_start_file_beside_an_older_end_marker_without_the_info_file(minimal_project_directory, monkeypatch):
+    """The older T3 did take the results once: with a file of ARC gone, a start file does not let T3 take them again."""
+    build_project_of_an_older_t3(minimal_project_directory, left_out=True,
+                                 marker='ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    write_start_file(minimal_project_directory)
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    os.remove(t3.paths['ARC info'])
+    libraries = read_library_files(minimal_project_directory)
+    t3.process_arc_run = mock.Mock()
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    t3.process_arc_run.assert_not_called()
+    assert (rmg_runs, arc_runs) == ([(2, False)], [])
+    assert set(get_states(t3).values()) == {(T3Status.CONVERGED, None)}
+    assert len(libraries) == 6 and read_library_files(minimal_project_directory) == libraries
+    warnings = warnings_and_errors(log)
+    assert len(warnings) == 1
+    assert 'could not be taken again' in warnings[0] and 'T3_minimal_example_info.yml' in warnings[0]
+
+
+ALL_ASKED = (ASKED_SPECIES, [ASKED_RXN])
+
+
+def die_as_arc_executes(step: str):
+    """Let T3 die after it started ARC and before ARC wrote a file to resume from."""
+    if step == 'execute':
+        raise KeyboardInterrupt()
+
+
+def leave_arc_started(project_directory: str, monkeypatch):
+    """Leave the folder of a T3 that asked ARC for four species and a reaction, and died right after it started ARC."""
+    t3 = build_t3_that_asks_for_arc(project_directory)
+    # Only run_arc() is to store the states here.
+    for name in ('species.yml', 'reactions.yml'):
+        os.remove(os.path.join(project_directory, name))
+    replace_arc_class(t3, monkeypatch, watch=die_as_arc_executes)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(arc_kwargs=t3.qm)
+    assert os.path.isfile(t3.paths['ARC start file']) and not os.path.isfile(t3.paths['ARC restart'])
+
+
+def write_arc_input(t3: T3, project: str = 'named_in_the_input_file'):
+    """Leave the input file of an ARC run with all that ``t3`` asks for."""
+    save_yaml_file(path=t3.paths['ARC input'],
+                   content={'project': project, 'species': [spc.as_dict() for spc in t3.qm['species']],
+                            'reactions': [rxn.as_dict() for rxn in t3.qm['reactions']]})
+
+
+def assert_arc_gets_the_same_work_again(project_directory: str, monkeypatch):
+    """Check that a new T3 starts ARC once more with all that was asked for, and that the results get into a model."""
+    asked = []
+    t3, rmg_runs, arc_runs = start_t3_again(project_directory, monkeypatch, asked=asked)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert ([iteration for iteration, _ in arc_runs], asked) == ([1], [ALL_ASKED])
+    assert rmg_runs == [(2, False)]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+    warnings = warnings_and_errors(log)
+    assert len(warnings) == 1
+    arc_folder = os.path.join(project_directory, 'iteration_1', 'ARC')
+    assert f'{NO_RESTART_FILE_WARNING}: {arc_folder}.' in warnings[0]
+    assert os.path.join(arc_folder, 'input.yml') in warnings[0]
+    assert re.search('[Jj]obs .* may run a second time', warnings[0])
+    assert 'ARC has not run for iteration' not in log and 'skipping RMG' not in log
+
+
+def test_arc_again_after_t3_died_as_arc_executed(minimal_project_directory, monkeypatch):
+    """T3 dies after it started ARC, and ARC left no restart file: the next T3 starts ARC again from its input file."""
+    leave_arc_started(minimal_project_directory, monkeypatch)
+    assert_arc_gets_the_same_work_again(minimal_project_directory, monkeypatch)
+
+
+def test_arc_again_after_the_second_start_broke_too(minimal_project_directory, monkeypatch):
+    """A constructor of ARC that raises at the start from the input file does not lose the way back."""
+    leave_arc_started(minimal_project_directory, monkeypatch)
+    second, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                         constructor_error=ValueError('a wrong setting'))
+    error, _ = _execute(second, monkeypatch)
+    assert isinstance(error, ValueError) and arc_runs == []
+    assert_arc_gets_the_same_work_again(minimal_project_directory, monkeypatch)
+
+
+def test_arc_again_input_file_is_of_the_newest_run(minimal_project_directory, monkeypatch):
+    """A second ARC run in one folder does not keep the input file of the first."""
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    asked = []
+    replace_arc_class(t3, monkeypatch, asked=asked)
+    t3.run_arc(arc_kwargs={**t3.qm, 'species': t3.qm['species'][:1], 'reactions': []})
+    t3.run_arc(arc_kwargs=t3.qm)
+    assert asked == [(ASKED_SPECIES[:1], []), ALL_ASKED]
+    content = read_yaml_file(t3.paths['ARC input'])
+    assert tuple([entry['label'] for entry in content[kind]] for kind in ('species', 'reactions')) == ALL_ASKED
+
+
+def test_arc_again_prefers_the_restart_file(minimal_project_directory, monkeypatch):
+    """ARC is resumed from its restart file if there is one, also with a start file and an input file."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    write_start_file(minimal_project_directory)
+    write_arc_input(first)
+    save_yaml_file(path=first.paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+    with open(first.paths['ARC input'], 'rb') as f:
+        arc_input = f.read()
+
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                     species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True},
+                                     rates=[ASKED_RXN])
+    assert t3.restart() == (2, True, False)
+    assert arc_runs == [(1, 'named_in_the_restart_file')]
+    assert warnings_and_errors(read_t3_log(t3)) == []
+    with open(first.paths['ARC input'], 'rb') as f:
+        assert f.read() == arc_input
+
+
+@pytest.mark.parametrize('marker', [pytest.param(None, id='present version'), OLDER_MARKERS[-1]])
+def test_arc_again_not_over_an_end_marker(minimal_project_directory, monkeypatch, marker):
+    """An end marker says that the results were taken once: with ARC's log gone, ARC is not started again."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(first.paths['ARC'])
+    write_arc_input(first)
+    write_start_file(minimal_project_directory)
+    with open(first.paths['ARC finalization marker'], 'w') as f:
+        f.write(marker or f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.run_arc = mock.Mock()
+    assert t3.restart() == (2, True, False)
+    t3.run_arc.assert_not_called()
+    log = read_t3_log(t3)
+    assert NO_RESTART_FILE_WARNING not in log
+    assert 'ARC has not run for iteration' not in log
+
+
+def test_arc_again_not_without_a_start_file(minimal_project_directory, monkeypatch):
+    """Without a start file nothing says that the input file is of the ARC run that did not end."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    write_arc_input(first)
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.run_arc = mock.Mock()
+    assert t3.restart() == (1, False, False)
+    t3.run_arc.assert_not_called()
+    assert warnings_and_errors(read_t3_log(t3)) == []
+
+
+def test_arc_again_after_a_corrected_setting(minimal_project_directory, monkeypatch):
+    """Species that ARC could not be set up for are asked for again at the next start of T3."""
+    first, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                               constructor_error=ValueError('a wrong setting'))
+    first.t3['options']['all_core_species'] = True
+    error, _ = _execute(first, monkeypatch)
+    assert isinstance(error, ValueError) and str(error) == 'a wrong setting'
+    assert (rmg_runs, arc_runs) == ([(1, False)], [])
+
+    asked = []
+    second, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, asked=asked)
+    second.t3['options']['all_core_species'] = True
+    error, log = _execute(second, monkeypatch)
+    assert error is None
+    assert ([iteration for iteration, _ in arc_runs], asked) == ([1], [(['s0_HO2', 's1_H2O2'], [])])
+    assert rmg_runs == [(2, False)]
+    assert get_states(second) == {label: (T3Status.CONVERGED, None) for label in ('s0_HO2', 's1_H2O2')}
+    assert warnings_and_errors(log) == []
+
+
+NOT_QUEUED_AGAIN_WARNING = 'were asked for before, were not computed, and are not queued again'
+
+
+def test_no_empty_arc_run_over_an_ended_one(minimal_project_directory, monkeypatch):
+    """Pending entries that nothing queues start no ARC run, which would write over the ended one of an older T3."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(first)
+
+    def read_arc_folder() -> dict[str, bytes]:
+        content = dict()
+        for folder, _, names in os.walk(first.paths['ARC']):
+            for name in names:
+                with open(os.path.join(folder, name), 'rb') as f:
+                    content[os.path.join(folder, name)] = f.read()
+        return content
+
+    arc_files = read_arc_folder()
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert (rmg_runs, arc_runs) == ([], [])
+    assert len(arc_files) > 4 and read_arc_folder() == arc_files
+    warnings = [line for line in warnings_and_errors(log) if NOT_QUEUED_AGAIN_WARNING in line]
+    assert len(warnings) == 1
+    assert all(label in warnings[0] for label in ASKED_SPECIES + [f', {ASKED_RXN}'])
+    assert end_block(log) == ['Not refined (5); RMG uses its own estimate unless the cause says otherwise:'] \
+        + [f'{label} (status: Pending, cause: not computed before T3 ended)' for label in ASKED_SPECIES + [ASKED_RXN]]
+
+
+def test_no_empty_arc_run_for_a_species_that_arc_left_out(minimal_project_directory, monkeypatch):
+    """A species that ARC says nothing about starts no further ARC run, and is named once in all iterations."""
+    t3, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, species={'s0_HO2': True})
+    t3.t3['options']['all_core_species'] = True
+    t3.rmg['model']['core_tolerance'] = [0.1, 0.05, 0.01]
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert [iteration for iteration, _ in arc_runs] == [1]
+    assert get_states(t3) == {'s0_HO2': (T3Status.CONVERGED, None), 's1_H2O2': (T3Status.PENDING, None)}
+    warnings = warnings_and_errors(log)
+    assert len(warnings) == 1
+    assert NOT_QUEUED_AGAIN_WARNING in warnings[0] and 's1_H2O2' in warnings[0] and 's0_HO2' not in warnings[0]
+    assert rmg_runs == [(1, False), (2, False), (3, False)]
+
+
+@pytest.mark.parametrize('final_run_done', [False, True])
+def test_no_empty_arc_run_but_a_full_one_without_stored_states(minimal_project_directory, monkeypatch, final_run_done):
+    """
+    What the documentation says a user can do for pending entries: without the two files of the stored states, T3 asks
+    for all that it selects from the latest model. After the final RMG run it also takes one more iteration.
+    """
+    def start(max_iterations: int, **arc_run) -> tuple[T3, list, list]:
+        t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch, max_iterations=max_iterations)
+        asked = []
+        arc_runs = replace_arc_class(t3, monkeypatch, asked=asked, **arc_run)
+        # The SA selects one reaction. Its species are asked for with it.
+        t3.rmg['species'][0]['SA_observable'] = True
+        t3.species_requires_refinement = mock.Mock(return_value=False)
+        t3.determine_species_based_on_sa = list
+        t3.determine_reactions_based_on_sa = lambda: [t3.add_reaction(make_reaction(REFINED_RXN), reasons='SA')]
+        error, _ = _execute(t3, monkeypatch)
+        assert error is None
+        return t3, [iteration for iteration, _ in arc_runs], asked
+
+    limit = 1 if final_run_done else 4
+    t3, arc_runs, _ = start(limit, species={label: label != 's1_CH4' for label in ASKED_SPECIES[:3]}, reactions={},
+                            rates=None)
+    assert arc_runs == [1]
+    states = {label: status for label, (status, _) in get_states(t3).items()}
+    assert states == {'s0_OH': T3Status.CONVERGED, 's1_CH4': T3Status.FAILED, 's2_H2O': T3Status.CONVERGED,
+                      's3_CH3': T3Status.PENDING, ASKED_RXN: T3Status.PENDING}
+    assert start(limit)[1] == []
+
+    for name in ('species.yml', 'reactions.yml'):
+        os.remove(os.path.join(minimal_project_directory, name))
+    if final_run_done:
+        assert start(limit)[1] == []
+    t3, arc_runs, asked = start(2 if final_run_done else limit)
+    assert (arc_runs, asked) == ([2], [ALL_ASKED])
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+LAST_SPC = 's5_H2O'
+
+
+def cut_info_file_before_its_last_species(t3: T3):
+    """Cut ARC's info file exactly between two entries: it still reads, and does not name its last species."""
+    labels = [record['label'] for record in read_yaml_file(t3.paths['ARC info'])['species']]
+    cut_file(t3.paths['ARC info'], before='- ')
+    assert labels[-1] == LAST_SPC
+    assert [record['label'] for record in read_yaml_file(t3.paths['ARC info'])['species']] == labels[:-1]
+
+
+def execute_without_files_of_arc(project_directory: str, monkeypatch, lose) -> tuple[int, str]:
+    """
+    Execute T3 on a project of which files of ARC were lost, and check what holds for each loss: no library and no
+    status changes, ARC is not started, and T3 goes on at the RMG run of iteration 2.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        lose (Callable): Removes or cuts files of ARC. It is called with a T3 object.
+
+    Returns:
+        tuple[int, str]: How many times T3 took the results of ARC, and the text of ``t3.log``.
+    """
+    stored, _, _ = reopen_project(project_directory)
+    stored.load_species_and_reactions()
+    states, libraries = get_states(stored), read_library_files(project_directory)
+    t3, rmg_runs, arc_runs = reopen_project(project_directory)
+    lose(t3)
+    t3.process_arc_run = mock.Mock(side_effect=t3.process_arc_run)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert len(libraries) == 6 and read_library_files(project_directory) == libraries
+    assert (rmg_runs, arc_runs) == ([(2, False)], [])
+    taken, new_states = t3.process_arc_run.call_count, get_states(t3)
+    if taken:
+        # A cause that the older T3 did not record may be filled in.
+        states, new_states = ({label: status for label, (status, _) in both.items()} for both in (states, new_states))
+    assert len(states) == 8 and new_states == states
+    return taken, log
+
+
+def test_lost_files_of_arc_info_of_a_marked_species_and_its_mark(minimal_project_directory, monkeypatch):
+    """Two damaged files hide a species that ARC marked. Its entry does not get into the shared library."""
+    build_project_with_a_marked_species(minimal_project_directory, marked=LAST_SPC)
+    output_paths = []
+
+    def lose(t3: T3):
+        cut_info_file_before_its_last_species(t3)
+        output_paths.append(get_arc_output_path(t3))
+        os.remove(output_paths[0])
+
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
+    assert taken == 0
+    warnings = warnings_and_errors(log)
+    assert len(warnings) == 1
+    assert all(text in warnings[0] for text in ('could not be taken again', output_paths[0], LAST_SPC))
+
+
+def test_lost_files_of_arc_info_of_a_marked_species(minimal_project_directory, monkeypatch):
+    """The mark in ARC's output is enough to keep the entry of a species out that the cut info file does not name."""
+    build_project_with_a_marked_species(minimal_project_directory, marked=LAST_SPC)
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, cut_info_file_before_its_last_species)
+    assert taken == 1
+    assert 'could not be taken again' not in log
+
+
+def test_lost_files_of_arc_info_of_a_species_without_thermo(minimal_project_directory, monkeypatch):
+    """A species that was skipped since ARC computed no thermo has no entry that could be shared: it is no obstacle."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    share_libraries(t3)
+    for label in ('H + CH4 <=> H2 + CH3', REFINED_RXN):
+        t3.add_reaction(make_reaction(label), reasons='(i 1) the most sensitive reaction for H')
+    for species in t3.species.values():
+        species.thermo_method = ThermoMethod.GAV
+    write_arc_run(t3, species={species.qm_label: True for species in t3.species.values()},
+                  reactions={LEFT_OUT_RXN: True, KEPT_RXN: True}, rates=[LEFT_OUT_RXN, KEPT_RXN],
+                  thermo_failures={LAST_SPC: NO_THERMO})
+    t3.process_arc_run()
+    t3.species[t3.get_species_key(label=LAST_SPC)].status_cause = None
+    t3.dump_species_and_reactions()
+    with open(t3.paths['ARC finalization marker'], 'w') as f:
+        f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    assert {label: state for label, state in get_states(t3).items() if state != (T3Status.CONVERGED, None)} == \
+        {LAST_SPC: (T3Status.SKIPPED, None)}
+    assert LAST_SPC not in read_thermo_library(t3.paths['ARC thermo lib'])
+
+    def lose(t3: T3):
+        cut_info_file_before_its_last_species(t3)
+        os.remove(get_arc_output_path(t3))
+
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
+    assert taken == 1
+    assert 'could not be taken again' not in log
+
+
+def remove_arc_log_and_leave_a_restart_file(t3: T3):
+    """Remove ARC's log. The restart file of the ended run is still there."""
+    os.remove(t3.paths['ARC log'])
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+
+
+@pytest.mark.parametrize('lose, whole_but_the_log', [
+    pytest.param(lambda t3: shutil.rmtree(t3.paths['ARC']), False, id='ARC folder'),
+    pytest.param(lambda t3: os.remove(t3.paths['ARC log']), True, id='log'),
+    pytest.param(remove_arc_log_and_leave_a_restart_file, True, id='log but not restart.yml'),
+])
+@pytest.mark.parametrize('marker', [pytest.param(None, id='present version'), *OLDER_MARKERS[1:]])
+def test_lost_files_of_arc_log(minimal_project_directory, monkeypatch, marker, lose, whole_but_the_log):
+    """An end marker proves that ARC ended: with ARC's log gone, T3 goes on as over an ended ARC run."""
+    if marker == VERSION_2_MARKER:
+        build_project_of_an_older_t3(minimal_project_directory, marker=marker, left_out=False)
+    else:
+        build_project_with_a_marked_species(minimal_project_directory)
+    with open(os.path.join(minimal_project_directory, 'iteration_1', 'arc_finalization_complete.marker'), 'w') as f:
+        f.write(marker or f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    taken, log = execute_without_files_of_arc(minimal_project_directory, monkeypatch, lose)
+    assert taken == (1 if marker and whole_but_the_log else 0)
+    assert log.count('could not be taken again') == (1 if marker and not whole_but_the_log else 0)
+
+
+def test_lost_files_of_arc_log_beside_an_empty_end_marker(minimal_project_directory, monkeypatch):
+    """An empty end marker proves nothing: ARC is started again from its input file."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(first.paths['ARC'])
+    write_arc_input(first)
+    write_start_file(minimal_project_directory)
+    with open(first.paths['ARC finalization marker'], 'w'):
+        pass
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
+    assert t3.restart() == (2, True, False)
+    t3.run_arc.assert_called_once_with(input_file_path=first.paths['ARC input'])
+
+
+def test_lost_files_of_arc_but_not_the_log_of_an_interrupted_run(minimal_project_directory, monkeypatch):
+    """A log that is there is believed, also beside an end marker: ARC is resumed from its restart file."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    save_yaml_file(path=first.paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+    with open(first.paths['ARC finalization marker'], 'w') as f:
+        f.write(f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                     species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True},
+                                     rates=[ASKED_RXN])
+    assert t3.restart() == (2, True, False)
+    assert arc_runs == [(1, 'named_in_the_restart_file')]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+@pytest.mark.parametrize('marker', [pytest.param(None, id='present version'), OLDER_MARKERS[2]])
+def test_lost_files_of_arc_part_of_the_log(minimal_project_directory, monkeypatch, marker):
+    """A log without its end line, beside an end marker and with no restart file: ARC is not started again from its input."""
+    first = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_interrupted_arc_log(first)
+    write_arc_input(first)
+    write_start_file(minimal_project_directory)
+    with open(first.paths['ARC finalization marker'], 'w') as f:
+        f.write(marker or f'{t3_main.ARC_FINALIZATION_MARKER_TEXT} at 2026-12-01T00:00:00\n')
+    t3, _, _ = start_t3_again(minimal_project_directory, monkeypatch)
+    t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
+    assert t3.restart() == (1, False, False)
+    t3.run_arc.assert_not_called()
