@@ -24,7 +24,7 @@ from t3.schema import RMGSpecies, T3Sensitivity
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.factory import simulate_factory
 from t3.utils import cantera_network
-from t3.utils.cantera_network import NoSteadyStateError, step_within
+from t3.utils.cantera_network import NoSteadyStateError, load_model, step_within
 from t3.utils.flux import run_jsr
 from tests.common import run_minimal
 
@@ -918,7 +918,7 @@ def test_last_coefficients_are_those_of_the_requested_time(tmp_path, model, mix,
     last = np.array([t3.sa_dict['kinetics'][0][name][j + 1][-1] for j in range(adapter.num_ct_reactions)])
     leading = np.flatnonzero(np.abs(last) > 0.01)
     assert len(leading) >= 5
-    gas = ct.Solution(t3.paths['cantera annotated'])
+    gas = load_model(t3.paths['cantera annotated'])  # With joined thermo, which moves the NH3 mole fractions by up to 1.4e-4.
     expected = _rate_differences(gas, lambda: _own_batch(gas, mix, 1000, 1, [5])[0], leading)[:, gas.species_index(name)]
     np.testing.assert_allclose(last[leading], expected, rtol=0.01, atol=1e-4)
     np.testing.assert_allclose(_mole_fractions(adapter), _own_batch(gas, mix, 1000, 1, [5])[0], rtol=1e-5, atol=1e-13)

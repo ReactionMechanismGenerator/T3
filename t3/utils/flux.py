@@ -45,6 +45,7 @@ def generate_flux(model_path: str,
                   draw_molecule_images: bool = True,
                   species_dictionary_path: str | None = None,
                   logger=None,
+                  iteration_folder: str | None = None,
                   ):
     """
     Generate a flux diagram for a given model and composition.
@@ -87,7 +88,8 @@ def generate_flux(model_path: str,
         n_cells (int, optional): The number of discrete CSTRs to simulate the PFR. Default: 100.
         draw_molecule_images (bool, optional): Whether to render species as molecule images instead of text labels.
         species_dictionary_path (Optional[str], optional): Path to an RMG species_dictionary.txt used to render images.
-        logger: Optional logger with ``.warning``; falls back to ``print``.
+        logger: Optional logger with ``.info`` and ``.warning``; warnings about images fall back to ``print``.
+        iteration_folder (Optional[str], optional): The folder of the iteration, for the file on the jumps in the thermo.
 
     Structures:
         profiles: {<time in s>: {'P': <pressure in bar>,
@@ -113,6 +115,8 @@ def generate_flux(model_path: str,
                                             a_tol=a_tol,
                                             r_tol=r_tol,
                                             energy=energy,
+                                            logger=logger,
+                                            iteration_folder=iteration_folder,
                                             )
 
     generate_top_rop_bar_figs(profiles=profiles, observables=observables, folder_path=folder_path)
@@ -175,6 +179,8 @@ def get_profiles_from_simulation(model_path: str,
                                  a_tol: float = 1e-16,
                                  r_tol: float = 1e-10,
                                  energy: bool = False,
+                                 logger=None,
+                                 iteration_folder: str | None = None,
                                  ) -> dict:
     """
     Get the profiles of the simulation.
@@ -198,11 +204,13 @@ def get_profiles_from_simulation(model_path: str,
         a_tol (float, optional): The absolute tolerance for the simulation.
         r_tol (float, optional): The relative tolerance for the simulation.
         energy (bool, optional): Whether to turn energy equations on (False means adiabatic conditions).
+        logger: Optional logger with ``.info`` and ``.warning``.
+        iteration_folder (Optional[str], optional): The folder of the iteration, for the file on the jumps in the thermo.
 
     Returns:
         dict: The profiles of the simulation.
     """
-    gas = load_model(model_path)
+    gas = load_model(model_path, report=True, iteration_folder=iteration_folder, logger=logger)
     mark_rxn_duplicity_correctly(gas)
     if reactor_type == 'BatchP':
         profiles = run_batch_p(gas=gas,

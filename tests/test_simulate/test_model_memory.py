@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from t3.simulate.cantera_idt import CanteraIDT
+from t3.utils.cantera_network import join_thermo
 
 MODEL = 'gri30.yaml'
 MIX = {'CH4': 1.0, 'O2': 2.0, 'N2': 7.52}
@@ -62,12 +63,16 @@ def test_finished_models_are_freed():
 
 
 def test_trace_is_that_of_a_plain_load():
-    """Freeing the finished models changes no result: the trace is bitwise the one of a model loaded by Cantera alone."""
+    """
+    Freeing the finished models changes no result: the trace is bitwise the one of a plain load by Cantera with the same joining
+    of the thermo.
+    """
     adapter = _adapter()
     _run_points(adapter, 2)
     trace = adapter._integrate_point(t=T, p=P, x=MIX, infile=MODEL, max_idt=END)
 
     gas = ct.Solution(MODEL)
+    join_thermo(gas)
     gas.TPX = T, P * 1e5, MIX
     reactor = ct.IdealGasReactor(gas)
     network = ct.ReactorNet([reactor])

@@ -3905,6 +3905,7 @@ class T3:
                                   draw_molecule_images=draw_images,
                                   species_dictionary_path=species_dict_path,
                                   logger=self.logger, fix_cantera_model=False,
+                                  iteration_folder=self.paths['iteration'],
                                   **conditions)
                 except Exception as e:
                     self.logger.warning(f'Could not generate flux diagram for reactor {idx + 1} '

@@ -33,7 +33,7 @@ from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
 from t3.simulate.factory import register_simulate_adapter
-from t3.utils.cantera_network import check_solver_progress, load_model
+from t3.utils.cantera_network import check_solver_progress, load_model, no_thermo_report
 
 py_logger = logging.getLogger(__name__)
 
@@ -235,7 +235,8 @@ class CanteraIDT(SimulateAdapter):
         """
         Read the Cantera input file and populate the model-derived attributes.
         """
-        self.model = load_model(self.paths['cantera annotated'])
+        self.model = load_model(self.paths['cantera annotated'], report=True,
+                                iteration_folder=self.paths.get('iteration'), logger=self.logger)
         self.num_ct_reactions = len(self.model.reactions())
         self.num_ct_species = len(self.model.species())
         self.inert_index_list = [i for i, s in enumerate(self.model.species()) if s.name in self.inert_list]
@@ -1910,8 +1911,9 @@ def worker(task: tuple,
             raise ValueError(f'Unknown task type {kind}')
         if success:
             new_paths = {**paths, 'cantera annotated': perturbed_model_path}
-            ct_idt_adapter = adapter_class(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
-                                           atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
+            with no_thermo_report():  # The nominal run has reported on the thermo already.
+                ct_idt_adapter = adapter_class(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
+                                               atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
             idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
                                                                               max_idt=max_idt, points=points)
             refusals = {key: (detection.refusal, detection.horizon_ended)

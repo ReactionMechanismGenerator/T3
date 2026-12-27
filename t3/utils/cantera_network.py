@@ -4,16 +4,25 @@ t3 utils cantera_network module
 What the simulate adapters and the flux diagrams share on loading a Cantera model and on stepping a ``ReactorNet``.
 """
 
+import contextlib
 import gc
 import logging
+import math
+import os
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 import cantera as ct
 import numpy as np
 
+from t3.common import save_yaml_file
 from t3.logger import Logger
 
 py_logger = logging.getLogger(__name__)
+
+# The jumps of cp/R, h/RT and s/R at the switch temperature of a species, see join_thermo().
+THERMO_JUMP_FLOOR = 1e-10  # Up to here the two ranges meet already.
+THERMO_JUMP_LIMIT = 1e-2  # From here on the data of the species has a fault, which T3 does not hide.
 
 # The criterion for the steady state of a stirred reactor, see steady_state_samples().
 STEADY_STATE_RTOL = 1e-6
@@ -82,19 +91,139 @@ def check_solver_progress(times: list[float],
     raise SolverStalledError(message)
 
 
-def load_model(path: str, **kwargs) -> ct.Solution:
+@dataclass
+class JoinedThermo:
     """
-    Load a Cantera model from a file, after the models that T3 has finished with are freed.
+    What :func:`join_thermo` did to a model.
+
+    Attributes:
+        joined (int): The number of species whose two ranges were joined.
+        left_alone (int): The number of species with nothing to join: the ranges meet already, or the thermo is not a NASA7
+            of two ranges.
+        over_limit (list[dict]): The species that were not joined because a jump is ``THERMO_JUMP_LIMIT`` or more: the
+            name, the switch temperature in K and the jumps of cp/R, h/RT and s/R, the high range minus the low one.
+    """
+    joined: int = 0
+    left_alone: int = 0
+    over_limit: list[dict] = field(default_factory=list)
+
+
+def join_thermo(model: ct.Solution) -> JoinedThermo:
+    """
+    Make the two NASA7 ranges of each species meet at their switch temperature, in memory.
+
+    A fit leaves small jumps of cp, h and s there, at which a solver with a tight tolerance can fail or stand still. The low
+    range stays as it is. The high range gets a new constant term of cp and new integration constants of h and s.
+
+    Args:
+        model (ct.Solution): The model; it is changed.
+
+    Returns:
+        JoinedThermo: How many species were joined, and which ones were not because their jumps are too large.
+    """
+    result = JoinedThermo()
+    for i, species in enumerate(model.species()):
+        thermo = species.thermo
+        if type(thermo) is not ct.NasaPoly2:
+            result.left_alone += 1
+            continue
+        coefficients = thermo.coeffs  # The switch temperature, 7 of the high range, 7 of the low range.
+        T = float(coefficients[0])
+        a = coefficients[1:8] - coefficients[8:15]
+        powers = T ** np.arange(5)
+        cp = float(a[:5] @ powers)
+        h = float(a[:5] @ (powers / np.arange(1, 6)) + a[5] / T)
+        s = float(a[0] * math.log(T) + a[1:5] @ (powers[1:] / np.arange(1, 5)) + a[6])
+        largest = max(abs(cp), abs(h), abs(s))
+        if largest <= THERMO_JUMP_FLOOR:
+            result.left_alone += 1
+        elif largest < THERMO_JUMP_LIMIT:
+            coefficients[1] -= cp
+            coefficients[6] -= (h - cp) * T
+            coefficients[7] -= s - cp * math.log(T)
+            species.thermo = ct.NasaPoly2(thermo.min_temp, thermo.max_temp, thermo.reference_pressure, coefficients)
+            model.modify_species(i, species)
+            result.joined += 1
+        else:
+            result.over_limit.append({'species': species.name, 'switch_temperature': T, 'cp_R': cp, 'h_RT': h, 's_R': s})
+    return result
+
+
+# The (model file, iteration folder) pairs that load_model() has reported on, and whether it reports at all.
+_reported_thermo: set[tuple[str, str | None]] = set()
+_report_thermo = True
+
+
+@contextlib.contextmanager
+def no_thermo_report() -> Iterator[None]:
+    """Keep :func:`load_model` from reporting, for the perturbed copies of a model that a sensitivity analysis loads."""
+    global _report_thermo
+    before, _report_thermo = _report_thermo, False
+    try:
+        yield
+    finally:
+        _report_thermo = before
+
+
+def _report_joined_thermo(path: str, result: JoinedThermo, iteration_folder: str | None, logger: Logger | None) -> None:
+    """
+    Tell the user what :func:`join_thermo` did, once for each model file and iteration: an info line, a warning if a species
+    is over the limit, and the file ``thermo_jumps.yaml`` in the iteration folder, if there is such a folder.
+
+    Args:
+        path (str): The path to the model file.
+        result (JoinedThermo): What was done.
+        iteration_folder (str | None): The folder of the iteration.
+        logger (Logger | None): T3's logger.
+    """
+    key = (os.path.abspath(path), iteration_folder)
+    if not _report_thermo or key in _reported_thermo:
+        return
+    _reported_thermo.add(key)
+    listed = ''
+    if iteration_folder is not None and os.path.isdir(iteration_folder):
+        record_path = os.path.join(iteration_folder, 'thermo_jumps.yaml')
+        save_yaml_file(f'{record_path}.tmp', {'model': path, 'joined': result.joined, 'left_alone': result.left_alone,
+                                              'limit': THERMO_JUMP_LIMIT, 'over_limit': result.over_limit})
+        os.replace(f'{record_path}.tmp', record_path)
+        listed = f' Listed in {record_path}.'
+    logger = logger or py_logger
+    logger.info(f'The two NASA7 ranges of the species in {path} were joined for {result.joined}, left alone for '
+                f'{result.left_alone}, and are over the limit for {len(result.over_limit)}.{listed}')
+    if result.over_limit:
+        species = '; '.join(f'{entry["species"]} at {entry["switch_temperature"]:g} K: cp/R {entry["cp_R"]:.2g}, '
+                            f'h/RT {entry["h_RT"]:.2g}, s/R {entry["s_R"]:.2g}' for entry in result.over_limit)
+        logger.warning(f'The two NASA7 ranges of {len(result.over_limit)} species in {path} miss each other by '
+                       f'{THERMO_JUMP_LIMIT:g} or more at the switch temperature. T3 uses them as they are; check their '
+                       f'thermo data. The jumps: {species}.')
+
+
+def load_model(path: str,
+               report: bool = False,
+               iteration_folder: str | None = None,
+               logger: Logger | None = None,
+               **kwargs,
+               ) -> ct.Solution:
+    """
+    Load a Cantera model from a file, after the models that T3 has finished with are freed, and join the two ranges of the
+    thermo of its species (:func:`join_thermo`). The file is not changed.
 
     Args:
         path (str): The path to the Cantera YAML model file.
+        report (bool, optional): Whether to tell the user about the joining, once for each model file and iteration.
+        iteration_folder (str, optional): The folder of the iteration, for the file that lists the jumps over the limit.
+        logger (Logger, optional): T3's logger, for the report.
         **kwargs: Passed on to ``ct.Solution``, e.g. ``name``, the phase to load.
 
     Returns:
         ct.Solution: The model.
     """
     gc.collect()  # A ct.Solution is in a reference cycle, and Python's collector counts objects, not bytes: it runs too late.
-    return ct.Solution(path, **kwargs)
+    model = ct.Solution(path, **kwargs)
+    result = join_thermo(model)
+    if report:
+        _report_joined_thermo(path, result, iteration_folder, logger)
+    return model
 
 
 def step_within(network: ct.ReactorNet, end: float) -> None:

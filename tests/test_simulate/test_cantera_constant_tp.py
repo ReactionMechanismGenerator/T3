@@ -204,8 +204,9 @@ def test_determine_species_based_on_sa():
 
 
 def _cleanup_minimal_data(t3):
-    """Remove SA / PDep_SA dirs and t3.log left under MINIMAL_DATA_DIR by a test."""
-    for path in [t3.paths.get('SA'), t3.paths.get('PDep SA'), os.path.join(MINIMAL_DATA_DIR, 't3.log')]:
+    """Remove SA / PDep_SA dirs, thermo_jumps.yaml and t3.log left under MINIMAL_DATA_DIR by a test."""
+    for path in [t3.paths.get('SA'), t3.paths.get('PDep SA'), os.path.join(t3.paths['iteration'], 'thermo_jumps.yaml'),
+                 os.path.join(MINIMAL_DATA_DIR, 't3.log')]:
         if not path:
             continue
         if os.path.isdir(path):

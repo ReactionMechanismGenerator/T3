@@ -6,6 +6,9 @@ After running a project, the local project folder will contain the following dir
 - *t3.log*: Details of all project execution procedures.
 - *t3_restart.yml*: T3 restart file. T3 can resume from this if interrupted.
 - **iteration_x**:
+    - *thermo_jumps.yaml*: The species whose two NASA7 polynomials miss each other at their switch temperature by too much to be
+      joined, with the jumps of cp/R, h/RT and s/R (written when T3 loads the Cantera model for a simulation or a flux diagram).
+      Smaller jumps are removed in memory; RMG's model file is not changed.
     - **RMG**:
         - *input.py*: The RMG input file for iteration x (automatically written by T3).
         - *RMG.log*: The RMG log file for iteration x.

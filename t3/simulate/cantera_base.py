@@ -206,7 +206,8 @@ class CanteraBase(SimulateAdapter):
         since the condition objects carry SI values only.
         """
         fix_cantera(self.paths['cantera annotated'])
-        self.model = load_model(self.paths['cantera annotated'])
+        self.model = load_model(self.paths['cantera annotated'], report=True,
+                                iteration_folder=self.paths.get('iteration'), logger=self.logger)
         self.num_ct_reactions = len(self.model.reactions())
         self.num_ct_species = len(self.model.species())
 
