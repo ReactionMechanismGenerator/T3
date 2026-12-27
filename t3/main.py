@@ -38,7 +38,7 @@ from arc.common import (from_yaml,
                         )
 from arc.exceptions import ConverterError, InputError
 from arc.main import ARC
-from arc.species.species import check_label
+from arc.species.species import ARCSpecies, check_label
 from arc.species.converter import check_xyz_dict
 
 from t3.chem import T3Species, T3Reaction, T3Status, ThermoMethod
@@ -1453,7 +1453,9 @@ class T3:
         if 'species' in arc_kwargs.keys() and arc_kwargs['species']:
             species = list()
             for spc_ in arc_kwargs['species']:
-                spc = T3Species(species_dict=spc_) if isinstance(spc_, dict) else spc_
+                # A dictionary, of ARC's restart file or of the user, is read by ARC's own class. A T3Species would drop
+                # what ARC found so far (geometries, rotors, the chosen transition state) and the user's coordinates.
+                spc = ARCSpecies(species_dict=spc_) if isinstance(spc_, dict) else spc_
                 key = self.get_species_key(species=spc)
                 if key is not None and self._reasons_switch_thermo_off(self.species[key]):
                     spc.compute_thermo = False

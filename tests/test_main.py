@@ -16,8 +16,12 @@ import numpy as np
 import pytest
 import yaml
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc import scheduler as arc_scheduler
+from arc.common import initialize_job_types, read_yaml_file, save_yaml_file
+from arc.level import Level
 from arc.molecule.molecule import Molecule
+from arc.species.converter import str_to_xyz
+from arc.species.species import ARCSpecies
 
 from t3.chem import T3_SPECIES_METADATA_KEYS, T3Reaction, T3Species, T3Status, ThermoMethod
 from t3.common import TEST_DATA_BASE_PATH, EXAMPLES_BASE_PATH
@@ -4474,3 +4478,122 @@ def test_lost_files_of_arc_part_of_the_log(minimal_project_directory, monkeypatc
     t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
     assert t3.restart() == (1, False, False)
     t3.run_arc.assert_not_called()
+
+
+WATER_XYZ = 'O 0.0 0.0 0.119\nH 0.0 0.763 -0.477\nH 0.0 -0.763 -0.477'
+ETHANE_XYZ = ('C -0.76 0.0 0.0\nC 0.76 0.0 0.0\nH -1.16 1.02 0.0\nH -1.16 -0.51 0.88\nH -1.16 -0.51 -0.88\n'
+              'H 1.16 -1.02 0.0\nH 1.16 0.51 0.88\nH 1.16 0.51 -0.88')
+H_TRANSFER_XYZ = 'C 0.0 0.0 0.0\nH 0.6 0.9 0.0\nH 0.6 -0.9 0.0\nH -1.0 0.0 0.0\nH 0.0 0.0 1.3\nH 0.0 0.0 2.2'
+
+
+def make_species_of_a_stopped_arc_run() -> list[ARCSpecies]:
+    """Return a species that ARC optimized, one with a scanned rotor and conformers, and a transition state."""
+    water = ARCSpecies(label='s0_water', smiles='O')
+    water.initial_xyz, water.final_xyz = str_to_xyz(WATER_XYZ), str_to_xyz(WATER_XYZ)
+    water.e_elect, water.opt_level = -2.0e5, 'wb97xd/def2tzvp'
+    ethane = ARCSpecies(label='s1_ethane', smiles='CC')
+    ethane.final_xyz = str_to_xyz(ETHANE_XYZ)
+    ethane.conformers, ethane.conformer_energies = [str_to_xyz(ETHANE_XYZ)] * 2, [0.0, 0.4]
+    ethane.determine_rotors()
+    ethane.rotors_dict[0].update({'success': True, 'symmetry': 3})
+    ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0, xyz=[H_TRANSFER_XYZ])
+    ts.final_xyz, ts.chosen_ts, ts.chosen_ts_method = str_to_xyz(H_TRANSFER_XYZ), 0, 'user guess 0'
+    ts.ts_checks['freq'], ts.ts_adapter_failures = True, [{'method': 'autotst', 'cause': 'no guess'}]
+    return [water, ethane, ts]
+
+
+def run_arc_up_to_its_constructor(t3: T3, monkeypatch, **run_arc_kwargs) -> dict:
+    """Call ``T3.run_arc()`` and return the arguments that the constructor of ARC gets. ARC does not run."""
+    got = dict()
+
+    def take_the_arguments(**kwargs):
+        got.update(kwargs)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(t3_main, 'ARC', take_the_arguments)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(**run_arc_kwargs)
+    return got
+
+
+def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory, monkeypatch):
+    """Each species of ARC's restart file reaches ARC as ARC alone reads it, and a reaction is not changed."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    os.makedirs(t3.paths['ARC'])
+    reaction = {'label': 'CH4 + H <=> CH3 + H2', 'ts_label': 'TS0', 'family': 'H_Abstraction',
+                'family_source': 'determined', 'family_candidates': ['H_Abstraction'], 'n_family_candidates': 1,
+                'family_tie': None}
+    species = [spc.as_dict() for spc in make_species_of_a_stopped_arc_run()]
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'T3', 'species': species, 'reactions': [reaction]})
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])
+    alone = [ARCSpecies(species_dict=entry).as_dict() for entry in read_yaml_file(t3.paths['ARC restart'])['species']]
+    assert all(entry['final_xyz'] for entry in alone) and alone[0]['e_elect'] == -2.0e5
+    assert alone[1]['rotors_dict'][0]['success'] and alone[1]['conformer_energies'] == [0.0, 0.4]
+    assert alone[2]['chosen_ts'] == 0 and alone[2]['ts_adapter_failures']
+    assert [spc.as_dict() for spc in got['species']] == alone
+    assert got['reactions'] == [reaction]
+
+
+def test_a_resumed_arc_run_goes_on_with_an_optimized_species(minimal_project_directory, monkeypatch):
+    """
+    ARC was stopped after it had optimized a species, and T3 resumes it. ARC's own scheduler starts the missing
+    frequency and energy jobs at the optimized geometry, and does not optimize again. No job and no server is touched.
+    """
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    water = ARCSpecies(label='s0_water', smiles='O')
+    water.initial_xyz = water.final_xyz = str_to_xyz(WATER_XYZ)
+    paths = {'geo': os.path.join(t3.paths['ARC'], 'opt.log'), 'geo_coarse': '', 'freq': '', 'sp': '', 'composite': ''}
+    output = {'job_types': {'opt': True, 'conf_opt': True, 'fine': True, 'freq': False, 'sp': False, 'rotors': True},
+              'paths': paths, 'convergence': None}
+    output.update({key: '' for key in ('conformers', 'isomorphism', 'restart', 'errors', 'warnings', 'info')})
+    os.makedirs(t3.paths['ARC'])
+    save_yaml_file(path=t3.paths['ARC restart'], content={
+        'project': 'T3', 'species': [water.as_dict()], 'output': {'s0_water': output}, 'running_jobs': {}})
+    started = []
+
+    class ARCUpToItsScheduler:
+        """ARC as far as T3's resume needs it: its real scheduler, with the arguments that T3 gives."""
+        def __init__(self, project=None, project_directory=None, species=None, output=None, running_jobs=None):
+            self.kwargs = dict(project=project, project_directory=project_directory, species_list=species,
+                               output=output)
+
+        def execute(self):
+            level = Level(repr='wb97xd/def2tzvp')
+            arc_scheduler.Scheduler(ess_settings={'gaussian': ['local']}, conformer_opt_level=level, opt_level=level,
+                                    freq_level=level, sp_level=Level(repr='ccsd(t)/cc-pvtz'), scan_level=level,
+                                    job_types=initialize_job_types({'rotors': False}), **self.kwargs)
+
+    monkeypatch.setattr(arc_scheduler.Scheduler, 'run_job',
+                        lambda self, job_type, label=None, xyz=None, **kwargs: started.append((label, job_type, xyz)))
+    monkeypatch.setattr(arc_scheduler.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(t3_main, 'ARC', ARCUpToItsScheduler)
+    t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    assert sorted((label, job_type) for label, job_type, _ in started) == [('s0_water', 'freq'), ('s0_water', 'sp')]
+    assert all(xyz == str_to_xyz(WATER_XYZ) for _, _, xyz in started)
+
+
+@pytest.mark.parametrize('reason', ['no need to compute thermo', 'All core species'])
+def test_a_resumed_arc_run_computes_only_the_thermo_that_is_needed(minimal_project_directory, monkeypatch, reason):
+    """If all reasons for a species say that its thermo is not needed, ARC is told so, also at a resume."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    t3.add_species(T3Species(label='water', smiles='O'), reasons=f'(i 1) {reason}')
+    os.makedirs(t3.paths['ARC'])
+    save_yaml_file(path=t3.paths['ARC restart'],
+                   content={'project': 'T3', 'species': [ARCSpecies(label='s0_water', smiles='O').as_dict()]})
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])
+    assert [spc.compute_thermo for spc in got['species']] == [reason == 'All core species']
+
+
+@pytest.mark.parametrize('entry', [{'label': 'water', 'xyz': WATER_XYZ},
+                                   {'label': 'water', 'xyz': WATER_XYZ, 'multiplicity': 1, 'charge': 0},
+                                   {'label': 'water', 'xyz': WATER_XYZ, 'smiles': 'O'},
+                                   {'label': 'water', 'xyz': WATER_XYZ, 'smiles': 'O', 'rotors_dict': None}],
+                         ids=['alone', 'with multiplicity', 'with SMILES', 'no rotors'])
+def test_a_species_given_by_its_coordinates_reaches_arc(minimal_project_directory, monkeypatch, entry):
+    """What a user writes for a species gets to ARC: its coordinates, and that its rotors are not to be scanned."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    species = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs={'species': [entry]})['species'][0]
+    assert species.label == 'water' and species.mol.to_smiles() == 'O'
+    if 'rotors_dict' in entry:
+        assert species.rotors_dict is None
+    assert species.get_xyz(generate=False) == str_to_xyz(WATER_XYZ)
