@@ -1,9 +1,10 @@
 """
 t3 utils cantera_network module
 
-What the simulate adapters and the flux diagrams share on stepping a Cantera ``ReactorNet``.
+What the simulate adapters and the flux diagrams share on loading a Cantera model and on stepping a ``ReactorNet``.
 """
 
+import gc
 import logging
 from collections.abc import Iterator
 
@@ -23,6 +24,21 @@ STEADY_STATE_MAX_RESIDENCE_TIMES = 100
 
 class NoSteadyStateError(RuntimeError):
     """A stirred reactor did not come to a steady state."""
+
+
+def load_model(path: str, **kwargs) -> ct.Solution:
+    """
+    Load a Cantera model from a file, after the models that T3 has finished with are freed.
+
+    Args:
+        path (str): The path to the Cantera YAML model file.
+        **kwargs: Passed on to ``ct.Solution``, e.g. ``name``, the phase to load.
+
+    Returns:
+        ct.Solution: The model.
+    """
+    gc.collect()  # A ct.Solution is in a reference cycle, and Python's collector counts objects, not bytes: it runs too late.
+    return ct.Solution(path, **kwargs)
 
 
 def step_within(network: ct.ReactorNet, end: float) -> None:

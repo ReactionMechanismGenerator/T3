@@ -33,6 +33,7 @@ from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
 from t3.simulate.factory import register_simulate_adapter
+from t3.utils.cantera_network import load_model
 
 py_logger = logging.getLogger(__name__)
 
@@ -225,7 +226,7 @@ class CanteraIDT(SimulateAdapter):
         """
         Read the Cantera input file and populate the model-derived attributes.
         """
-        self.model = ct.Solution(infile=self.paths['cantera annotated'])
+        self.model = load_model(self.paths['cantera annotated'])
         self.num_ct_reactions = len(self.model.reactions())
         self.num_ct_species = len(self.model.species())
         self.inert_index_list = [i for i, s in enumerate(self.model.species()) if s.name in self.inert_list]
@@ -532,7 +533,7 @@ class CanteraIDT(SimulateAdapter):
         max_idt = self._horizon(max_idt)
         if not math.isfinite(max_idt):
             raise ValueError(f'max_idt must be a finite integration horizon, got {max_idt!r}')
-        model = ct.Solution(infile=infile)
+        model = load_model(infile)
         model.TPX = t, p * 1e5, x
         reactor = self._create_experimental_reactor(model, apparatus, energy)
         net = ct.ReactorNet([reactor])
@@ -766,7 +767,7 @@ class CanteraIDT(SimulateAdapter):
         :attr:`max_idt`, the horizon of the points the prescan stands for.
         """
         max_idt = self._horizon(max_idt)
-        model = ct.Solution(infile=infile)
+        model = load_model(infile)
         model.TPX = T, P * 1e5, X
         reactor = self._create_reactor(model, energy)
         net = ct.ReactorNet([reactor])
@@ -1120,7 +1121,7 @@ class CanteraIDT(SimulateAdapter):
                 then the species; steps count from 0.
         """
         max_idt = self._horizon(max_idt)
-        model = ct.Solution(infile=infile)
+        model = load_model(infile)
         model.TPX = t, p * 1e5, x
         reactor = self._create_reactor(model, energy)
         net = ct.ReactorNet([reactor])
@@ -1385,7 +1386,7 @@ class CanteraIDT(SimulateAdapter):
                           for values in point.volume_history.to_si())
         compression_time = point.volume_history.end_of_compression
         horizon = point.volume_history_horizon
-        model = ct.Solution(infile=self.paths['cantera annotated'])
+        model = load_model(self.paths['cantera annotated'])
         model.TPX = (convert_temperature_to_kelvin(point.initial_temperature.value, point.initial_temperature.units),
                      convert_pressure_to_bar(point.initial_pressure.value, point.initial_pressure.units) * 1e5,
                      composition)

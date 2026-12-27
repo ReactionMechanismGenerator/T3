@@ -12,7 +12,7 @@ import pydot
 
 from arc.molecule.draw import MoleculeDrawer
 
-from t3.utils.cantera_network import steady_state_samples
+from t3.utils.cantera_network import load_model, steady_state_samples
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.libraries import load_rmg_species_dictionary_file
 
@@ -202,7 +202,7 @@ def get_profiles_from_simulation(model_path: str,
     Returns:
         dict: The profiles of the simulation.
     """
-    gas = ct.Solution(model_path)
+    gas = load_model(model_path)
     mark_rxn_duplicity_correctly(gas)
     if reactor_type == 'BatchP':
         profiles = run_batch_p(gas=gas,
@@ -323,7 +323,7 @@ def set_pfr(gas: ct.Solution,
     upstream = inlet
 
     for _ in range(n_cells):
-        gas_cell = ct.Solution(model_path)
+        gas_cell = load_model(model_path)
         gas_cell.TPX = gas.TPX
         reactor = ct.IdealGasReactor(gas_cell, energy="off", volume=cell_volume)
         mfc = ct.MassFlowController(upstream, reactor, mdot=flow_rate)
@@ -474,7 +474,7 @@ def run_pfr(model_path: str,
     Returns:
         dict: Outlet profiles (T, P, X, ROPs) for each residence time.
     """
-    gas = ct.Solution(model_path, name='gas')
+    gas = load_model(model_path, name='gas')
     surfaces = list()
     if surface_names:
         surfaces = [ct.Interface(model_path, name=surface_name, phases=[gas]) for surface_name in surface_names]

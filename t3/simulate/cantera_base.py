@@ -19,7 +19,7 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import step_within
+from t3.utils.cantera_network import load_model, step_within
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -204,7 +204,7 @@ class CanteraBase(SimulateAdapter):
         since the condition objects carry SI values only.
         """
         fix_cantera(self.paths['cantera annotated'])
-        self.model = ct.Solution(infile=self.paths['cantera annotated'])
+        self.model = load_model(self.paths['cantera annotated'])
         self.num_ct_reactions = len(self.model.reactions())
         self.num_ct_species = len(self.model.species())
 
