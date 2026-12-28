@@ -220,7 +220,8 @@ t3:
                                    # IDT simulation, which is one T3 iteration, not of the whole run.
                                    # The default is 1 because such points can be the right answer: of 25
                                    # temperatures from 650 to 1800 K, stoichiometric n-heptane in air at
-                                   # 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s.
+                                   # 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s, by one
+                                   # model, of 166 species. Another model can give other numbers.
                                    # Figures/idt_refused_points.yaml of the iteration lists each of these
                                    # points with its condition and reason, also when there is none, and
                                    # t3.log gives their number after the simulation and at its end.
@@ -255,13 +256,15 @@ t3:
     # initial_temperature and initial_pressure are required and temperature/pressure are optional
     # stated compressed-state labels. Supported targets: pressure, temperature, OH, OH*, CH, CH*.
     # Supported types:
-    # 'd/dt max', 'max', '1/2 max', 'd/dt max extrapolated'. Missing target species are refused;
-    # no ground-state or radical proxy is substituted. A target event that has not resolved by
-    # the integration horizon is also refused rather than scored from a truncated trace. For each
-    # compared point without volume_history, SA/idt_comparison.yaml has the highest temperature
-    # rise of the run and part_of_full_reaction, its part of the rise at full reaction. Under a
-    # half, the point has partial_ignition: true, and t3.log a warning: the ignition could be the
-    # first of two stages. Its simulated IDT and the mean error stay. See
+    # 'd/dt max', 'max', '1/2 max', 'd/dt max extrapolated'. '1/2 max' is half of the rise, midway
+    # between the first value of the target and its highest one, so an experiment that means half of
+    # the highest value itself is compared with something else, unless the target starts at zero.
+    # Missing target species are refused; no ground-state or radical proxy is substituted. A target
+    # event that has not resolved by the integration horizon is also refused rather than scored from
+    # a truncated trace. For each compared point without volume_history, SA/idt_comparison.yaml has
+    # the highest temperature rise of the run and part_of_full_reaction, its part of the rise at full
+    # reaction. Under a half, the point has partial_ignition: true, and t3.log a warning: the ignition
+    # could be the first of two stages. Its simulated IDT and the mean error stay. See
     # experimental_idt_v1.yaml in the example directory for a complete file.
 
   # uncertainty analysis (optional block, T3 can run w/o UA)

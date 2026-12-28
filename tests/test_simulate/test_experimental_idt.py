@@ -638,7 +638,7 @@ def test_pressure_trace_derivative_criteria_have_hand_known_answers(criterion_ty
     ],
 )
 def test_temperature_trace_peak_criteria_have_hand_known_answers(criterion_type, expected):
-    """The peak is 4 at 3 s and its rising-side half-value crossing is exactly 2 s."""
+    """The peak is 4 at 3 s, and half of the rise, from 0 to 4, is reached at exactly 2 s."""
     times = [0.0, 1.0, 2.0, 3.0, 4.0]
     temperature = [0.0, 1.0, 2.0, 4.0, 3.0]
 
@@ -900,11 +900,12 @@ def test_ignition_time_of_a_run_cut_in_the_ignition_is_refused(tmp_path, monkeyp
             assert point['idt_sim'] is None
 
 
-@pytest.mark.parametrize('criterion, expected', [('max', None), ('1/2 max', 1.0446e-3)])
+@pytest.mark.parametrize('criterion, expected', [('max', None), ('1/2 max', 1.0502e-3)])
 def test_ignition_time_of_a_trace_whose_last_samples_are_far_apart(tmp_path, monkeypatch, criterion, expected):
     """
-    A made-up trace, highest at its last sample: 40 samples, of which the last three are flat and the last four are not. For half of
-    the maximum the end is the last three samples. For the maximum itself it is the last tenth, so that its time, 1 s, is refused.
+    A made-up trace, highest at its last sample: 40 samples, of which the last three are flat and the last four are not.
+    For half of the rise, at 1650 K, the end is the last three samples. For the maximum itself it is the last tenth, so
+    that its time, 1 s, is refused.
     """
     times = np.concatenate((np.linspace(0, 1e-3, 20), np.linspace(1.1e-3, 1e-2, 17), [0.95, 0.975, 1.0]))
     temperatures = np.concatenate((np.full(20, 300.0), np.linspace(2990.0, 2995.0, 17), [2999.99, 2999.995, 3000.0]))

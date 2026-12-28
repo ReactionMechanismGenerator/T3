@@ -2141,10 +2141,10 @@ class CanteraIDT(SimulateAdapter):
         source points are not silently cut at the horizon. A target event that has not peaked or
         settled by that horizon is returned as a typed refusal rather than a
         truncated IDT.
-        ``1/2 max`` is the first rising-side half-peak crossing. ``d/dt max
-        extrapolated`` intersects the maximum-slope tangent with the initial
-        target value. See :func:`compute_source_defined_idt` for the numerical
-        definition.
+        ``1/2 max`` is the first crossing of half of the rise, from the first
+        value of the target to its peak. ``d/dt max extrapolated`` intersects
+        the maximum-slope tangent with the initial target value. See
+        :func:`compute_source_defined_idt` for the numerical definition.
 
         Returns:
             A comparison dictionary. Legacy files retain all existing keys.
@@ -2838,7 +2838,9 @@ def compute_source_defined_idt(times,
     Locate ignition on an experimental source target trace.
 
     ``'1/2 max'`` is the first, linearly interpolated time at which the
-    rising trace reaches half of its absolute peak value. ``'d/dt max
+    trace reaches half of its rise, midway between its first value and its
+    peak. An experiment that means half of the highest value itself is then
+    compared with something else, unless the target starts at zero. ``'d/dt max
     extrapolated'`` is the time where the tangent at the sample with the
     maximum numerical slope intersects the pre-ignition baseline, defined as
     the target's initial value. Species target traces are mole fractions;
@@ -2873,7 +2875,7 @@ def compute_source_defined_idt(times,
         return float(times_array[peak_index])
 
     if criterion_type == '1/2 max':
-        threshold = 0.5 * float(values_array[peak_index])
+        threshold = 0.5 * float(values_array[0] + values_array[peak_index])
         rising_values = values_array[:peak_index + 1]
         crossings = np.flatnonzero(rising_values >= threshold)
         if not len(crossings):

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from arc.common import read_yaml_file
 
-from t3.simulate.cantera_idt import CanteraIDT, find_idt_index
+from t3.simulate.cantera_idt import CanteraIDT, compute_source_defined_idt, find_idt_index
 from tests.test_simulate.test_experimental_idt import _adapter
 from tests.test_simulate.test_sensitivity_accuracy import CH4_MODEL, H2_IGNITION_MIX, H2_MODEL, _make_adapter, _make_t3
 
@@ -140,3 +140,18 @@ def test_belongs_a_refused_point_beside_one_that_ignites(tmp_path, monkeypatch, 
         assert not both[token]['IDT'][0].get(1.0, {}).get(1.0, {}).get(1500.0)
         coefficients = both[token]['IDT'][0][2.0][1.0][1000.0]
         assert len(coefficients) > 5 and coefficients == one[token]['IDT'][0][2.0][1.0][1000.0]
+
+
+# ---------------------------------------------------------------------------
+# The criteria of an experiment
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('start, rise', [(1200.0, 1500.0), (1500.0, 1400.0)],
+                         ids=['half_reached_early', 'start_over_half'])
+def test_belongs_half_of_the_maximum_is_half_of_the_rise(start, rise):
+    """
+    The half is at 1 ms, in the middle of the ignition. Half of the highest value, 1350 K, would be reached before it,
+    and 1450 K at once. A species that starts at zero has the same half by both.
+    """
+    assert compute_source_defined_idt(TIMES, start + rise * STEP, '1/2 max') == pytest.approx(1e-3, rel=1e-3)
+    assert compute_source_defined_idt(TIMES, 5e-3 * STEP, '1/2 max') == pytest.approx(1e-3, rel=1e-3)
