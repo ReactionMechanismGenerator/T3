@@ -1623,11 +1623,66 @@ class TestSelectionList(object):
         assert os.listdir(tmp_path / 'explored') == []
         assert not (tmp_path / 'network1_1').exists()
 
-    def test_labels_from_this_runs_own_rounds_are_refused(self, tmp_path, monkeypatch):
-        """A new run overwrites that file, and may number it anew."""
-        own = str(tmp_path / 'network1_1' / 'round_0' / 'explorer' / 'network0_reduced.py')
+    @pytest.mark.parametrize('parts', [
+        ('network1_1', 'round_0', 'explorer', 'network0_reduced.py'),
+        ('network1_1', 'round_12', 'explorer', 'network0_reduced.py'),
+        ('network1_1', 'round_0', 'network0_reduced.py'),
+        ('network1_1', 'round_0_copy', '..', 'round_0', 'network0_reduced.py'),
+        ('network1_1', '.', 'round_0', 'explorer', 'network0_reduced.py'),
+    ])
+    def test_labels_from_this_runs_own_rounds_are_refused(self, tmp_path, monkeypatch, parts):
+        """A new run overwrites files in ``round_<number>/``, and may number them anew."""
+        own = os.path.join(str(tmp_path), *parts)
         with pytest.raises(ValueError, match='[Cc]opy'):
             _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1'], 'network': own})
+        assert os.listdir(tmp_path / 'explored') == []
+        assert not (tmp_path / 'network1_1').exists()
+
+    def test_labels_from_this_runs_own_rounds_with_posix_separators_are_refused(self, tmp_path, monkeypatch):
+        """Forward slashes and normalized paths into ``round_<number>/`` are refused on every OS."""
+        own = (tmp_path / 'network1_1' / 'round_0' / 'explorer' / 'network0_reduced.py').as_posix()
+        with pytest.raises(ValueError, match='[Cc]opy'):
+            _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1'], 'network': own})
+
+    @pytest.mark.parametrize('parts', [
+        ('network1_1', 'round_0_copy', 'explorer', 'network0_reduced.py'),
+        ('network1_1', 'round_backup', 'network0_reduced.py'),
+        ('network1_1', 'round_', 'network0_reduced.py'),
+        ('network1_1', 'round_abc', 'network0_reduced.py'),
+        ('network1_1', 'round_-1', 'network0_reduced.py'),
+        ('network1_1', 'round_\u0660', 'network0_reduced.py'),
+        ('network1_1', 'round_0.py'),
+        ('network1_1', 'backup', 'round_0', 'network0_reduced.py'),
+        ('network1_1', 'round_0', '..', 'round_0_copy', 'network0_reduced.py'),
+        ('network1_1_copy', 'round_0', 'explorer', 'network0_reduced.py'),
+        ('other_network', 'round_0', 'explorer', 'network0_reduced.py'),
+    ])
+    def test_labels_outside_numbered_round_folders_are_allowed(self, tmp_path, monkeypatch, parts):
+        """Folders that merely share the ``round_`` prefix (or sit elsewhere) are never written."""
+        labels_file = os.path.join(str(tmp_path), *parts)
+        result, offered, _ = _selected_run(
+            monkeypatch, tmp_path, {'transition_states': ['TS1'], 'network': labels_file})
+        assert _labels(offered) == [('TS1',)]
+        assert result.status == PES_LOOP_CONVERGED
+
+    def test_labels_in_round_copy_with_posix_separators_are_allowed(self, tmp_path, monkeypatch):
+        labels_file = (tmp_path / 'network1_1' / 'round_0_copy' / 'network0_reduced.py').as_posix()
+        result, offered, _ = _selected_run(
+            monkeypatch, tmp_path, {'transition_states': ['TS1'], 'network': labels_file})
+        assert _labels(offered) == [('TS1',)]
+        assert result.status == PES_LOOP_CONVERGED
+
+    def test_symlink_into_own_round_folder_is_refused(self, tmp_path, monkeypatch):
+        target = tmp_path / 'network1_1' / 'round_0' / 'explorer' / 'network0_reduced.py'
+        target.parent.mkdir(parents=True)
+        target.write_text('# stub\n')
+        link = tmp_path / 'saved_labels.py'
+        try:
+            os.symlink(str(target), str(link))
+        except (OSError, NotImplementedError) as error:
+            pytest.skip(f'Symbolic links are unavailable: {error}')
+        with pytest.raises(ValueError, match='[Cc]opy'):
+            _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1'], 'network': str(link)})
 
     def test_a_selected_entry_the_exploration_does_not_hold_fails_before_qm(self, tmp_path, monkeypatch):
         result, offered, _ = _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1', 'TS4']},
