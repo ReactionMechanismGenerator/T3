@@ -356,6 +356,8 @@ for RMG, and only the first of them is computed.
 An entry that is added to the QM section after the project has begun is not computed; T3 names such a species
 in a warning.
 A species that takes part in a reaction of a later iteration is computed again there.
+A species with `compute_thermo: false`, `include_in_thermo_lib: false` or `e0_only: true` gets no thermo into T3's
+libraries, and counts as converged when ARC has computed it.
 
 See the [pre-QM example](examples.md#pre-qm-iteration-0) for a working input file.
 

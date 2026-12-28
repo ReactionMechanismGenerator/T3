@@ -1540,6 +1540,42 @@ def test_marked_value_of_a_species_that_an_older_t3_stored_as_failed(tmp_path, f
     assert lines_on_two_results(log) == lines
 
 
+@pytest.mark.parametrize('first', ['marked', 'clean'])
+@pytest.mark.parametrize('damage', NOT_GETTING_IN)
+def test_review_a_failed_species_whose_new_value_does_not_get_in(tmp_path, damage, first):
+    """The old value still stands in the project's library, so the species is failed as before, and T3 says so."""
+    t3 = take_first_result_as_an_older_t3(tmp_path, first)
+    write_thermo_result(t3, 'clean')
+    damage(t3)
+    library = read_file(t3.paths['T3 thermo lib'])
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.FAILED, 'the jobs of an older T3')
+    assert lines_on_two_results(log) == [NOT_IN_LINE.replace(MARKED_CAUSES[1], 'the jobs of an older T3')]
+    assert read_file(t3.paths['T3 thermo lib']) == library
+
+
+@pytest.mark.parametrize('judged_kwargs', NOT_ASKED_FOR.values(), ids=NOT_ASKED_FOR.keys())
+def test_review_a_failed_species_whose_thermo_nobody_asked_for(tmp_path, judged_kwargs):
+    """ARC computes it this time and has no entry of it. No value was asked for, so none is missing."""
+    t3 = take_first_result(tmp_path, 'failed', **judged_kwargs)
+    assert t3.species[0].t3_status == T3Status.FAILED
+    write_thermo_result(t3, 'left out')
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert lines_on_two_results(log) == []
+
+
+def test_review_a_failed_species_whose_new_value_gets_in(tmp_path):
+    """The new value stands in the project's library, so the species is converged."""
+    t3 = take_first_result_as_an_older_t3(tmp_path, 'marked')
+    assert read_values(t3.paths['T3 thermo lib'])[JUDGED] == FIRST_VALUE
+    write_thermo_result(t3, 'clean')
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert read_values(t3.paths['T3 thermo lib']) == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+    assert lines_on_two_results(log) == [FAILED_BEFORE_LINE]
+
+
 def test_marked_value_that_covers_two_species(tmp_path):
     """
     One marked value covers two species, and T3 asked for the thermo of one. It does not replace a clean value.
@@ -2818,6 +2854,29 @@ def test_old_partner_of_the_qm_block(minimal_project_directory, monkeypatch, ask
     assert sorted(labels) == sorted(species.qm_label for species in t3.species.values()) and len(labels) == 4
 
 
+@pytest.mark.parametrize('restarted', [False, True], ids=['one start', 'new start'])
+def test_review_the_wish_holds_for_a_partner_in_a_later_reaction(minimal_project_directory, monkeypatch, restarted):
+    """The user wanted no entry of OH in iteration 0. ARC gets it again in a reaction, and is asked for none again."""
+    t3, _, _, _ = build_t3_with_input_species(
+        minimal_project_directory, monkeypatch,
+        species=[{'label': 'OH', 'smiles': '[OH]', 'include_in_thermo_lib': False}, {'label': 'CH4', 'smiles': 'C'}])
+    assert len(get_queue_of_iteration_0(t3)) == 2
+    del t3.run_arc  # The stand-in of get_queue_of_iteration_0().
+    settle(t3)
+    if restarted:
+        t3.dump_species_and_reactions()
+        t3 = open_partner_project(minimal_project_directory)
+        assert len(t3.species) == 2
+    begin_iteration(t3, 1)
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='(i 1) the most sensitive reaction')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    switches = {species.label.split('_')[1]: (species.compute_thermo, species.include_in_thermo_lib)
+                for species in got['species']}
+    # The other two are here for the first time.
+    assert set(switches) == {'OH', 'CH4', 'H2O', 'CH3'}
+    assert (switches['OH'], switches['CH4']) == ((True, False), (True, True))
+
+
 def test_old_partner_is_not_a_species_of_the_same_iteration(tmp_path, monkeypatch):
     """A species that is new and that was put on the list earlier in this iteration is there once, without a word."""
     t3 = open_partner_project(tmp_path)
@@ -3816,6 +3875,7 @@ def write_arc_run(t3: T3,
                   errors: dict[str, str] | None = None,
                   rates: list[str] | None = None,
                   unknown_rate_class: bool = False,
+                  no_entry: list[str] | None = None,
                   ):
     """
     Write the files of an ARC run that ended, in the ARC folder of the current paths of ``t3``.
@@ -3829,6 +3889,7 @@ def write_arc_run(t3: T3,
         errors (dict[str, str]): ARC's errors text per species label.
         rates (list[str]): The reactions with an entry in ARC's kinetics library; ``None`` leaves its folder out.
         unknown_rate_class (bool): Whether the kinetics library also has an entry that T3 cannot read.
+        no_entry (list[str]): The species that are not in ARC's thermo library because ARC was asked for no entry.
     """
     reactions, thermo_failures, errors = reactions or dict(), thermo_failures or dict(), errors or dict()
     output = os.path.join(t3.paths['ARC'], 'output')
@@ -3843,7 +3904,8 @@ def write_arc_run(t3: T3,
     save_yaml_file(path=t3.paths['ARC status'],
                    content={label: {'job_types': {'opt': True}, 'errors': errors.get(label, '')} for label in species})
     entries = {spc.qm_label: spc.mol.to_smiles() for spc in t3.species.values()
-               if species.get(spc.qm_label) and spc.qm_label not in thermo_failures}
+               if species.get(spc.qm_label) and spc.qm_label not in thermo_failures
+               and spc.qm_label not in (no_entry or [])}
     if entries:
         write_thermo_library(path=t3.paths['ARC thermo lib'], entries=entries)
     if rates is not None:
@@ -4629,7 +4691,7 @@ def build_t3_that_asks_for_arc(project_directory: str, iteration: int = 1) -> T3
 
 
 def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Exception | None = None,
-                      asked: list | None = None, **arc_run) -> list:
+                      asked: list | None = None, by_switches: bool = False, **arc_run) -> list:
     """
     Put a class in the place of ARC that treats its log as ARC does: the constructor moves an old one away and
     opens a new one, and ``execute()`` ends it. ``T3.run_arc()`` is not replaced.
@@ -4640,6 +4702,8 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
         watch (Callable): Called with 'constructor' and with 'execute' as each of them begins.
         constructor_error (Exception): Raised by the constructor before it touches the log.
         asked (list): Filled with the labels of the species and of the reactions that each ARC run gets.
+        by_switches (bool): Whether a species has no entry in the thermo library if its own switches, or the one of the
+                            whole run, ask for none, as in ARC. By default each computed species has one.
         **arc_run: Arguments of ``write_arc_run()``. By default all that ARC is asked for is computed.
 
     Returns:
@@ -4650,7 +4714,7 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
     class ARCStandIn:
         # T3 reads the names of these arguments, and removes any other key from its qm block.
         def __init__(self, project=None, project_directory=None, species=None, reactions=None, job_types=None,
-                     level_of_theory=None):
+                     level_of_theory=None, compute_thermo=True):
             if watch is not None:
                 watch('constructor')
             if constructor_error is not None:
@@ -4660,6 +4724,10 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
             self.dicts = {'species': [spc if isinstance(spc, dict) else spc.as_dict() for spc in species or []],
                           'reactions': [rxn if isinstance(rxn, dict) else rxn.as_dict() for rxn in reactions or []]}
             self.species = [spc['label'] for spc in self.dicts['species']]
+            self.no_entry = [spc['label'] for spc in self.dicts['species']
+                             if not compute_thermo or not spc.get('compute_thermo', True)
+                             or not spc.get('include_in_thermo_lib', True) or spc.get('e0_only', False)] \
+                if by_switches else []
             self.reactions = [rxn['label'] for rxn in self.dicts['reactions']]
             if os.path.isfile(t3.paths['ARC log']):
                 os.replace(t3.paths['ARC log'], f'{t3.paths["ARC log"]}.old')
@@ -4677,7 +4745,7 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
                 asked.append((self.species, self.reactions))
             write_arc_run(t3, **{'species': {label: True for label in self.species},
                                  'reactions': {label: True for label in self.reactions},
-                                 'rates': self.reactions or None, **arc_run})
+                                 'rates': self.reactions or None, 'no_entry': self.no_entry, **arc_run})
 
     monkeypatch.setattr(t3_main, 'ARC', ARCStandIn)
     return runs
@@ -5565,7 +5633,7 @@ def build_t3_with_input_species(project_directory: str, monkeypatch, species: li
         species, reactions = INPUT_SPECIES, [INPUT_REACTION] if reactions is None else reactions
     t3.qm['species'], t3.qm['reactions'] = [dict(entry) for entry in species], [dict(rxn) for rxn in reactions or []]
     asked = []
-    arc_runs = replace_arc_class(t3, monkeypatch, asked=asked, **arc_run)
+    arc_runs = replace_arc_class(t3, monkeypatch, asked=asked, by_switches=True, **arc_run)
     return t3, rmg_runs, arc_runs, asked
 
 
@@ -5691,6 +5759,73 @@ def test_input_species_twice_with_thermo_asked_for_once(minimal_project_director
     assert get_states(t3) == {'s0_water': (T3Status.SKIPPED, f'ARC computed no thermo: {NO_THERMO}')}
     entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['species']
     assert entry.get('compute_thermo', True)
+
+
+WATER = {'label': 'water', 'smiles': 'O'}
+NO_ENTRY_WANTED = [pytest.param({'include_in_thermo_lib': False}, id='not for the library'),
+                   pytest.param({'e0_only': True}, id='energy alone')]
+
+
+@pytest.mark.parametrize('chosen_by_t3', [False, True], ids=['of the qm block', 'chosen by T3'])
+def test_review_no_thermo_asked_for_at_all(minimal_project_directory, monkeypatch, chosen_by_t3):
+    """With ``compute_thermo: false`` for the whole run, ARC writes no thermo library, and no species is skipped."""
+    t3, _, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                                     species=[] if chosen_by_t3 else [WATER])
+    t3.t3['options']['all_core_species'] = chosen_by_t3
+    t3.qm['compute_thermo'] = False
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert [iteration for iteration, _ in arc_runs] == [1 if chosen_by_t3 else 0]
+    assert not os.path.exists(t3.paths['T3 thermo lib'])
+    assert t3.species and set(get_states(t3).values()) == {(T3Status.CONVERGED, None)}
+    assert warnings_and_errors(log) == []
+
+
+@pytest.mark.parametrize('wish', NO_ENTRY_WANTED)
+def test_review_no_entry_asked_for(minimal_project_directory, monkeypatch, wish):
+    """The user wants no entry of one species. This is no failure, and ARC gets the switches as the user wrote them."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=[{**WATER, **wish}, {'label': 'CH4', 'smiles': 'C'}])
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert list(read_thermo_library(t3.paths['T3 thermo lib'])) == ['s1_CH4']
+    assert get_states(t3) == {'s0_water': (T3Status.CONVERGED, None), 's1_CH4': (T3Status.CONVERGED, None)}
+    assert warnings_and_errors(log) == []
+    arc_input = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))
+    species = ARCSpecies(species_dict=arc_input['species'][0])
+    alone = ARCSpecies(species_dict={**WATER, **wish})
+    assert species.compute_thermo is True
+    assert (species.include_in_thermo_lib, species.e0_only) == (alone.include_in_thermo_lib, alone.e0_only)
+
+
+@pytest.mark.parametrize('wish', NO_ENTRY_WANTED)
+@pytest.mark.parametrize('first', [False, True], ids=['entry wanted by the second', 'entry wanted by the first'])
+def test_review_one_of_two_entries_wants_the_thermo_in_the_library(minimal_project_directory, monkeypatch, wish, first):
+    """Of two entries of one molecule, one wants its thermo in the library: ARC is asked for it, and it is judged."""
+    entries = [WATER, {'label': 'steam', 'smiles': 'O', **wish}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=entries if first else entries[::-1],
+                                              thermo_failures={'s0_water': NO_THERMO, 's0_steam': NO_THERMO})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert list(get_states(t3).values()) == [(T3Status.SKIPPED, f'ARC computed no thermo: {NO_THERMO}')]
+    entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['species']
+    species = ARCSpecies(species_dict=entry)
+    assert (species.compute_thermo, species.include_in_thermo_lib, species.e0_only) == (True, True, False)
+
+
+@pytest.mark.parametrize('wish, switches', [
+    pytest.param({'include_in_thermo_lib': False}, (True, False, False), id='not for the library'),
+    pytest.param({'e0_only': True}, (True, True, True), id='energy alone')])
+@pytest.mark.parametrize('first', [False, True], ids=['no thermo second', 'no thermo first'])
+def test_review_none_of_two_entries_wants_the_thermo_in_the_library(minimal_project_directory, monkeypatch, wish,
+                                                                    switches, first):
+    """Of two entries of one molecule, one wants no thermo. What the other one asks for is computed, and no more."""
+    entries = [{**WATER, 'compute_thermo': False}, {'label': 'steam', 'smiles': 'O', **wish}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=entries if first else entries[::-1])
+    species, = get_queue_of_iteration_0(t3)
+    assert (species.compute_thermo, species.include_in_thermo_lib, species.e0_only) == switches
 
 
 def test_input_species_with_one_label_for_two_molecules(minimal_project_directory, monkeypatch):

@@ -188,6 +188,9 @@ ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_
 SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED, T3Status.FAILED)
 # The thermo methods that are estimates, for which T3 asks ARC to compute the thermo of a species.
 ESTIMATED_THERMO_METHODS = (ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML)
+# In a reason for computing a species: the user wants no entry of it in ARC's thermo library. The words "no need to
+# compute thermo" must not be in it: T3 switches the thermo of a species off by them, see _reasons_switch_thermo_off().
+NOT_IN_LIBRARY = 'its thermo is not for the library'
 
 
 class RMGRunStatus(NamedTuple):
@@ -895,6 +898,23 @@ class T3:
         settings['ts_xyz_guess'] = reaction.get('ts_xyz_guess') or reaction.get('xyz')
         return wells[0], wells[1], settings
 
+    @staticmethod
+    def _join_thermo_switches(first: ARCSpecies, second: ARCSpecies) -> None:
+        """
+        Let the first of two entries of one molecule, which is computed once, ask ARC for what either of them asks for.
+        The thermo gets into ARC's library if one of the entries that ask for thermo wants it there.
+
+        Args:
+            first (ARCSpecies): The entry that ARC gets. Its switches are set.
+            second (ARCSpecies): The other entry.
+        """
+        entries = (first, second)
+        with_thermo = [entry for entry in entries if entry.compute_thermo and not entry.e0_only]
+        include_in_thermo_lib = any(entry.include_in_thermo_lib for entry in with_thermo or entries)
+        e0_only = not with_thermo and any(entry.e0_only for entry in entries)
+        first.compute_thermo = any(entry.compute_thermo for entry in entries)
+        first.include_in_thermo_lib, first.e0_only = include_in_thermo_lib, e0_only
+
     def _store_input_species_and_reactions(self):
         """
         Take the species and reactions that the qm block of the input asks for into T3's store, like those that T3
@@ -936,7 +956,13 @@ class T3:
             label, name = arc_species.label, arc_species.original_label or arc_species.label
             t3_species = T3Species(label=name, mol=arc_species.mol.copy(deep=True), charge=arc_species.charge,
                                    multiplicity=arc_species.multiplicity, thermo_method=ThermoMethod.UNKNOWN)
-            reasons = reason if arc_species.compute_thermo else f'{reason}, no need to compute thermo'
+            # What the user wants is kept in the reasons, which a new start of T3 reads from the store.
+            if not arc_species.compute_thermo:
+                reasons = f'{reason}, no need to compute thermo'
+            elif arc_species.e0_only or not arc_species.include_in_thermo_lib:
+                reasons = f'{reason}, {NOT_IN_LIBRARY}'
+            else:
+                reasons = reason
             key = self.get_species_key(species=t3_species)
             if key in queued_species:
                 first = queued_species[key]
@@ -948,8 +974,7 @@ class T3:
                                      f'give each its own structure by an adjacency list ("adjlist" in place of '
                                      f'"smiles") that shows the unpaired electrons and lone pairs of its spin state.')
                 self.add_species(species=t3_species, reasons=reasons)
-                if arc_species.compute_thermo:
-                    queued_species[key].compute_thermo = True
+                self._join_thermo_switches(first, arc_species)
                 self.logger.info(f'Species {name} of the qm block is the same molecule as {self.species[key].label}, '
                                  f'and is computed once, as {self.species[key].qm_label}.')
             else:
@@ -1773,11 +1798,27 @@ class T3:
         """
         return all('no need to compute thermo' in reason for reason in species.reasons)
 
+    @staticmethod
+    def _reasons_ask_for_entry(species: T3Species) -> bool:
+        """
+        Whether one of the reasons for computing a species asks for its entry in ARC's thermo library. The user may want
+        no thermo of a species, its thermo without an entry, or its energy alone.
+
+        Args:
+            species (T3Species): The species.
+
+        Returns:
+            bool: Whether ARC should write an entry for this species.
+        """
+        return any('no need to compute thermo' not in reason and NOT_IN_LIBRARY not in reason
+                   for reason in species.reasons)
+
     def _select_judged_species(self,
                                arc_labels: dict[int, str],
                                ) -> dict[int, str]:
         """
-        Select the species that must have an entry in ARC's thermo library: those whose thermo T3 asked for.
+        Select the species that must have an entry in ARC's thermo library: those for which T3 or the user asked for
+        one. These are none if ARC was not asked for thermo.
 
         Args:
             arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
@@ -1785,9 +1826,11 @@ class T3:
         Returns:
             dict[int, str]: The selected ones of ``arc_labels``.
         """
+        if not self.qm.get('compute_thermo', True):
+            return dict()
         return {key: label for key, label in arc_labels.items()
                 if self.species[key].thermo_method in ESTIMATED_THERMO_METHODS
-                and not self._reasons_switch_thermo_off(self.species[key])}
+                and self._reasons_ask_for_entry(self.species[key])}
 
     def _select_judged_reactions(self,
                                  arc_labels: dict[int, str],
@@ -1889,19 +1932,22 @@ class T3:
                                          stored_states: dict[int, tuple[T3Status, str | None]],
                                          ) -> None:
         """
-        Give a species that was skipped before the present ARC run its state and cause back, with a warning, if the new
-        value did not get into the project's own thermo library: its entry was refused, or the library could not be read
-        or written. The species would else be converged while a marked entry, or none, stands there. This looks into the
-        library, since the append says nothing of what it refused.
+        Give a species that was skipped or failed before the present ARC run its state and cause back, with a warning,
+        if the new value did not get into the project's own thermo library: its entry was refused, or the library could
+        not be read or written. The species would else be converged while an old entry that ARC marked, or may have
+        marked, or none, stands there. This looks into the library, since the append says nothing of what it refused.
+        A species that was failed gets nothing back if no entry of it was asked for: it is converged without one.
 
         Args:
             arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
             computed_thermo (dict[int, Entry | None]): The entry of each species in ARC's thermo library.
             stored_states (dict[int, tuple[T3Status, str | None]]): The status and its cause from before the run.
         """
+        judged = self._select_judged_species(arc_labels)
         labels = {key: label for key, label in arc_labels.items()
-                  if key in stored_states and stored_states[key][0] == T3Status.SKIPPED
-                  and self.species[key].t3_status == T3Status.CONVERGED}
+                  if key in stored_states and self.species[key].t3_status == T3Status.CONVERGED
+                  and (stored_states[key][0] == T3Status.SKIPPED
+                       or stored_states[key][0] == T3Status.FAILED and key in judged)}
         for key, entry in self._find_thermo_entries('T3 thermo lib', labels).items():
             computed = computed_thermo[key]
             if entry is not None and computed is not None and entry.thermo == computed.thermo:
@@ -1922,7 +1968,7 @@ class T3:
         Set the status of species to ``T3Status.SKIPPED``, with a warning, if T3 asked for their thermo and ARC
         left them out of its thermo library or marked their entry as not reliable. ARC reports success for these.
         A species that has a value of an earlier ARC run keeps the state of that one, see ``_keep_earlier_state()``.
-        A species whose thermo T3 did not ask for stays converged, so an entry of it that ARC marked is not wanted.
+        A species of which no entry was asked for stays converged, so an entry of it that ARC marked is not wanted.
 
         Args:
             arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
@@ -2007,7 +2053,8 @@ class T3:
         If ARC computed a species in an earlier iteration too, its state is that of the value in the project's own
         thermo library: a reliable value takes the place of a marked one, any other new result changes nothing.
         If an older T3 stored the species as failed, a reliable value takes the place of the one in this library, and
-        with any other new result the state is that of this result.
+        with any other new result the state is that of this result. If the library refuses the reliable value, a species
+        that was skipped or failed stays so.
         A value that ARC marked and that T3 did not ask for gets into no library.
 
         Todo:
@@ -4379,8 +4426,9 @@ class T3:
         """
         Put a species that T3 has in its store on ARC's list again, for a new reaction in which it takes part, whatever
         became of it. ARC takes the species of a reaction from this list only, and has no results of an earlier ARC run.
-        ARC is asked for the same as at the first time, see ``add_species()``. The store does not change. Nothing is done
-        if the species is on the list already.
+        ARC is asked for the same as at the first time, see ``add_species()``. For a species of the qm block, the user's
+        wish for no entry in the thermo library holds, but one of which the user wanted the energy alone is computed in
+        full. The store does not change. Nothing is done if the species is on the list already.
 
         Args:
             key (int): The T3 key of the species.
@@ -4392,8 +4440,9 @@ class T3:
             return
         self._add_geometry_of_rmg_block(species.label, qm_species)
         # Not by species_requires_refinement(), which says no for a species that T3 is done with: a new value that ARC
-        # trusts may take the place of a marked one.
-        qm_species.include_in_thermo_lib = species.thermo_method in ESTIMATED_THERMO_METHODS
+        # trusts may take the place of a marked one. If the thermo is not needed at all, run_arc() switches it off.
+        qm_species.include_in_thermo_lib = species.thermo_method in ESTIMATED_THERMO_METHODS \
+            and (self._reasons_ask_for_entry(species) or self._reasons_switch_thermo_off(species))
         self.qm['species'].append(qm_species)
         self.logger.info(f'Species {qm_species.label} was given to ARC before. It is given to ARC again, for a reaction '
                          f'in which it takes part.')
