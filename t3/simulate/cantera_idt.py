@@ -1416,8 +1416,10 @@ class CanteraIDT(SimulateAdapter):
         that time, its steepest rise so far lies there, and the slope of the watched series has fallen below
         :attr:`idt_sa_end_slope` of the steepest one. The known time is needed, since a cool flame gives a rise of its own
         before the ignition. The ignition sample is then the steepest rise of the same series, and the guards, which need
-        the rest of the trace, are not asked again: the point has passed them. A point that they refused is not run. The
-        samples at which the solver stood still are counted in this run, up to its end.
+        the rest of the trace, are not asked again: the point has passed them. The samples at which the solver stood
+        still are counted in this run, up to its end. A point that the guards refused is not run: its detection says
+        why, and names neither a second try nor samples that were passed over, since those are of the run without
+        sensitivities.
 
         Returns:
             (idt, kinetics_sa, thermo_sa, detection) where kinetics_sa and thermo_sa are dicts
@@ -1435,7 +1437,8 @@ class CanteraIDT(SimulateAdapter):
         max_idt = self._horizon(max_idt)
         known_idt, known = self._known_ignition(r, t, p, phi, energy, max_idt)
         if known is not None and known.refusal is not None:
-            return None, dict(), dict(), known
+            # There is no run with sensitivities, and a second try and passed samples are those of the run without them.
+            return None, dict(), dict(), replace(known, passed_over=0, stall_was_steepest=False, second_try_atol=None)
         watches_temperature = self.idt_criterion == 'max_dTdt'
         watchable = self._watchable_species()
         series = 0 if known is None or watches_temperature else watchable.index(known.watched)

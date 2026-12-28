@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from unittest import mock
 
 import cantera as ct
@@ -934,6 +935,62 @@ def test_stalls_are_reported_for_the_run_that_had_them(tmp_path, stall_in, passe
     (known,) = adapter.detections.values()
     assert (known.passed_over, result[3].passed_over) == passed_over
     assert point['refusal'] is None and point.get('samples_passed_over', 0) == passed_over[1]
+
+
+OF_ANOTHER_RUN = {'second_try_atol', 'samples_passed_over', 'stall_was_steepest'}
+
+
+def test_forward_report_names_no_second_try_of_a_run_that_was_not_made(tmp_path):
+    """
+    Hydrogen at 800 K: the run without sensitivities needs its second try and finds no ignition, so there is no run with
+    sensitivities. The file on the refused points has the second try, the report on the sensitivities the reason alone.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=800, time=0.5, idt_sa_method='forward')
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    made = list()
+
+    def make(reactors):
+        network = StoppingNetwork(reactors)
+        network.calls, network.limit = 280, 1e-21  # It stops after 20 steps: the whole run has fewer than 300.
+        made.append(network)
+        return network
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        adapter.simulate()
+        adapter.get_sa_coefficients()
+    assert [network.atol for network in made] == [1e-20, 1e-22]
+    assert not any(network.n_sensitivity_params for network in made)
+    listed = read_yaml_file(adapter.refused_points_path)
+    assert listed['second_tries'] == [{'reactor': 0, 'T': 800.0, 'P': 1.0, 'phi': 0, 'second_try_atol': 1e-22}]
+    (refused,), (reactor,) = listed['refused_points'], read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    (point,) = reactor['points']
+    assert point['idt'] is None and point['idt_species'] == 'OH(4)'
+    assert (point['refusal'], point['horizon_ended']) == (refused['refusal'], refused['horizon_ended'])
+    assert OF_ANOTHER_RUN & point.keys() == set()
+
+
+@pytest.mark.parametrize('of_the_other_run', [{'passed_over': 3, 'stall_was_steepest': True},
+                                              {'second_try_atol': 1e-22}])
+def test_forward_report_of_a_refused_point_beside_points_that_ignite(tmp_path, of_the_other_run):
+    """
+    Each run without sensitivities had a second try, or samples that were passed over. The refused point has its reason,
+    its species and whether it still heated, and nothing of that run. The others have the record of their own run with
+    sensitivities.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=[800, 1000, 1050], time=0.5, idt_sa_method='forward')
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.detections = {key: replace(detection, **of_the_other_run) for key, detection in adapter.detections.items()}
+    known = {T: detection for (_, _, _, T), detection in adapter.detections.items()}
+    adapter.get_sa_coefficients()
+    (reactor,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    refused, *ignited = reactor['points']
+    assert refused == {'phi': 0, 'P': 1.0, 'T': 800.0, 'idt': None, 'idt_species': known[800.0].watched,
+                       'refusal': known[800.0].refusal.value, 'horizon_ended': known[800.0].horizon_ended}
+    assert [point['T'] for point in ignited] == [1000.0, 1050.0]
+    assert ignited[0]['idt'] == pytest.approx(0.37799, rel=1e-3)
+    assert [OF_ANOTHER_RUN & point.keys() for point in ignited] == [set(), set()]
 
 
 # ---------------------------------------------------------------------------
