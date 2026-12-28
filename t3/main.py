@@ -469,6 +469,7 @@ class T3:
         sa_dict (dict): Dictionary with keys of `kinetics`, `thermo`, and `time`.
         idt_refusal_summaries (Dict[int, str]): What was logged on the IDT working points without a detected ignition,
                                                 keyed by T3 iteration. An iteration without such points has no entry.
+        idt_partial_ignition_summaries (Dict[int, str]): The same for the IDT working points that ran to a later end.
         named_pending_labels (set): The QM labels of the pending species and reactions that a warning of this T3 run
                                     already named.
     """
@@ -487,6 +488,7 @@ class T3:
         self.sa_dict = None
         self.sa_dict_idt = None
         self.idt_refusal_summaries = dict()
+        self.idt_partial_ignition_summaries = dict()
         self.named_pending_labels = set()
         self.sa_observables = list()
         self.t0 = datetime.datetime.now()  # initialize the timer as datetime object
@@ -668,8 +670,8 @@ class T3:
         If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
         If RMG was stopped before it wrote its model, that error is logged, and raised at the end.
-        The species, reaction and refused IDT point summaries, and what was not refined, are logged in each of
-        these cases.
+        The species and reaction summaries, those of the IDT points that were refused or ran to a later end, and what
+        was not refined, are logged in each of these cases.
 
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
@@ -686,6 +688,7 @@ class T3:
         self.logger.log_species_summary(species_dict=self.species)
         self.logger.log_reactions_summary(reactions_dict=self.reactions)
         self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
+        self.logger.log_idt_partial_ignitions_summary(summaries=self.idt_partial_ignition_summaries)
         self.logger.log_refinement_outcome(species_dict=self.species, reactions_dict=self.reactions)
         self.logger.log_footer()
         delete_root_rmg_log(project_directory=self.project_directory)
@@ -781,6 +784,9 @@ class T3:
                     idt_simulate_adapter.simulate()
                     if idt_simulate_adapter.refusal_summary is not None:
                         self.idt_refusal_summaries[self.iteration] = idt_simulate_adapter.refusal_summary
+                    if idt_simulate_adapter.partial_ignition_summary is not None:
+                        self.idt_partial_ignition_summaries[self.iteration] = \
+                            idt_simulate_adapter.partial_ignition_summary
                     self.sa_dict_idt = idt_simulate_adapter.get_sa_coefficients()
                     self.check_sa_coefficients(idt_simulate_adapter)
                     exp_path = self.t3['sensitivity'].get('experimental_idt_path')

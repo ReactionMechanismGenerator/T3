@@ -229,6 +229,8 @@ class CanteraIDT(SimulateAdapter):
         self.detections: dict[tuple, Detection] = dict()
         # What simulate() logged on the refused points of the nominal run, None when no point was refused.
         self.refusal_summary: str | None = None
+        # What simulate() logged on the points of the nominal run that ran to a later end, None when there was none.
+        self.partial_ignition_summary: str | None = None
         # The parameters brute-force SA perturbs at each point that ignited in the nominal run, by descending rate of
         # progress: sa_selection[(r, φ, P, T)][token] = [index, ...]. None when neither idt_sa_top_rop key is set,
         # and until simulate() has run.
@@ -294,6 +296,7 @@ class CanteraIDT(SimulateAdapter):
         """
         Simulate the mechanism and compute ignition delay times for every working point.
         If points were refused, one warning gives their number and the file that lists them (:attr:`refusal_summary`).
+        So does one for the points that ran to a later end (:attr:`partial_ignition_summary`).
         """
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
@@ -305,9 +308,11 @@ class CanteraIDT(SimulateAdapter):
         self.detections = detections
         self.sa_selection = selection
         self.refusal_summary = self._summarize_refused_points()
-        if self.refusal_summary is not None:
-            # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
-            (self.logger or py_logger).warning(self.refusal_summary)
+        self.partial_ignition_summary = self._summarize_partial_ignitions()
+        for summary in (self.refusal_summary, self.partial_ignition_summary):
+            if summary is not None:
+                # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
+                (self.logger or py_logger).warning(summary)
 
     @property
     def refused_points_path(self) -> str:
@@ -328,6 +333,37 @@ class CanteraIDT(SimulateAdapter):
                     f'They are listed in {self.refused_points_path}.')
         return (f'No ignition was detected at {refused} of {points} IDT working points; they have no IDT. '
                 f'They are listed in {self.refused_points_path}.')
+
+    def _summarize_partial_ignitions(self) -> str | None:
+        """
+        Return one line on the points of the nominal run that ran to a later end (:meth:`_run_longer`): their number,
+        what the longer runs showed, each point whose time can depend on the end of the run, and the file that lists
+        them all. ``None`` when there is no such point.
+        """
+        partial_points = {key: detection for key, detection in self.detections.items() if detection.runs}
+        if not partial_points:
+            return None
+        dependent = [f'reactor {r}, T={T} K, P={P} bar, phi={phi}'
+                     for (r, phi, P, T), detection in partial_points.items() if not detection.independent_of_end]
+        moved = sum(detection.independent_of_end and detection.max_idt is not None
+                    for detection in partial_points.values())
+        stayed = len(partial_points) - len(dependent) - moved
+        return (f'The run of {len(partial_points)} of {len(self.detections)} IDT working points ended with under '
+                f'{PARTIAL_REACTION:g} of the temperature rise at full reaction, so its IDT could be that of the first '
+                f'of two stages. T3 ran these points again to later ends. Of their IDTs, {moved} moved, {stayed} '
+                f'stayed, and {len(dependent)} can depend on the end of the run'
+                f'{": " + "; ".join(dependent) if dependent else ""}. '
+                f'They are listed in {self.refused_points_path}. A larger sensitivity.max_idt saves the longer runs.')
+
+    def _describe_partial_ignitions(self, detections: dict[tuple, Detection]) -> list[dict]:
+        """
+        Return one entry for each point that ran to a later end: its condition and :func:`describe_longer_runs`.
+
+        Args:
+            detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
+        """
+        return [{'reactor': r, 'T': T, 'P': P, 'phi': phi, **describe_longer_runs(detection)}
+                for (r, phi, P, T), detection in detections.items() if detection.runs]
 
     def simulate_idt_for_all_reactors(self,
                                       save_yaml: bool = True,
@@ -391,7 +427,8 @@ class CanteraIDT(SimulateAdapter):
         use, and per refused point its condition (T in K, P in bar, φ keyed as in the IDT dict) and its reason.
         If the solver stood still at a sample of any point, refused or not, ``stalled_points`` lists each such point
         with the number of its samples that were passed over; at a point that is not listed there was none.
-        In the same way, ``second_tries`` lists each point whose run is a second try, with the absolute tolerance of it.
+        In the same way, ``second_tries`` lists each point whose run is a second try, with the absolute tolerance of it,
+        and ``partial_ignitions`` each point that ran to a later end, with its runs.
 
         Args:
             detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
@@ -411,6 +448,9 @@ class CanteraIDT(SimulateAdapter):
                         for (r, phi, P, T), detection in detections.items() if detection.second_try_atol is not None]
         if second_tries:
             content['second_tries'] = second_tries
+        partial_ignitions = self._describe_partial_ignitions(detections)
+        if partial_ignitions:
+            content['partial_ignitions'] = partial_ignitions
         return content
 
     def _check_refused_share(self, detections: dict[tuple, Detection], refused_points_path: str | None) -> None:
@@ -1288,6 +1328,9 @@ class CanteraIDT(SimulateAdapter):
                                           )
         if self.sa_selection is not None:
             report['selection'] = self._describe_sa_selection()
+        partial_ignitions = self._describe_partial_ignitions(self.detections)
+        if partial_ignitions:
+            report['partial_ignitions'] = partial_ignitions
         if sa_second_tries:
             report['second_tries'] = self._describe_sa_second_tries(sa_second_tries)
             (self.logger or py_logger).warning(
@@ -1571,7 +1614,7 @@ class CanteraIDT(SimulateAdapter):
         d ln[observable]/d ln p at another species' ignition time. Each such point logs
         one info line, and each reactor with any logs one warning carrying their count.
         The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and
-        each point's ``idt_species``.
+        each point's ``idt_species``, and the runs of a point that ran to a later end.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -1628,6 +1671,9 @@ class CanteraIDT(SimulateAdapter):
 
             for T, P, X, phi in points:
                 key_phi = phi if phi is not None else 0
+                nominal = self.detections.get((r, key_phi, P, T))
+                partial_ignition = {'partial_ignition': describe_longer_runs(nominal)} \
+                    if nominal is not None and nominal.runs else dict()
                 end = self._point_horizon((r, key_phi, P, T))
                 idt, kin_sa, thermo_sa, detection = self._simulate_idt_forward_sa(
                     r=r, t=T, p=P, x=X, phi=phi, infile=infile, max_idt=end,
@@ -1638,7 +1684,8 @@ class CanteraIDT(SimulateAdapter):
                                                  'refusal': None if detection.refusal is None else detection.refusal.value,
                                                  'horizon_ended': detection.horizon_ended,
                                                  **describe_stall(detection),
-                                                 **describe_second_try(detection.second_try_atol)})
+                                                 **describe_second_try(detection.second_try_atol),
+                                                 **partial_ignition})
                 if idt is None:
                     horizon = (f'; the trace ended while the mixture was still heating at max_idt = {end:g} s, '
                                f'raise sensitivity.max_idt' if detection.horizon_ended else '')
@@ -2425,7 +2472,8 @@ def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
     Blind under ``energy='off'``: the temperature is held, so it never rises and this is always False. No IDT
     call site integrates with ``energy='off'``.
     Also blind to a horizon that ends between two heat-release stages: the first stage's steepest rise sits
-    mid-trace, so this is False and that stage can be reported as the ignition.
+    mid-trace, so this is False. :meth:`CanteraIDT._run_longer` runs such a point again to a later end. Other callers,
+    e.g. the plain adapters, still take that stage for the ignition.
 
     Args:
         time_history (ct.SolutionArray): The trace, with a ``t`` extra column.
@@ -2542,6 +2590,18 @@ def describe_second_try(atol: float | None) -> dict:
         atol (float | None): The absolute tolerance of the second try, see :attr:`Detection.second_try_atol`.
     """
     return dict() if atol is None else {'second_try_atol': atol}
+
+
+def describe_longer_runs(detection: Detection) -> dict:
+    """
+    Return what the record of a point that ran to a later end says on it: all its runs, whether its ignition time moved
+    from that of the first one, and whether that time is independent of the end of the run.
+
+    Args:
+        detection (Detection): The detection of the point, with :attr:`Detection.runs`.
+    """
+    return {'runs': [dict(run) for run in detection.runs], 'moved': detection.max_idt is not None,
+            'independent_of_end': detection.independent_of_end}
 
 
 def describe_refusal(detection: Detection) -> str:

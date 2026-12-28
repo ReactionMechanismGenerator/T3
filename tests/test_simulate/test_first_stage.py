@@ -8,6 +8,8 @@ A run that ends between two stages of an ignition: T3 does not give the first st
 """
 
 import logging
+import os
+import re
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
@@ -38,6 +40,11 @@ def _simulate(tmp_path, model, mix, T, P, end, method='CanteraIDT', **sensitivit
     return t3, adapter, adapter.reactor_idt_dict[0][0][P][T]
 
 
+def _partial_ignitions(adapter):
+    """The entries of the file on the refused points for the points with longer runs, ``None`` if it has no such key."""
+    return read_yaml_file(adapter.refused_points_path).get('partial_ignitions')
+
+
 @contextmanager
 def _counted_networks():
     """Yields the list of the solvers' networks that are made meanwhile, which is one for each run."""
@@ -57,8 +64,11 @@ def _counted_networks():
     (CH4_MODEL, CH4_MIX, 1300, 3e-4, 'CanteraRCM', 1.2577e-4, 0.019, 9.2507e-4),
 ], ids=['heptane', 'methane_constant_volume', 'methane_constant_pressure'])
 def test_first_stage_is_not_given_as_the_ignition(tmp_path, model, mix, T, end, method, first, part, expected):
-    """The run ends between the two stages. The time is that of the run to ten times the end, which ignited."""
-    _, adapter, idt = _simulate(tmp_path, model, mix, T, 10, end, method)
+    """
+    The run ends between the two stages. The time is that of the run to ten times the end, which ignited. The file has
+    both runs, and T3's log has one warning.
+    """
+    t3, adapter, idt = _simulate(tmp_path, model, mix, T, 10, end, method)
     assert idt == pytest.approx(expected, rel=1e-3)
     (detection,) = adapter.detections.values()
     assert detection.independent_of_end is True and detection.max_idt == pytest.approx(10 * end)
@@ -66,6 +76,11 @@ def test_first_stage_is_not_given_as_the_ignition(tmp_path, model, mix, T, end, 
     first_run, longer_run = detection.runs
     assert first_run['idt'] == pytest.approx(first, rel=1e-3) and longer_run['idt'] == idt
     assert first_run['part_of_full_reaction'] == pytest.approx(part, rel=0.03)
+    assert _partial_ignitions(adapter) == [{'reactor': 0, 'T': T, 'P': 10, 'phi': 0, 'runs': [first_run, longer_run],
+                                            'moved': True, 'independent_of_end': True}]
+    (warning,) = _log_lines(t3, 'warning', 'later ends')
+    assert '1 of 1 IDT working points' in warning and '1 moved, 0 stayed' in warning
+    assert adapter.refused_points_path in warning and 'reactor 0' not in warning
 
 
 def test_first_stage_question_at_a_thin_mixture_that_ignited(tmp_path):
@@ -74,13 +89,17 @@ def test_first_stage_question_at_a_thin_mixture_that_ignited(tmp_path):
     which keeps the time. It is an ignition, since the fuel is gone at that time.
     """
     with _counted_networks() as made:
-        _, adapter, idt = _simulate(tmp_path, CH4_MODEL, THIN_MIX, 2200, 1, 2e-3)
+        t3, adapter, idt = _simulate(tmp_path, CH4_MODEL, THIN_MIX, 2200, 1, 2e-3)
     assert idt == pytest.approx(4.60e-4, rel=5e-3)
     assert [network.time >= 0.02 for network in made] == [False, True]
     (detection,) = adapter.detections.values()
     assert detection.independent_of_end is True and detection.max_idt is None and len(detection.runs) == 2
     assert detection.runs[0]['part_of_full_reaction'] == pytest.approx(0.35, abs=0.02)
     assert detection.part_of_full_reaction == detection.runs[0]['part_of_full_reaction']
+    assert _partial_ignitions(adapter) == [{'reactor': 0, 'T': 2200, 'P': 1, 'phi': 0, 'runs': list(detection.runs),
+                                            'moved': False, 'independent_of_end': True}]
+    (warning,) = _log_lines(t3, 'warning', '')
+    assert '0 moved, 1 stayed' in warning
     trace = adapter._integrate_point(t=2200, p=1, x=THIN_MIX, infile=adapter.paths['cantera annotated'], max_idt=2e-3)
     assert trace.t[detection.index] == idt
     assert trace.X[detection.index, trace.species_index('methane(1)')] < 0.02 * THIN_MIX['methane(1)']
@@ -92,8 +111,42 @@ def test_first_stage_question_is_not_asked_of_a_whole_ignition(tmp_path):
         t3, adapter, idt = _simulate(tmp_path, CH4_MODEL, CH4_MIX, 1300, 10, 1.0)
     assert idt == pytest.approx(7.2396e-4, rel=1e-3)
     assert len(made) == 1
-    assert 'partial_ignitions' not in read_yaml_file(adapter.refused_points_path)
+    assert _partial_ignitions(adapter) is None
     assert _log_lines(t3, 'warning', '') == []
+
+
+def test_first_stage_warning_names_the_points_that_can_depend_on_the_end(tmp_path):
+    """
+    Four points: a whole ignition, a time that moved, one that stayed, and one that moved but can still depend on the
+    end of the run. The one warning counts each point once, and names the last one alone.
+    """
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=[1000, 1100, 1200, 1300], P=10)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    runs = tuple({'max_idt': end, 'idt': 1.0, 'part_of_full_reaction': 0.1} for end in (5.0, 50.0, 500.0))
+    of_an_ignition = {'index': 1, 'refusal': None, 'horizon_ended': False, 'watched': None, 'peak': None}
+    made_up = iter([Detection(**of_an_ignition),
+                    Detection(**of_an_ignition, runs=runs[:2], max_idt=50.0, independent_of_end=True),
+                    Detection(**of_an_ignition, runs=runs[:2], independent_of_end=True),
+                    Detection(**of_an_ignition, runs=runs, max_idt=500.0, independent_of_end=False)])
+    with mock.patch.object(adapter, '_detect_point', side_effect=lambda *args, **kwargs: (1.0, next(made_up))):
+        adapter.simulate()
+    (warning,) = _log_lines(t3, 'warning', '')
+    assert '3 of 4 IDT working points' in warning and '1 moved, 1 stayed' in warning
+    assert '1 can depend on the end of the run' in warning
+    assert [(float(T), float(P)) for T, P in re.findall(r'T=(\S+) K, P=(\S+) bar', warning)] == [(1300, 10)]
+    assert [(entry['T'], entry['moved'], entry['independent_of_end']) for entry in _partial_ignitions(adapter)] == \
+        [(1100, True, True), (1200, False, True), (1300, True, False)]
+
+
+def test_first_stage_figure_is_that_of_the_later_run(tmp_path):
+    """The figure of the point is, byte for byte, that of T3 with the end of the longer run as ``max_idt``."""
+    figures = list()
+    for name, end in (('cut', 1.6e-3), ('whole', 1.6e-2)):
+        _, adapter, _ = _simulate(tmp_path / name, HEPTANE_MODEL, HEPTANE_MIX, 800, 10, end)
+        with open(os.path.join(adapter.paths['figs'], 'IDTs', 'R0_10.00_bar_800.00_K.png'), 'rb') as f:
+            figures.append(f.read())
+    assert figures[0] == figures[1]
 
 
 REFUSED, STOPPED = 'refused', 'stopped'
@@ -162,16 +215,28 @@ def test_first_stage_solver_that_stops_in_a_longer_run(tmp_path):
                                          {'idt_sa_method': 'forward', 'idt_criterion': 'max_radical_dt'}],
                          ids=['brute_force', 'forward', 'forward_by_the_highest_radical'])
 def test_first_stage_sensitivities_are_those_of_the_later_run(tmp_path, sensitivity):
-    """All coefficients are bit for bit those of T3 with the end of the longer run as ``max_idt``."""
-    coefficients = list()
+    """
+    All coefficients are bit for bit those of T3 with the end of the longer run as ``max_idt``. The report has the runs
+    of the point, as the file on the refused points has them.
+    """
+    coefficients, entries, listed = list(), list(), list()
     for name, end in (('cut', 3e-4), ('whole', 3e-3)):
         _, adapter, _ = _simulate(tmp_path / name, CH4_MODEL, CH4_MIX, 1300, 10, end, **sensitivity)
         adapter.get_sa_coefficients()
         content = read_yaml_file(adapter.paths['SA IDT dict'])
         coefficients.append({token: content[token]['IDT'][0][0][10][1300] for token in ('kinetics', 'thermo')})
+        report = read_yaml_file(adapter.paths['SA IDT report'])
+        if report['method'] == 'brute_force':
+            entries.append(report.get('partial_ignitions'))
+        else:
+            (point,) = report['reactors'][0]['points']
+            entries.append([{'reactor': 0, 'T': point['T'], 'P': point['P'], 'phi': point['phi'],
+                             **point['partial_ignition']}] if 'partial_ignition' in point else None)
+        listed.append(_partial_ignitions(adapter))
     cut, whole = coefficients
     assert whole['kinetics'] and whole['thermo']
     assert cut['kinetics'] == whole['kinetics'] and cut['thermo'] == whole['thermo']
+    assert entries[0] and entries == listed and entries[1] is None
 
 
 @pytest.mark.parametrize('model, mix, T, P, end', [
@@ -206,7 +271,7 @@ def test_first_stage_equilibrium_that_is_not_known(tmp_path, stand_in):
         t3, adapter, idt = _simulate(tmp_path, CH4_MODEL, CH4_MIX, 1300, 10, 3e-4)
     assert idt == pytest.approx(1.2745e-4, rel=1e-3)
     assert len(made) == 1
-    assert 'partial_ignitions' not in read_yaml_file(adapter.refused_points_path)
+    assert _partial_ignitions(adapter) is None
     assert _log_lines(t3, 'warning', '') == []
 
 

@@ -199,9 +199,18 @@ t3:
     max_idt: 1.0  # optional, integration horizon of every IDT trace (production and both SA
                   # methods), Units: s, default: 1.0. A point whose trace ends while the
                   # mixture is still heating is refused with a warning; raise this to resolve it.
-                  # A horizon ending between two heat-release stages is not detected and can
-                  # report the first stage as the ignition, so set this well above the
-                  # longest expected IDT.
+                  # A horizon can also end between two heat-release stages. So if a trace with an
+                  # IDT reached under half of the temperature rise at full reaction (chemical
+                  # equilibrium), T3 runs this point again to 10 times max_idt, and if needed to
+                  # 100 times. It takes the new IDT if it differs by over 1 %, and the
+                  # sensitivities of the point are then those of the longer trace. An IDT that
+                  # stays does not depend on the end of the trace, but this alone does not make
+                  # it that of an ignition: an early small rise stays as well. If neither longer
+                  # trace settles it, the IDT is marked as one that can depend on the end.
+                  # Set max_idt well above the longest expected IDT: it saves the longer runs.
+                  # Not found are a first stage that itself reaches half of the full reaction,
+                  # and an ignition after max_idt at a point that is refused. A point of an
+                  # experiment (experimental_idt_path) does not run longer.
     max_idt_refusal_fraction: 1.0  # optional, from 0 to 1, default: 1, which never fails. The run fails
                                    # when the share of IDT working points without a detected ignition is
                                    # above this limit. The share is taken of all IDT working points of one
@@ -218,6 +227,13 @@ t3:
                                    # If the solver stops with an error at a point, T3 makes this run once
                                    # more at 1/100 of its absolute tolerance, with a warning in t3.log, and
                                    # second_tries in the file lists the point with the tolerance used.
+                                   # partial_ignitions in the file lists each point that ran again to a
+                                   # later end (see max_idt): the end, the IDT and the part of full
+                                   # reaction of each of its runs, whether the IDT moved, and
+                                   # independent_of_end, which is false if the IDT can depend on the end
+                                   # of the run. t3.log counts these points after the simulation and at
+                                   # its end, and names each one with false. SA/sa_idt_report.yaml has
+                                   # the same entries.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,
