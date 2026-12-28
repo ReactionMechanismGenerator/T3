@@ -1350,7 +1350,8 @@ def test_ignition_time_without_a_stop_says_nothing_of_a_second_try(tmp_path, kin
         logger_owner, *record = _forward_report(tmp_path, idt_criterion='max_radical_dt')
     elif kind in IGNITION_METHODS:
         logger_owner, *record = _ignition_time(tmp_path, kind)
-        assert not record.pop()
+        second_tries = record.pop()
+        assert not second_tries
     else:
         logger_owner, record = _run_ignition_adapter(tmp_path, kind)
     assert 'second_tr' not in repr(record)
