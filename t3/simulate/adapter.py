@@ -6,6 +6,8 @@ RMG, RMS, or Cantera.
 
 from abc import ABC, abstractmethod
 
+from t3.common import ATOL_ENERGY_ON
+
 
 class SimulateAdapter(ABC):
     """
@@ -30,6 +32,16 @@ class SimulateAdapter(ABC):
     def resolve_sa_atol(self, sa_atol: float | None) -> float:
         """Return the user's absolute tolerance of the sensitivity coefficients, or the adapter's own if it is ``None``."""
         return self.default_sa_atol if sa_atol is None else sa_atol
+
+    def resolve_atol(self, atol: float) -> float:
+        """Return the absolute tolerance of the solver: the user's, or ``ATOL_ENERGY_ON`` if that is tighter and the energy is on."""
+        return min(atol, ATOL_ENERGY_ON) if self.energy_on else atol
+
+    def report_atol(self) -> None:
+        """Say in the log which absolute tolerance the solver gets, if it is not the user's. Call it where a run starts."""
+        if self.atol != self.given_atol and self.logger is not None:
+            self.logger.info(f'The solver runs with atol = {self.atol:g}, since an ignition needs a tighter one than the '
+                             f'{self.given_atol:g} of the model block.')
 
     @abstractmethod
     def set_up(self):
@@ -63,10 +75,12 @@ class SimulateAdapter(ABC):
     def get_idt_by_T(self):
         """
         Finds the ignition point by approximating dT/dt as a first order forward difference
-        and then finds the point of maximum slope.
+        and then finds the point of maximum slope. A mixture that did not ignite has no ignition time.
 
         Returns:
             idt_dict (dict): Dictionary whose keys include 'idt' and 'idt_index' and whose values are lists of
                              the ignition delay time in seconds and index at which idt occurs respectively.
+                             The Cantera reactors with the energy equation on give None for both at a condition
+                             that did not ignite.
         """
         pass

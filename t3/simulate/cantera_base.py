@@ -14,12 +14,15 @@ import cantera as ct
 import numpy as np
 from abc import abstractmethod
 from collections.abc import Iterator
+from enum import Enum
+from functools import partial
 
 from t3.common import (convert_termination_time_to_seconds, get_observable_label_from_header,
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, step_within
+from t3.utils.cantera_network import (check_solver_progress, counting_samples, load_model, run_with_second_try, slope_counts,
+                                      step_within)
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -92,6 +95,94 @@ def match_species_label(label: str, species_names: list[str]) -> list[str]:
     return [name for name in species_names if remove_numeric_parentheses(name) == label]
 
 
+class Refusal(str, Enum):
+    """
+    Why a search for the ignition reports none for a trace.
+
+    One member per distinct clause. ``STALLED``, ``LATE_INDEX``, ``BEFORE_1E_12_S`` and ``SMALL_RISE`` are the clauses of
+    :func:`find_steepest_heating`. In the shared detection of the ignition adapters,
+    :func:`t3.simulate.cantera_idt.find_idt_index`, ``FEW_SAMPLES``, ``STALLED``, ``LATE_INDEX`` and ``BEFORE_1E_12_S`` serve
+    every criterion, ``SMALL_RISE`` serves ``max_dTdt`` only, and the other members serve the radical criteria
+    (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
+    in which they are checked; a later clause may also hold.
+
+    ``HORIZON_ENDED`` is the radical criteria's last clause: the trace ended while the mixture was still
+    heating (:func:`t3.simulate.cantera_idt.trace_ended_heating`). Under ``max_dTdt`` such a trace is already refused as
+    ``LATE_INDEX``.
+    """
+    FEW_SAMPLES = 'fewer than two samples'
+    SMALL_RISE = 'temperature rise under 50 K'
+    NO_RADICAL_LABEL = 'no radical label'
+    ALL_ZERO = 'all-zero trace'
+    STALLED = 'the solver stood still at every sample'
+    LATE_INDEX = 'steepest rise in the last 10 samples'
+    BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
+    NO_GROWTH = 'peak under 100 times the first sample'
+    BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
+    HORIZON_ENDED = 'trace ended while the mixture was still heating'
+
+
+def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int | None:
+    """
+    Return the index of the steepest rise of ``values`` over ``times``: the argmax of the forward difference
+    quotient over the samples that count, or ``None`` if the solver stood still at every one
+    (:func:`t3.utils.cantera_network.slope_counts`) or if there is one sample alone.
+
+    Args:
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time.
+    """
+    counting = np.flatnonzero(counting_samples(times)[:-1])
+    if not len(counting):
+        return None
+    return int(counting[np.argmax(np.diff(values)[counting] / np.diff(times)[counting])])
+
+
+def _is_late_index(index: int, times: np.ndarray, values: np.ndarray) -> bool:
+    """
+    The late-index rule: whether a trace has fewer than 10 samples from its steepest rise on, that one included.
+
+    Samples between which the solver stood still are one sample here, however many they are, so only the steps over
+    which it moved are counted. ``index`` is never at a stall, but the steepest rise can be: if the last samples of a
+    run are all at stalls, ``index`` is far before its end. So the trace is judged from the later of the two.
+
+    Args:
+        index (int): The steepest-rise index that :func:`_steepest_rise_index` found.
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time.
+    """
+    steps = np.diff(times)
+    moved = np.flatnonzero(slope_counts(times[:-1], np.inf, steps))
+    steepest = moved[np.argmax(np.diff(values)[moved] / steps[moved])]
+    return 1 + np.count_nonzero(moved >= max(index, steepest)) < 10
+
+
+def find_steepest_heating(times: np.ndarray, temperatures: np.ndarray) -> tuple[int | None, Refusal | None]:
+    """
+    Find the steepest rise of the temperature, and judge whether it is an ignition. All adapters that take an ignition time
+    from the temperature use this one rule.
+
+    Args:
+        times (np.ndarray): The sample times.
+        temperatures (np.ndarray): The temperature in K, one value per time.
+
+    Returns:
+        tuple[int | None, Refusal | None]: The sample of the steepest rise, ``None`` if no slope counts; and the first clause
+        that says that it is no ignition, or ``None`` if it is one: no slope counts, the steepest rise is in the last
+        10 samples, it is before 1e-12 s, or the temperature there is under 50 K above the first one.
+    """
+    index = _steepest_rise_index(times, temperatures)
+    if index is None:
+        return None, Refusal.STALLED
+    if _is_late_index(index, times, temperatures):
+        return index, Refusal.LATE_INDEX
+    if float(times[index]) < 1e-12:
+        return index, Refusal.BEFORE_1E_12_S
+    if temperatures[index] - temperatures[0] < 50:
+        return index, Refusal.SMALL_RISE
+    return index, None
+
+
 class CanteraBase(SimulateAdapter):
     """
     Base class for Cantera batch reactor simulation adapters.
@@ -113,7 +204,7 @@ class CanteraBase(SimulateAdapter):
         rmg (dict): The T3.rmg attribute, which is a dictionary containing the rmg block from the input yaml or API.
         paths (dict): The T3.paths attribute, which is a dictionary containing relevant paths.
         logger (Logger): Instance of T3's Logger class.
-        atol (float): The absolute tolerance used when integrating.
+        atol (float): The user's absolute tolerance. With the energy on, a tighter one can be used, see :meth:`resolve_atol`.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA. Entries are species labels as strings. Example: ['OH']
         sa_atol (float, optional): The absolute tolerance used when performing sensitivity analysis. ``None``: the adapter's own.
@@ -127,6 +218,7 @@ class CanteraBase(SimulateAdapter):
         cantera_reactor_type (str): String specifying the type of Cantera reactor to use.
         cantera_simulation (ct.ReactorNet): Cantera reactor net object.
         conditions (list): List whose entries are reaction conditions for simulation.
+        given_atol (float): The user's absolute tolerance.
         global_observables (List[str]): List of global observables ['IDT', 'ESR', 'SL'] used by Cantera adapters.
         inert_list (list): List of possible inert species in the model.
         inert_index_list (list): List of indices corresponding to the inert species present in the model.
@@ -140,6 +232,8 @@ class CanteraBase(SimulateAdapter):
         rmg (dict): The T3.rmg attribute, which is a dictionary containing the rmg block from the input yaml or API.
         rtol (float): The relative tolerance used when integrating.
         rxn_identifier_lookup (dict): Keys are reactions (str). Values are index in the model.
+        second_tries (dict): The index of each condition whose results are those of a second try, see
+                             :func:`t3.utils.cantera_network.run_with_second_try`, and the absolute tolerance of that try.
         sa_atol (float): The absolute tolerance used when performing sensitivity analysis.
         sa_rtol (float): The relative tolerance used when performing sensitivity analysis.
         sensitive_species (list): List of sensitive species. Entries are strings that include the RMG index.
@@ -166,7 +260,8 @@ class CanteraBase(SimulateAdapter):
         self.rmg = rmg
         self.paths = paths
         self.logger = logger
-        self.atol = atol
+        self.given_atol = atol
+        self.atol = self.resolve_atol(atol)
         self.rtol = rtol
         self.observable_list = observable_list or list()
         self.sa_atol = self.resolve_sa_atol(sa_atol)
@@ -177,6 +272,7 @@ class CanteraBase(SimulateAdapter):
         self.sensitive_species = list()
         self.initialconds = dict()
         self.all_data = list()
+        self.second_tries: dict[int, float] = dict()
 
         self.model = None
         self.cantera_simulation = None
@@ -367,102 +463,128 @@ class CanteraBase(SimulateAdapter):
         """
         Simulate the mechanism and store all results to the all_data attribute.
         If one condition ends with an error, ``all_data`` is empty.
+        With the energy on, a condition at which the solver stops with an error gets one second try at a tighter tolerance, see
+        :func:`t3.utils.cantera_network.run_with_second_try` and :attr:`second_tries`.
 
         Raises:
             SolverStalledError: If a run with SA stands still, or crawls after its ignition, see :func:`check_solver_progress`.
+            SolverStoppedError: If the solver stops in the second try too.
         """
         if self.sensitive_species:
             self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}, '
                              f'sensitivity atol = {self.sa_atol:g}...')
         else:
             self.logger.info(f'Running a simulation using {self.__class__.__name__}...')
+        self.report_atol()
 
+        self.all_data, self.second_tries = list(), dict()
+        all_data, second_tries = list(), dict()
+        for i, condition in enumerate(self.conditions):
+            if self.energy_on:
+                condition_data, second_try_atol = run_with_second_try(partial(self._simulate_condition, condition), self.atol,
+                                                                      self._describe_condition(condition), self.logger)
+                if second_try_atol is not None:
+                    second_tries[i] = second_try_atol
+            else:
+                condition_data = self._simulate_condition(condition, self.atol)
+            all_data.append(condition_data)
+        self.all_data, self.second_tries = all_data, second_tries
+
+    def _simulate_condition(self, condition, atol: float) -> tuple[GenericData, list, list, list]:
+        """
+        Simulate one condition from its start.
+
+        Args:
+            condition: A Cantera condition object.
+            atol (float): The absolute tolerance of this run.
+
+        Returns:
+            tuple[GenericData, list, list, list]: The entry of the condition in :attr:`all_data`.
+        """
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
-        self.all_data = list()
-        all_data = list()
 
-        for condition in self.conditions:
-            # Set Cantera simulation conditions
-            T0, P0, V0 = self._get_initial_state(condition)
-            self.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+        # Set Cantera simulation conditions
+        T0, P0, V0 = self._get_initial_state(condition)
+        self.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+        if atol != self.atol:
+            self.cantera_simulation.atol = atol
 
-            # Initialize the variables to be saved
-            times = []
-            temperature = []
-            pressure = []
-            species_data = []
-            kinetic_sensitivity_data = []
-            thermo_sensitivity_data = []
+        # Initialize the variables to be saved
+        times = []
+        temperature = []
+        pressure = []
+        species_data = []
+        kinetic_sensitivity_data = []
+        thermo_sensitivity_data = []
 
-            for _ in self.integrate(condition):
-                times.append(self.cantera_simulation.time)
-                temperature.append(self.cantera_reactor.T)
-                pressure.append(self.cantera_reactor.thermo.P)
-                # Index the full mole-fraction array rather than cantera's multi-species
-                # __getitem__, which calls ndarray.resize() and trips numpy 2.x refcheck.
-                species_data.append(self.cantera_reactor.thermo.X[species_indices])
+        for _ in self.integrate(condition):
+            times.append(self.cantera_simulation.time)
+            temperature.append(self.cantera_reactor.T)
+            pressure.append(self.cantera_reactor.thermo.P)
+            # Index the full mole-fraction array rather than cantera's multi-species
+            # __getitem__, which calls ndarray.resize() and trips numpy 2.x refcheck.
+            species_data.append(self.cantera_reactor.thermo.X[species_indices])
 
-                if self.sensitive_species:
-                    check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
-                                          end=condition.reaction_time.value_si if self.energy_on else None,
-                                          logger=self.logger)
-                    kin_sa, thermo_sa = self.get_present_coefficients(condition)
-                    kinetic_sensitivity_data.append(kin_sa.ravel())
-                    thermo_sensitivity_data.append(thermo_sa.ravel())
+            if self.sensitive_species:
+                check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
+                                      end=condition.reaction_time.value_si if self.energy_on else None,
+                                      logger=self.logger)
+                kin_sa, thermo_sa = self.get_present_coefficients(condition)
+                kinetic_sensitivity_data.append(kin_sa.ravel())
+                thermo_sensitivity_data.append(thermo_sa.ravel())
 
-            # Convert species_data and sensitivity data to numpy arrays
-            species_data = np.array(species_data)
-            kinetic_sensitivity_data = np.array(kinetic_sensitivity_data)
-            thermo_sensitivity_data = np.array(thermo_sensitivity_data)
+        # Convert species_data and sensitivity data to numpy arrays
+        species_data = np.array(species_data)
+        kinetic_sensitivity_data = np.array(kinetic_sensitivity_data)
+        thermo_sensitivity_data = np.array(thermo_sensitivity_data)
 
-            # Re-save data into generic data objects
-            time = GenericData(label='Time',
-                               data=times,
-                               units='s')
-            temperature = GenericData(label='Temperature',
-                                      data=temperature,
-                                      units='K')
-            pressure = GenericData(label='Pressure',
-                                   data=pressure,
-                                   units='Pa')
-            condition_data = [temperature, pressure]
+        # Re-save data into generic data objects
+        time = GenericData(label='Time',
+                           data=times,
+                           units='s')
+        temperature = GenericData(label='Temperature',
+                                  data=temperature,
+                                  units='K')
+        pressure = GenericData(label='Pressure',
+                               data=pressure,
+                               units='Pa')
+        condition_data = [temperature, pressure]
 
-            for index, species in enumerate(self.model.species()):
-                species_generic_data = GenericData(label=species.name,
-                                                   species=species,
-                                                   data=species_data[:, index],
-                                                   index=index,
-                                                   )
-                condition_data.append(species_generic_data)
+        for index, species in enumerate(self.model.species()):
+            species_generic_data = GenericData(label=species.name,
+                                               species=species,
+                                               data=species_data[:, index],
+                                               index=index,
+                                               )
+            condition_data.append(species_generic_data)
 
-            # save kinetic data as generic data object
-            reaction_sensitivity_data = []
-            for index, species in enumerate(self.sensitive_species):
-                for j in range(self.num_ct_reactions):
-                    reaction_sensitivity_generic_data = GenericData(
-                        label='dln[{0}]/dln[k{1}]: {2}'.format(species, j + 1, self.model.reactions()[j]),
-                        species=species,
-                        reaction=self.model.reactions()[j],
-                        data=kinetic_sensitivity_data[:, self.num_ct_reactions * index + j],
-                        index=j + 1,
-                    )
-                    reaction_sensitivity_data.append(reaction_sensitivity_generic_data)
+        # save kinetic data as generic data object
+        reaction_sensitivity_data = []
+        for index, species in enumerate(self.sensitive_species):
+            for j in range(self.num_ct_reactions):
+                reaction_sensitivity_generic_data = GenericData(
+                    label='dln[{0}]/dln[k{1}]: {2}'.format(species, j + 1, self.model.reactions()[j]),
+                    species=species,
+                    reaction=self.model.reactions()[j],
+                    data=kinetic_sensitivity_data[:, self.num_ct_reactions * index + j],
+                    index=j + 1,
+                )
+                reaction_sensitivity_data.append(reaction_sensitivity_generic_data)
 
-            # save thermo data as generic data object
-            thermodynamic_sensitivity_data = []
-            for index, species in enumerate(self.sensitive_species):
-                for j in range(self.num_ct_species):
-                    thermo_sensitivity_generic_data = GenericData(
-                        label='dln[{0}]/dH[{1}]'.format(species, self.model.species()[j].name),
-                        species=species,
-                        data=thermo_sensitivity_data[:, self.num_ct_species * index + j],
-                        index=j + 1,
-                    )
-                    thermodynamic_sensitivity_data.append(thermo_sensitivity_generic_data)
+        # save thermo data as generic data object
+        thermodynamic_sensitivity_data = []
+        for index, species in enumerate(self.sensitive_species):
+            for j in range(self.num_ct_species):
+                thermo_sensitivity_generic_data = GenericData(
+                    label='dln[{0}]/dH[{1}]'.format(species, self.model.species()[j].name),
+                    species=species,
+                    data=thermo_sensitivity_data[:, self.num_ct_species * index + j],
+                    index=j + 1,
+                )
+                thermodynamic_sensitivity_data.append(thermo_sensitivity_generic_data)
 
-            all_data.append((time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data))
-        self.all_data = all_data
+        return time, condition_data, reaction_sensitivity_data, thermodynamic_sensitivity_data
 
     def get_present_coefficients(self, condition) -> tuple[np.ndarray, np.ndarray]:
         """
@@ -582,35 +704,61 @@ class CanteraBase(SimulateAdapter):
         and then finds the point of maximum slope. A slope at which the solver stood still does not count
         (:func:`t3.utils.cantera_network.slope_counts`).
 
+        A mixture that did not ignite within the run has no ignition time: :func:`find_steepest_heating` judges the
+        steepest rise as it does for the ignition adapters. The log gets one warning for such a condition, with the
+        reason. A mixture so dilute that it ignites with a rise under 50 K is refused too.
+
         Returns:
             idt_dict (dict): Dictionary whose keys are 'idt' and 'idt_index' and whose values are lists of
-                             the ignition delay time in seconds and index at which idt occurs respectively;
-                             both are None for a condition that has no slope that counts.
+                             the ignition delay time in seconds (the time of the sample after the steepest rise)
+                             and the index of the steepest rise respectively; both are None for a condition that
+                             did not ignite, and, without a warning, for one that has no slope that counts.
         """
         idt_dict = {'idt': list(),
                     'idt_index': list(),
                     }
-        for i, condition_data in enumerate(self.all_data):
-            time, data_list, reaction_sensitivity_data, thermodynamic_sensitivity_data = condition_data
-            T_data = data_list[0]
-
-            counting = counting_samples(np.asarray(time.data))[:-1]  # The last sample has no forward difference.
-            if len(counting) and not counting.any():
-                idt_dict['idt_index'].append(None)
-                idt_dict['idt'].append(None)
-                continue
-            with np.errstate(divide='ignore', invalid='ignore'):
-                dTdt = np.diff(T_data.data) / np.diff(time.data)
-            valid = np.isfinite(dTdt) & counting
-            if valid.any():
-                masked = np.where(valid, dTdt, -np.inf)
-                idx = int(np.argmax(masked))
-            else:
-                idx = 0
-            idt_dict['idt_index'].append(idx)
-            idt_dict['idt'].append(time.data[min(idx + 1, len(time.data) - 1)])
+        for i, (time, data_list, _, _) in enumerate(self.all_data):
+            index, refusal = find_steepest_heating(np.asarray(time.data), np.asarray(data_list[0].data))
+            if refusal is not None:
+                if index is not None:
+                    self._warn_of_no_ignition(self.conditions[i], data_list, index, refusal)
+                index = None
+            idt_dict['idt_index'].append(index)
+            idt_dict['idt'].append(None if index is None else time.data[index + 1])
 
         return idt_dict
+
+    def _describe_condition(self, condition) -> str:
+        """The temperature and the pressure (or the specific volume) at the start of a condition, for the log."""
+        T0, P0, V0 = self._get_initial_state(condition)
+        return f'T = {T0:g} K, ' + (f'P = {P0 / 1e5:g} bar' if V0 is None else f'V = {V0:g} m^3/kg')
+
+    def _warn_of_no_ignition(self, condition, data_list: list[GenericData], index: int, refusal: Refusal) -> None:
+        """
+        Say in the log why a condition has no ignition time, and how much is left of the species of the starting mixture that has the
+        largest amount, inert gases and O2 not counted.
+
+        Args:
+            condition: A Cantera condition object.
+            data_list (list[GenericData]): The temperature, the pressure and the mole fraction of each species over the run.
+            index (int): The sample of the steepest temperature rise.
+            refusal (Refusal): Why it is no ignition.
+        """
+        rise = data_list[0].data[index] - data_list[0].data[0]
+        message = (f'{self.__class__.__name__} gives no ignition time at {self._describe_condition(condition)}: {refusal.value}. '
+                   f'The temperature at the steepest rise is {rise:.4g} K above the start')
+        reactants = {name: x for name, x in condition.mol_frac.items()
+                     if x and remove_numeric_parentheses(name) not in self.inert_list
+                     and self.model.species(name).composition != {'O': 2}}
+        if reactants:
+            name = max(reactants, key=reactants.get)
+            # In a closed reactor the amount goes with the mass fraction; the mole fraction moves with the number of moles too.
+            weights = dict(zip(self.model.species_names, self.model.molecular_weights))
+            start = reactants[name] / sum(x * weights[species] for species, x in condition.mol_frac.items() if x)
+            fractions = {species.label: species.data[-1] for species in data_list[2:]}
+            left = fractions[name] / sum(x * weights[species] for species, x in fractions.items()) / start
+            message += f'; {left:.5g} of {name} is left at the end of the run'
+        self.logger.warning(f'{message}.')
 
     def find_equilibrium(self,
                          constrained_state_vars: str,

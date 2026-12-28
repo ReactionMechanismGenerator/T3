@@ -36,6 +36,10 @@ SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL = 1e-16
 SA_ATOL_STIRRED_MAY_CRAWL = 1e-12
 SA_ATOL_ENERGY_ON_MAY_CRAWL = 1e-9
 
+# The loosest absolute tolerance of the solver itself in a Cantera run with the energy on: at 1e-16 it now and then lost the time of the
+# ignition on one model of 184 species (n-octane, 20 bar, 750.00 to 750.15 K), and at 1e-18 and tighter it did not.
+ATOL_ENERGY_ON = 1e-20
+
 # The master-equation methods T3 knows how to ask Arkane for, mapping the shorthand a user writes
 # in ``T3.sensitivity.ME_methods`` to Arkane's own name for it. It lives here rather than beside
 # its main consumer in ``t3.utils.writer`` because ``t3.schema`` validates against it, and schema

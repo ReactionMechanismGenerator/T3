@@ -217,6 +217,9 @@ t3:
                                    # The file also has stalled_points if the solver stood still in time at
                                    # some point: the samples there are passed over in the search for the
                                    # ignition, and their number is given for each such point.
+                                   # If the solver stops with an error at a point, T3 makes this run once
+                                   # more at 1/100 of its absolute tolerance, with a warning in t3.log, and
+                                   # second_tries in the file lists the point with the tolerance used.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,
@@ -375,7 +378,12 @@ rmg:
   model:
     # primary tolerances:
     core_tolerance: [0.05, 0.01]  # *required*, float or list (toleranceMoveToCore)
-    atol: 1e-16  # optional, default: 1e-16
+    atol: 1e-16  # optional, default: 1e-16. The absolute tolerance of the solver, for RMG and for T3's
+                 # own simulations. A Cantera run with the energy equation on ('CanteraIDT',
+                 # 'CanteraRCM', 'CanteraConstantHP', 'CanteraConstantUV') has 1e-20 if this value is
+                 # looser, and t3.log says so: at 1e-16 the solver now and then lost the time of the
+                 # ignition on one model of 184 species (n-octane, 20 bar, 750.00 to 750.15 K). This is
+                 # the tolerance of T3's adapter; RMG gets the value that is set here.
     rtol: 1e-8  # optional, default: 1e-8
     # filtering:
     filter_reactions: true  # optional, default: True
