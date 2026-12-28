@@ -11,6 +11,8 @@ import math
 import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
 
 import cantera as ct
 import numpy as np
@@ -50,6 +52,9 @@ CRAWL_MAX_CHANGE = 1.0
 CRAWL_MIN_RISE = 400.0
 CRAWL_MAX_STEPS_LEFT = 1e6
 
+# The second try after an error of the solver has the absolute tolerance of the first one over this, see run_with_second_try().
+SECOND_TRY_DIVISOR = 100
+
 
 class NoSteadyStateError(RuntimeError):
     """A stirred reactor did not come to a steady state."""
@@ -57,6 +62,66 @@ class NoSteadyStateError(RuntimeError):
 
 class SolverStalledError(RuntimeError):
     """The solver goes on taking steps, but the time does not move, or so little that the run would not come to its end."""
+
+
+class SolverStoppedError(ct.CanteraError):
+    """The solver ended a run with an error, and the second try at a tighter tolerance too."""
+
+
+@contextlib.contextmanager
+def solver_step() -> Iterator[None]:
+    """
+    Take the steps of the solver in this context, so that :func:`run_with_second_try` can tell an error of a step from any other
+    ``ct.CanteraError``, e.g. of a mixture with a species that is not in the model. The error gets a mark and goes on as it is.
+    """
+    try:
+        yield
+    except ct.CanteraError as e:
+        e.from_solver_step = True
+        raise
+
+
+def run_with_second_try(run: Callable[[float], Any],
+                        atol: float,
+                        point: str,
+                        logger: logging.Logger | Logger | None,
+                        ) -> tuple[Any, float | None]:
+    """
+    Make a run, and if a step of the solver ends with an error, make it once more from its start at a tighter absolute tolerance.
+    Any other error goes through, and so does a :class:`SolverStalledError`.
+
+    Args:
+        run (Callable): Makes the whole run, from the loading or the setting of the mixture on, at the absolute tolerance that it is
+            given, and takes its steps in :func:`solver_step`. What it returns is all that is kept of it.
+        atol (float): The absolute tolerance of the first try.
+        point (str): The condition with T and P, for the log and the error.
+        logger (Logger | None): Gets one warning for a second try, and the error if it fails. ``None``: no lines.
+
+    Returns:
+        tuple[Any, float | None]: What ``run`` returned, and the tolerance of the second try, ``None`` if there was none.
+
+    Raises:
+        SolverStoppedError: If a step of the second try ends with an error too.
+    """
+    try:
+        return run(atol), None
+    except ct.CanteraError as e:
+        if not getattr(e, 'from_solver_step', False):
+            raise
+    second_atol = float(Decimal(str(atol)) / SECOND_TRY_DIVISOR)  # As a decimal number, since 1e-20 / 100 is not 1e-22.
+    if logger is not None:
+        logger.warning(f'The solver stopped with an error at {point}, with atol = {atol:g}. T3 makes this run once more from its '
+                       f'start, with atol = {second_atol:g}.')
+    try:
+        return run(second_atol), second_atol
+    except ct.CanteraError as e:
+        if not getattr(e, 'from_solver_step', False):
+            raise
+        message = (f'The solver stopped with an error at {point}, with atol = {atol:g} and again with atol = {second_atol:g}. No '
+                   f'results are taken from this run. The error of the solver: {" ".join(str(e).replace("*", " ").split())}')
+        if logger is not None:
+            logger.error(message)  # The error stops T3, so its log has to say why.
+        raise SolverStoppedError(message) from e
 
 
 def check_solver_progress(times: list[float],
@@ -267,6 +332,7 @@ def counting_samples(times: np.ndarray) -> np.ndarray:
     return slope_counts(times, np.append(np.inf, steps), np.append(steps, np.inf))
 
 
+@solver_step()
 def step_within(network: ct.ReactorNet, end: float) -> None:
     """
     Take one solver step, or go to ``end`` exactly if the step would pass it.

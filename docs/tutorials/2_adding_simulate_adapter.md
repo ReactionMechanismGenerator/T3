@@ -85,8 +85,10 @@ Key points:
   The `self.model` attribute (a `ct.Solution` object) is set up by `CanteraBase` during
   initialization with the mechanism and initial conditions.
 - **`get_idt_by_T()`**: The default implementation in `CanteraBase` computes ignition
-  delay from the maximum `dT/dt`. Since a constant-T reactor has no temperature rise,
-  we override it to return empty lists.
+  delay from the maximum `dT/dt`. It gives `None`, and a warning with the reason, for a condition
+  that did not ignite: the steepest rise is among the last 10 samples or before 1e-12 s, or the
+  temperature there is less than 50 K above the start. Since a constant-T reactor has no
+  temperature rise, we override it to return empty lists.
 
 
 ## Step 3: Register the adapter

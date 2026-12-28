@@ -797,6 +797,77 @@ def _compare(adapter: CanteraIDT, tmp_path, points: list[dict]) -> dict:
     return adapter.compare_with_experiment(str(path))
 
 
+def _shock_tube_points(criterion: str, conditions: list[tuple[float, float]]) -> list[dict]:
+    """Return one point for each temperature and pressure [bar], for a criterion on the temperature."""
+    points = list()
+    for temperature, pressure in conditions:
+        point = _point()
+        point['temperature']['value'], point['pressure']['value'] = temperature, pressure
+        point['ignition_definition']['type'] = criterion
+        points.append(point)
+    return points
+
+
+@pytest.mark.parametrize('criterion, expected', [('d/dt max', [6.684e-3, 3.385e-3, 1.794e-3, 0.9761e-3, 0.5402e-3]),
+                                                 ('d/dt max extrapolated', None)])
+def test_ignition_time_long_before_the_end_is_compared(tmp_path, criterion, expected):
+    """Points that ignite within 7 ms of a run of 1 s are compared, though most samples are just after the ignition."""
+    conditions = [(temperature, 40.0) for temperature in (1000.0, 1050.0, 1100.0, 1150.0, 1200.0)]
+    result = _compare(_adapter(), tmp_path, _shock_tube_points(criterion, conditions))
+    assert [point['refusal'] for point in result['points']] == [None] * 5
+    if expected is not None:
+        assert [point['idt_sim'] for point in result['points']] == pytest.approx(expected, rel=1e-3)
+
+
+def test_ignition_time_at_a_tight_tolerance_is_compared(tmp_path):
+    """At an absolute tolerance of 1e-20 the samples stand even closer together after the ignition: 14 of 14 points are compared."""
+    conditions = [(1000.0 + 50.0 * i, pressure) for pressure in (10.0, 40.0) for i in range(7)]
+    made = _adapter()
+    adapter = CanteraIDT(t3={}, rmg=made.rmg, paths=made.paths, logger=None, atol=1e-20)
+    result = _compare(adapter, tmp_path, _shock_tube_points('d/dt max', conditions))
+    refused = [condition for condition, point in zip(conditions, result['points']) if point['refusal'] is not None]
+    assert refused == [] and result['n_matched'] == 14
+
+
+def _compare_trace(tmp_path, monkeypatch, history: ct.SolutionArray, criterion: str) -> dict:
+    """Compare one point whose simulation returns the given trace, and return its record."""
+    adapter = _adapter()
+    monkeypatch.setattr(adapter, 'simulate_idt_for_a_point', lambda **kwargs: history)
+    return _compare(adapter, tmp_path, _shock_tube_points(criterion, [(1200.0, 10.0)]))['points'][0]
+
+
+def test_ignition_time_of_a_run_cut_in_the_ignition_is_refused(tmp_path, monkeypatch):
+    """A run that ends at its steepest rise, or five samples after it, did not show that this is the ignition."""
+    adapter = _adapter()
+    mixture = {'methane(1)': 0.095057, 'O2(2)': 0.190114, 'N2': 0.714829}
+    history = adapter.simulate_idt_for_a_point(r=0, t=1200.0, p=10.0, x=mixture, phi=None, infile=adapter.paths['cantera annotated'],
+                                               save_fig=False, max_idt=1.0, apparatus='shock tube', return_time_history=True)
+    steepest = int(np.argmax(np.gradient(history.T, history.t)))
+    assert history.t[steepest] == pytest.approx(2.62e-3, rel=1e-2) and len(history.t) > steepest + 100
+    for criterion in ('d/dt max', 'd/dt max extrapolated', '1/2 max'):
+        for more_samples in (0, 5):
+            point = _compare_trace(tmp_path, monkeypatch, history[:steepest + 1 + more_samples], criterion)
+            assert point['refusal']['reason'] == 'ignition not resolved', (criterion, more_samples)
+            assert point['idt_sim'] is None
+
+
+@pytest.mark.parametrize('criterion, expected', [('max', None), ('1/2 max', 1.0446e-3)])
+def test_ignition_time_of_a_trace_whose_last_samples_are_far_apart(tmp_path, monkeypatch, criterion, expected):
+    """
+    A made-up trace, highest at its last sample: 40 samples, of which the last three are flat and the last four are not. For half of
+    the maximum the end is the last three samples. For the maximum itself it is the last tenth, so that its time, 1 s, is refused.
+    """
+    times = np.concatenate((np.linspace(0, 1e-3, 20), np.linspace(1.1e-3, 1e-2, 17), [0.95, 0.975, 1.0]))
+    temperatures = np.concatenate((np.full(20, 300.0), np.linspace(2990.0, 2995.0, 17), [2999.99, 2999.995, 3000.0]))
+    history = ct.SolutionArray(ct.Solution(_adapter().paths['cantera annotated']), len(times), extra={'t': times})
+    history.TPX = temperatures, 1e6, {'N2': 1.0}
+    point = _compare_trace(tmp_path, monkeypatch, history, criterion)
+    if expected is None:
+        assert point['refusal']['reason'] == 'ignition not resolved'
+    else:
+        assert point['refusal'] is None and point['idt_sim'] == pytest.approx(expected, rel=1e-4)
+
+
 def _errors(caplog) -> list[str]:
     """Return the messages that the IDT adapter's module logged at error level."""
     # Select by number: another package may rename a level for the whole process.
