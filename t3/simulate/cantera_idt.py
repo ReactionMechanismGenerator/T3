@@ -2239,7 +2239,7 @@ def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
     if len(times) < 2:
         return False
     index = _steepest_rise_index(times, temperatures)
-    return bool(index is not None and _is_late_index(index, len(times)) and temperatures[-1] > temperatures[0])
+    return bool(index is not None and _is_late_index(index, times, temperatures) and temperatures[-1] > temperatures[0])
 
 
 def find_idt_index(time_history: ct.SolutionArray,
@@ -2280,7 +2280,7 @@ def find_idt_index(time_history: ct.SolutionArray,
 
         ``horizon_ended`` is computed on every trace of two or more samples, under every criterion.
         The slopes at which the solver stood still are passed over, and the guards judge the steepest
-        of the others.
+        of the others. In the last 10 samples, a stall counts as one sample (:func:`_is_late_index`).
     """
     times = time_history.t
     watched = None if criterion == 'max_dTdt' else radical_label
@@ -2310,7 +2310,7 @@ def find_idt_index(time_history: ct.SolutionArray,
     peak = float(max(concentration))
     if idt_index is None:
         return refused(Refusal.STALLED, peak=peak)
-    if _is_late_index(idt_index, len(times)):
+    if _is_late_index(idt_index, times, concentration):
         return refused(Refusal.LATE_INDEX, peak=peak)
     if float(times[idt_index]) < 1e-12:
         return refused(Refusal.BEFORE_1E_12_S, peak=peak)

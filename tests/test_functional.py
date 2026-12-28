@@ -10,6 +10,8 @@ import os
 import re
 import shutil
 
+import pytest
+
 from arc.common import read_yaml_file
 
 from t3 import T3
@@ -17,6 +19,7 @@ from t3.chem import T3Species
 from t3.common import TEST_DATA_BASE_PATH
 from t3.runners.rmg_runner import backup_rmg_files
 from t3.utils.dependencies import check_dependencies
+from t3.utils.rmg_shim import parse_rmg_library
 
 
 def test_no_t3_no_qm():
@@ -55,11 +58,9 @@ def test_no_t3_no_qm():
     shutil.rmtree(t3_object.project_directory, ignore_errors=True)
 
 
-def test_computing_thermo():
-    """
-    Tests computing thermo for two species and running RMG with the updated data.
-    Needs xtb installed.
-    """
+@pytest.fixture(scope='module')
+def computed_thermo_directory() -> str:
+    """Compute the thermo of species with ARC, run RMG with the updated data, and return the project directory."""
     T3Species.reset_counter()
     functional_test_directory = os.path.join(TEST_DATA_BASE_PATH, 'functional_2_thermo')
     delete_selective_content_from_test_dirs(test_dir=functional_test_directory)
@@ -70,6 +71,15 @@ def test_computing_thermo():
     check_dependencies()
     t3_object = T3(**input_dict)
     t3_object.execute()
+    return functional_test_directory
+
+
+def test_computing_thermo(computed_thermo_directory):
+    """
+    Tests computing thermo for two species and running RMG with the updated data.
+    Needs xtb installed.
+    """
+    functional_test_directory = computed_thermo_directory
     assert os.path.isfile(os.path.join(functional_test_directory, 't3.log'))
     assert os.path.isfile(os.path.join(functional_test_directory, 'species.yml'))
     assert os.path.isfile(os.path.join(functional_test_directory, 'reactions.yml'))
@@ -93,12 +103,58 @@ def test_computing_thermo():
                      ]:
         assert expected in log_text, f"Expected '{expected}' not found in t3.log"
 
-    # Check species convergence line (key number depends on global counter, so use regex)
-    assert re.search(r'\d+: s\d+_C3H7 "C\[CH\]C" \(status: Converged\)', log_text), \
-        "Expected a converged 2-propyl species line in t3.log"
     # 1-propyl enters the first five species of the thermo SA only at a pressure far below the declared 1 bar.
     assert not re.search(r'\d+: \S+ "\[CH2\]CC" \(status: ', log_text), \
         "Unexpected 1-propyl species line in t3.log"
+
+
+@pytest.mark.parametrize('expected_branch', ['left out', 'marked', 'refined'])
+def test_computed_thermo_status_agrees_with_arc(computed_thermo_directory, expected_branch):
+    """
+    What ARC does with a species depends on its version: it leaves the species out of its thermo library, writes an
+    entry and marks it, or writes an entry without a mark. The status that T3 gives must agree with ARC's own files.
+    The branch that ARC took is the one that is not skipped.
+    """
+    with open(os.path.join(computed_thermo_directory, 't3.log'), 'r') as f:
+        log_text = f.read()
+
+    # Check species status line (key number depends on global counter, so use regex).
+    match = re.search(r'\d+: (s\d+_C3H7) "C\[CH\]C" \(status: (\w+)\)', log_text)
+    assert match is not None, "Expected a 2-propyl species line in t3.log"
+    label, status = match.groups()
+
+    arc_output_directory = os.path.join(computed_thermo_directory, 'iteration_1', 'ARC', 'output')
+    library_path = os.path.join(arc_output_directory, 'RMG libraries', 'thermo', 'functional_2_thermo.py')
+    entry_labels = list()
+    if os.path.isfile(library_path):
+        with open(library_path, 'r') as f:
+            entry_labels = [entry.label for entry in parse_rmg_library(f.read()).entries]
+    output_path = os.path.join(arc_output_directory, 'output.yml')
+    records = read_yaml_file(path=output_path)['species'] if os.path.isfile(output_path) else list()
+    record = next((record for record in records if record['label'] == label), dict())
+    is_marked = record.get('aec_method_mismatch') is not None \
+        or record.get('conformer_verified') is False \
+        or bool(record.get('conformer_change_pending'))
+    if label not in entry_labels:
+        branch, expected_status = 'left out', 'Skipped'
+        expected_warning = rf'The thermo of species {label} is not refined: ARC left it out .+ \((.+)\)\.'
+    elif is_marked:
+        branch, expected_status = 'marked', 'Skipped'
+        expected_warning = rf'The thermo of species {label} is not counted as refined: ARC marked it .+ \((.+)\)\.'
+    else:
+        branch, expected_status, expected_warning = 'refined', 'Converged', None
+    if branch != expected_branch:
+        pytest.skip(f'ARC took another branch: {branch}')
+    warnings = [line for line in log_text.splitlines() if f'The thermo of species {label} is not' in line]
+    print(f'ARC and the thermo of {label}: {branch}; T3 status: {status}; warnings: {warnings}')
+    assert status == expected_status
+    if expected_warning is None:
+        assert not warnings
+    else:
+        assert len(warnings) == 1
+        warning_match = re.search(expected_warning, warnings[0])
+        assert warning_match is not None
+        assert not is_marked or warning_match.group(1) != 'cause unknown'
 
 
 def test_rmg_files_backup_before_restart():

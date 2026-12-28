@@ -481,8 +481,9 @@ def _what_moves_of_asked_species(phase: ct.Solution,
     units = (1.0, 1 / (ct.gas_constant * phase.T))
     for kind, unit, values_before, values in zip(('rates', 'enthalpies'), units, before, coefficients):
         for i, row_before, row in zip(asked_species, values_before, values):
-            largest = np.maximum(np.abs(row).max(), STEADY_STATE_MIN_LARGEST_COEFFICIENT * unit)
-            moved = np.abs(row - row_before).max() / largest
+            # Without reactions, the row of the rates is empty: nothing in it moves.
+            largest = np.maximum(np.abs(row).max(initial=0.0), STEADY_STATE_MIN_LARGEST_COEFFICIENT * unit)
+            moved = np.abs(row - row_before).max(initial=0.0) / largest
             if not moved <= STEADY_STATE_COEFFICIENT_RTOL:
                 return (f'The sensitivity coefficients of {phase.species_names[i]} to the {kind} still move, by {moved:.3g} of the '
                         f'largest one in the last residence time; the limit is {STEADY_STATE_COEFFICIENT_RTOL:g}')

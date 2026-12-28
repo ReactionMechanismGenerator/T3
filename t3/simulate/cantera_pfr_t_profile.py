@@ -61,7 +61,9 @@ solver: an end between two steps is interpolated, and the next cell would begin
 with the state of the end and the coefficients of the later step.  So with SA a
 cell ends at the first step at or past its planned end, which is the sum of the
 ``dt_n`` from the inlet, and the next cell is shorter by what was passed.  No step
-is longer than the cell or the next one.  The last cell ends at its planned end.
+is longer than the cell or the next one.  The last cell ends at its planned end,
+or where the solver stands if the cell before passed that end already: the last two
+samples have the same time then.
 
 Since the ends of the cells move by up to one step, the mole fractions of a run
 with SA are not those of a run without: in three profiles (NH3 from 900 to
@@ -101,6 +103,7 @@ import numpy as np
 from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
+from t3.utils.cantera_network import check_solver_progress
 from t3.utils.rmg_shim import GenericData
 
 
@@ -247,6 +250,9 @@ class CanteraPFRTProfile(CanteraBase):
         After the sweep, ``self.all_data`` follows the same shape as the
         other Cantera adapters and ``self.distance_data`` /
         ``self.temperature_data`` carry the matching axial axis.
+
+        Raises:
+            SolverStalledError: If a run with SA stands still in a cell, see :func:`check_solver_progress`.
         """
         sa_enabled = bool(self.sensitive_species)
         self.logger.info(
@@ -314,6 +320,7 @@ class CanteraPFRTProfile(CanteraBase):
             species_data = list()
             kinetic_sensitivity_data = list()
             thermo_sensitivity_data = list()
+            step_times, step_temperatures = list(), list()  # After each solver step so far with SA, in all cells.
 
             planned_end = 0.0  # Of the present cell, by the sum of the cell times from the inlet.
             for n in range(N_CELLS):
@@ -340,14 +347,21 @@ class CanteraPFRTProfile(CanteraBase):
                 planned_end += dt
                 if not sa_enabled:
                     sim.advance(sim.time + dt)
-                elif n == N_CELLS - 1:  # Nothing starts from here, so the solver may interpolate back to the end.
-                    sim.advance(planned_end)
+                elif n == N_CELLS - 1:
+                    # Nothing starts from here, so the solver may interpolate back to the end.  If the last step of the cell
+                    # before passed this end already, the sample is taken where the solver stands.
+                    if sim.time < planned_end:
+                        sim.advance(planned_end)
                 else:
                     # End the cell at a step of the solver, see the module docstring.  No step is longer than this cell or the
                     # next one, or the solver could pass a cell, or most of a cold tube, in one step.
                     sim.max_time_step = dt * min(1.0, T_cell / cell_temperatures[n + 1])
                     while sim.time < planned_end:
                         sim.step()
+                        step_times.append(sim.time)
+                        step_temperatures.append(reactor.T)
+                        check_solver_progress(step_times, step_temperatures, reactor.thermo.P, self.sa_atol,
+                                              logger=self.logger)
 
                 times.append(sim.time)
                 temperatures.append(reactor.T)

@@ -21,7 +21,8 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import check_solver_progress, counting_samples, load_model, run_with_second_try, step_within
+from t3.utils.cantera_network import (check_solver_progress, counting_samples, load_model, run_with_second_try, slope_counts,
+                                      step_within)
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -137,15 +138,23 @@ def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int | None:
     return int(counting[np.argmax(np.diff(values)[counting] / np.diff(times)[counting])])
 
 
-def _is_late_index(index: int, n_samples: int) -> bool:
+def _is_late_index(index: int, times: np.ndarray, values: np.ndarray) -> bool:
     """
-    The late-index rule: whether a steepest-rise index falls within the last 10 samples of a trace.
+    The late-index rule: whether a trace has fewer than 10 samples from its steepest rise on, that one included.
+
+    Samples between which the solver stood still are one sample here, however many they are, so only the steps over
+    which it moved are counted. ``index`` is never at a stall, but the steepest rise can be: if the last samples of a
+    run are all at stalls, ``index`` is far before its end. So the trace is judged from the later of the two.
 
     Args:
         index (int): The steepest-rise index that :func:`_steepest_rise_index` found.
-        n_samples (int): The number of samples in the trace.
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time.
     """
-    return index > n_samples - 10
+    steps = np.diff(times)
+    moved = np.flatnonzero(slope_counts(times[:-1], np.inf, steps))
+    steepest = moved[np.argmax(np.diff(values)[moved] / steps[moved])]
+    return 1 + np.count_nonzero(moved >= max(index, steepest)) < 10
 
 
 def find_steepest_heating(times: np.ndarray, temperatures: np.ndarray) -> tuple[int | None, Refusal | None]:
@@ -165,7 +174,7 @@ def find_steepest_heating(times: np.ndarray, temperatures: np.ndarray) -> tuple[
     index = _steepest_rise_index(times, temperatures)
     if index is None:
         return None, Refusal.STALLED
-    if _is_late_index(index, len(times)):
+    if _is_late_index(index, times, temperatures):
         return index, Refusal.LATE_INDEX
     if float(times[index]) < 1e-12:
         return index, Refusal.BEFORE_1E_12_S

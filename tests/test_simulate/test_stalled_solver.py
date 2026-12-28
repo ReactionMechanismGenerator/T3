@@ -21,6 +21,9 @@ from t3.common import SIMULATE_TEST_DATA_BASE_PATH
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.cantera_idt import (CanteraIDT, Refusal, SteepestRiseRows, _steepest_rise_index, compute_source_defined_idt,
                                      find_idt_index, source_defined_idt_is_resolved, trace_ended_heating)
+from t3.utils.cantera_network import SolverStalledError
+from tests.test_simulate.test_sensitivity_accuracy import (H2_MIX, H2_MODEL, StandingNetwork, _assert_facts,
+                                                           _made_residence_times, _make_adapter, _make_t3, _run_sa)
 
 HEPTANE_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_1', 'RMG', 'cantera_from_ck',
                              'chem_annotated.yaml')
@@ -298,3 +301,128 @@ def test_no_ignition_at_a_switch_temperature_where_the_solver_stands(tmp_path, c
     assert (point['samples_passed_over'], point['stall_was_steepest']) == (11, True)
     lines = [entry.getMessage() for entry in caplog.records if 'stood still' in entry.getMessage()]
     assert len(lines) == 2 and all('T=1000.0 K' in line and '11 samples' in line for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# A run that ends at its steepest rise, with stalls among its last samples
+# ---------------------------------------------------------------------------
+
+CRITERIA = ['max_dTdt', 'max_dOHdt', 'max_radical_dt']
+
+
+def _cut_trace(end, stalls, step=0.0):
+    """
+    The made-up trace up to ``end`` (s). ``stalls`` gives, by the index of a sample, how many more samples come after it
+    at which the solver stands still: the time goes on by ``step`` (s), and nothing else changes.
+    """
+    times, temperatures, radicals = _made_up_trace()
+    n = int(np.argmin(np.abs(times - end))) + 1
+    copies = np.ones(n, dtype=int)
+    for index, n_stalls in stalls.items():
+        copies[index] += n_stalls
+    passed = np.concatenate([step * np.arange(count) for count in copies])
+    times, temperatures, radicals = (np.repeat(series[:n], copies) for series in (times, temperatures, radicals))
+    return _time_history(times + passed, temperatures, radicals)
+
+
+def _assert_refused_as_late(history, criterion):
+    """The trace is refused since its steepest rise is among its last samples, and it counts as heating at its end."""
+    detection = find_idt_index(history, radical_label='OH', criterion=criterion)
+    assert (detection.refusal, detection.index, detection.horizon_ended) == (Refusal.LATE_INDEX, None, True)
+    assert trace_ended_heating(history)
+
+
+@pytest.mark.parametrize('step', [0.0, 1e-19])
+@pytest.mark.parametrize('end, n_stalls', [(0.69e-3, 0), (0.69e-3, 1), (0.69e-3, 9), (0.69e-3, 10), (0.69e-3, 12),
+                                           (0.69e-3, 40), (0.78e-3, 0), (0.78e-3, 1)])
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_a_run_that_ends_too_early_is_refused_with_stalls_before_its_end(criterion, end, n_stalls, step):
+    """
+    A run that ends just before its ignition at 0.70 ms, and one that has nine samples from it on, one too few: however
+    long the solver stood still before the last sample, neither gives an ignition.
+    """
+    _assert_refused_as_late(_cut_trace(end, {-2: n_stalls}, step), criterion)
+
+
+@pytest.mark.parametrize('n_stalls', [0, 1, 40])
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_a_run_that_ends_well_after_its_ignition_gives_it(criterion, n_stalls):
+    """The run goes on to 1.5 ms: the ignition stays at 0.70 ms."""
+    history = _cut_trace(1.5e-3, {-2: n_stalls})
+    detection = find_idt_index(history, radical_label='OH', criterion=criterion)
+    assert detection.refusal is None and history.t[detection.index] == pytest.approx(IGNITION)
+    assert not trace_ended_heating(history)
+
+
+@pytest.mark.parametrize('n_stalls', [0, 1, 40])
+@pytest.mark.parametrize('place, index', [('at the steepest rise', 69), ('after it', 72),
+                                          ('before the last sample', -2), ('at the last sample', -1)])
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_the_limit_does_not_move_with_a_stall(criterion, place, index, n_stalls):
+    """
+    A run that has nine samples from its steepest rise on is refused, and one that has ten is not, wherever the solver
+    stood still and for however many samples. If it did at the steepest rise itself, T3 takes the sample beside it.
+    """
+    _assert_refused_as_late(_cut_trace(0.78e-3, {index: n_stalls}), criterion)
+    history = _cut_trace(0.79e-3, {index: n_stalls})
+    detection = find_idt_index(history, radical_label='OH', criterion=criterion)
+    beside = 1e-5 if place == 'at the steepest rise' and n_stalls else 0
+    assert detection.refusal is None and abs(history.t[detection.index] - IGNITION) == pytest.approx(beside, abs=1e-9)
+    assert not trace_ended_heating(history)
+
+
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_a_run_that_ends_too_early_is_refused_with_a_stall_at_each_of_its_last_samples(criterion):
+    """The run ends just before its ignition, and T3 passes over the slope at each of its last twelve samples."""
+    _assert_refused_as_late(_cut_trace(0.69e-3, {-1 - i: 1 for i in range(12)}), criterion)
+
+
+@pytest.mark.parametrize('n', [2, 9, 10, 11, 30])
+def test_last_round_the_rule_for_a_trace_without_a_stall(n):
+    """The steepest rise at each sample that has one after it: late if there are fewer than ten samples from it on."""
+    times = 1e-5 * np.cumsum(1.1 ** np.arange(n))
+    for index in range(n - 1):
+        history = _time_history(times, np.where(np.arange(n) > index, 2500.0, 1000.0), np.zeros(n))
+        assert _steepest_rise_index(history.t, history.T) == index
+        late = index > n - 10
+        assert (find_idt_index(history, criterion='max_dTdt').refusal is Refusal.LATE_INDEX) == late, index
+        assert trace_ended_heating(history) == late, index
+
+
+# ---------------------------------------------------------------------------
+# A profile reactor that stands still
+# ---------------------------------------------------------------------------
+
+def test_last_round_a_profile_reactor_that_stands_still_ends_with_an_error(tmp_path):
+    """The solver stands still in a cell: the error is that of the other reactors, and T3's log has it once."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, ['H'], time=0.01)
+    adapter = _make_adapter(t3, ['H'], method='CanteraPFRTProfile')
+    with patch.object(ct, 'ReactorNet', StandingNetwork), pytest.raises(SolverStalledError) as error:
+        adapter.simulate()
+    network = adapter.cantera_simulation
+    _assert_facts(str(error.value), network, f'{network.reactor.T:.2f} K', 1, adapter.sa_atol)
+    assert 'stands still' in str(error.value) and network.steps <= 600
+    with open(t3.logger.log_file) as f:
+        lines = [line for line in f if 'stands still' in line]
+    assert len(lines) == 1 and lines[0].startswith('ERROR: ')
+
+
+# ---------------------------------------------------------------------------
+# A stirred reactor without reactions
+# ---------------------------------------------------------------------------
+
+def test_last_round_rows_without_a_rate_stand_still():
+    """No reaction, so no coefficient to a rate: the made-up reactor ends after the least number of residence times."""
+    assert _made_residence_times(lambda time: (np.zeros((2, 0)), np.ones((2, 2)))) == 5
+
+
+def test_last_round_a_stirred_reactor_without_reactions_has_a_steady_state(tmp_path):
+    """The hydrogen model without its reactions, by T3's own route: a result after five residence times of 5 s."""
+    bare = ct.Solution(thermo='ideal-gas', kinetics='gas', species=ct.Solution(H2_MODEL).species(), reactions=[])
+    path = str(tmp_path / 'bare.yaml')
+    bare.write_yaml(path)
+    t3, adapter = _run_sa(tmp_path / 'run', path, H2_MIX, ['H'], method='CanteraJSR')
+    assert adapter.num_ct_reactions == 0
+    assert t3.sa_dict['time'][0] == pytest.approx([25.0])
+    assert t3.sa_dict['kinetics'] == [dict()]
+    assert np.isfinite(list(t3.sa_dict['thermo'][0]['H(3)'].values())).all()
