@@ -261,7 +261,10 @@ t3:
     # the highest value itself is compared with something else, unless the target starts at zero.
     # Missing target species are refused; no ground-state or radical proxy is substituted. A target
     # event that has not resolved by the integration horizon is also refused rather than scored from
-    # a truncated trace. For each compared point without volume_history, SA/idt_comparison.yaml has
+    # a truncated trace. So is one that is apart from the heating ('target event apart from the
+    # heating'): 'max' on a flat end of the trace, and an event of a species that is not on the
+    # temperature rise (see idt_criterion), which is the time itself, or the steepest sample for
+    # 'd/dt max extrapolated'. For each compared point without volume_history, SA/idt_comparison.yaml has
     # the highest temperature rise of the run and part_of_full_reaction, its part of the rise at full
     # reaction. Under a half, the point has partial_ignition: true, and t3.log a warning: the ignition
     # could be the first of two stages. Its simulated IDT and the mean error stay. See

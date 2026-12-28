@@ -12,11 +12,13 @@ import numpy as np
 import pytest
 from arc.common import read_yaml_file
 
-from t3.simulate.cantera_idt import CanteraIDT, compute_source_defined_idt, find_idt_index
-from tests.test_simulate.test_experimental_idt import _adapter
+from t3.simulate.cantera_idt import (CanteraIDT, compute_source_defined_idt, find_idt_index,
+                                     source_defined_idt_is_resolved)
+from tests.test_simulate.test_experimental_idt import _adapter, _compare, _shock_tube_points
 from tests.test_simulate.test_sensitivity_accuracy import CH4_MODEL, H2_IGNITION_MIX, H2_MODEL, _make_adapter, _make_t3
 
 OWN_REASON = 'steepest rise of the species outside the temperature rise'
+EXPERIMENT_REASON = 'target event apart from the heating'
 THIN_H2_MIX = {'H2(1)': 2e-3 / 3, 'O2(2)': 1e-3 / 3, 'Ar': 0.999}
 THIN_CH4_MIX = {'methane(1)': 1e-3 / 3, 'O2(2)': 2e-3 / 3, 'N2': 0.999}
 
@@ -155,3 +157,80 @@ def test_belongs_half_of_the_maximum_is_half_of_the_rise(start, rise):
     """
     assert compute_source_defined_idt(TIMES, start + rise * STEP, '1/2 max') == pytest.approx(1e-3, rel=1e-3)
     assert compute_source_defined_idt(TIMES, 5e-3 * STEP, '1/2 max') == pytest.approx(1e-3, rel=1e-3)
+
+
+def _compare_made_up(tmp_path, monkeypatch, traces, target, criterion):
+    """Compare an experiment with one point for each made-up trace, at 1200 K, 1201 K and so on. Returns the result."""
+    adapter = _adapter()
+    monkeypatch.setattr(adapter, 'simulate_idt_for_a_point', lambda t, **kwargs: traces[round(t - 1200)][0])
+    points = _shock_tube_points(criterion, [(1200.0 + i, 10.0) for i in range(len(traces))])
+    for point in points:
+        point['ignition_definition']['target'] = target
+    return _compare(adapter, tmp_path, points)
+
+
+@pytest.mark.parametrize('radicals, criterion, expected', [
+    (ON_THE_RISE, 'max', 1.01e-3), (ON_THE_RISE, '1/2 max', 0.99e-3),
+    (ON_THE_RISE, 'd/dt max', 1.00e-3), (ON_THE_RISE, 'd/dt max extrapolated', 0.98e-3),
+    (LATE_PEAK, 'max', None), (LATE_PEAK, '1/2 max', None), (LATE_PEAK, 'd/dt max', 1.00e-3),
+    (EARLY, 'max', None), (EARLY, '1/2 max', None), (EARLY, 'd/dt max', None), (EARLY, 'd/dt max extrapolated', None),
+    (HALF_ON_THE_RISE, '1/2 max', 1.01e-3),
+], ids=['on_the_rise-max', 'on_the_rise-half', 'on_the_rise-slope', 'on_the_rise-extrapolated',
+        'late_peak-max', 'late_peak-half', 'late_peak-slope',
+        'early-max', 'early-half', 'early-slope', 'early-extrapolated', 'half_on_the_rise-half'])
+def test_belongs_the_event_of_a_species_in_an_experiment(tmp_path, monkeypatch, radicals, criterion, expected):
+    """
+    The time by OH has to lie on the temperature rise, by each criterion. The late peak is a real one, since OH falls
+    after it, so this rule alone refuses it. For half of the maximum it is the time that counts, not the peak.
+    """
+    result = _compare_made_up(tmp_path, monkeypatch, [_trace(radicals)], 'OH', criterion)
+    (point,) = result['points']
+    if expected is not None:
+        assert point['refusal'] is None and point['idt_sim'] == pytest.approx(expected, rel=1e-2)
+        return
+    assert point['idt_sim'] is None
+    assert point['refusal']['reason'] == EXPERIMENT_REASON
+    assert 'not on the temperature rise' in point['refusal']['detail']
+
+
+@pytest.mark.parametrize('target', ['temperature', 'pressure', 'OH'])
+def test_belongs_a_maximum_on_a_flat_end_is_refused(tmp_path, monkeypatch, target):
+    """After the ignition nothing changes any more, and a hair at 0.5 s makes the highest sample."""
+    hair = 1e-7 * _bump(0.5, 1e-3)
+    history = _trace(5e-3 * STEP * (1 + hair), HOT + 1500 * hair)
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [history], target, 'max')['points']
+    assert point['idt_sim'] is None
+    assert point['refusal']['reason'] == EXPERIMENT_REASON and 'flat end' in point['refusal']['detail']
+
+
+def test_belongs_a_maximum_at_a_peak_of_the_temperature(tmp_path, monkeypatch):
+    """The temperature has a real peak just after the ignition, at 1.05 ms: that is its time."""
+    history = _trace(ON_THE_RISE, HOT + 100 * _bump(1.05e-3, 3e-5))
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [history], 'temperature', 'max')['points']
+    assert point['refusal'] is None and point['idt_sim'] == pytest.approx(1.05e-3, rel=1e-2)
+
+
+@pytest.mark.parametrize('adaptive_sampling', [True, False])
+@pytest.mark.parametrize('criterion', ['max', '1/2 max'])
+def test_belongs_a_run_that_still_rises_is_not_resolved_by_a_solver_that_stands_still(criterion, adaptive_sampling):
+    """The run ends in the ignition. Samples after it at which the time did not move show nothing more."""
+    times = np.arange(1, 70) * 1e-5
+    temperatures = 1000 + 1500 / (1 + np.exp(-(times - 0.702e-3) / 2e-5))
+    resolved = [source_defined_idt_is_resolved(np.append(times, [times[-1]] * stalls),
+                                               np.append(temperatures, [temperatures[-1]] * stalls),
+                                               criterion, 'temperature', adaptive_sampling=adaptive_sampling)
+                for stalls in (0, 1, 40)]
+    assert resolved == [False, False, False]
+
+
+def test_belongs_a_refused_point_of_an_experiment_is_counted(tmp_path, monkeypatch):
+    """The refused point has the new reason, which is counted once, and the mean error is that of the other point."""
+    result = _compare_made_up(tmp_path, monkeypatch, [_trace(EARLY), _trace(ON_THE_RISE)], 'OH', 'd/dt max')
+    refused, compared = result['points']
+    assert compared['idt_sim'] == pytest.approx(1e-3, rel=1e-2)
+    assert result['rmse_log'] == abs(compared['log10_error'])
+    assert result['refusals_by_reason'] == {EXPERIMENT_REASON: 1}
+    assert (result['n_points'], result['n_matched'], result['n_refused']) == (2, 1, 1)
+    assert (refused['idt_sim'], refused['log10_error']) == (None, None)
+    assert refused['refusal'] == {'reason': EXPERIMENT_REASON, 'detail': refused['refusal']['detail']}
+    assert 'OH' in refused['refusal']['detail'] and '9.333e-05 s' in refused['refusal']['detail']

@@ -190,6 +190,7 @@ class ExperimentalIDTRefusalReason(str, Enum):
     target_species_absent = 'target species absent'
     ambiguous_species = 'ambiguous species'
     ignition_not_resolved = 'ignition not resolved'
+    event_apart_from_heating = 'target event apart from the heating'
     simulation_failed = 'simulation failed'
 
 

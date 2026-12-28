@@ -59,6 +59,9 @@ KNOWN_IDT_AGREES = 0.01
 HEATING_START = 0.01
 HEATING_END = 0.99
 HEATING_MARGIN = 1.05
+# The highest value of an experiment's target is a peak if a species falls again by this part of its rise. Else it has
+# to come within the margin above after the end of the target's own rise, at HEATING_END of it (find_event_fault).
+PEAK_FALL = 0.1
 # An ignition whose run got less hot than this part of the rise at full reaction may be the first of two stages, with
 # the end of the run between them. The point then runs again to this many times the end, and each time further by the
 # same factor, at most this many times. The search ends if the ignition time stays within the last number, or moves to
@@ -2067,6 +2070,16 @@ class CanteraIDT(SimulateAdapter):
                 comparisons.append(comparison)
                 continue
 
+            # With a volume history, all of these are of the trace after the compression.
+            fault = find_event_fault(simulated_idt, detection_times, trace, time_history.T,
+                                     point.ignition_definition.type, target)
+            if fault is not None:
+                reason = ExperimentalIDTRefusalReason.event_apart_from_heating.value
+                comparison['refusal'] = {'reason': reason, 'detail': fault}
+                refusals[reason] = refusals.get(reason, 0) + 1
+                comparisons.append(comparison)
+                continue
+
             if point.volume_history is None:  # With one, the compression heats the mixture too.
                 highest_rise, part = self._part_of_full_reaction(
                     time_history, temperature, pressure, mapped_composition, self.paths['cantera annotated'],
@@ -2526,6 +2539,47 @@ def is_on_temperature_rise(time: float, times: np.ndarray, temperatures: np.ndar
     return start <= time <= end
 
 
+def find_event_fault(time: float,
+                     times: np.ndarray,
+                     values: np.ndarray,
+                     temperatures: np.ndarray,
+                     criterion_type: str,
+                     target: str,
+                     ) -> str | None:
+    """
+    Say why the time that an experiment's criterion gives on a trace is not one of the ignition, or return ``None``.
+
+    - ``max``: the highest value has to be a peak and not a sample of a flat end, where the noise of the solver decides
+      which one is the highest. It is a peak if it comes within :data:`HEATING_MARGIN` of the first time at
+      :data:`HEATING_END` of the target's own rise, or if a species falls after it by :data:`PEAK_FALL` of that rise.
+    - each criterion on a species: the event has to lie on the temperature rise (:func:`is_on_temperature_rise`). It is
+      the time itself, also for ``1/2 max``, whose peak can come long after the heat. For ``d/dt max extrapolated``,
+      whose time is a crossing before the rise, it is the steepest sample.
+
+    Args:
+        time (float): The time that :func:`compute_source_defined_idt` gives for the trace.
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The target, one value per time.
+        temperatures (np.ndarray): The temperature, one value per time.
+        criterion_type (str): The criterion, see :func:`compute_source_defined_idt`.
+        target (str): The target of the experiment.
+    """
+    criterion_type, target = getattr(criterion_type, 'value', criterion_type), getattr(target, 'value', target)
+    is_species = target not in ('pressure', 'temperature')
+    if criterion_type == 'max':
+        peak = int(np.argmax(values))
+        falls = is_species and values[peak] - np.min(values[peak:]) >= PEAK_FALL * (values[peak] - values[0])
+        if not falls and time > HEATING_MARGIN * _first_time_at_part_of_rise(times, values, HEATING_END):
+            return (f'The highest value of the {target}, at {time:.4g} s, is on a flat end of the run, where the noise '
+                    f'of the solver sets its time.')
+    if not is_species:
+        return None
+    event = compute_source_defined_idt(times, values, 'd/dt max') if criterion_type == 'd/dt max extrapolated' else time
+    if not is_on_temperature_rise(event, times, temperatures):
+        return f'The event of {target}, at {event:.4g} s, is not on the temperature rise of the run.'
+    return None
+
+
 def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
     """
     Whether a trace ended while the mixture was still heating, so the integration horizon cut it short.
@@ -2920,7 +2974,8 @@ def source_defined_idt_is_resolved(times,
     horizon, despite the trace still rising. Without it, the end is the last tenth of the
     samples, at least three. The solver chooses the samples of every trace, also of one
     without a volume history, and the last tenth of them can begin just after the ignition.
-    The end rate is read at the last samples at which the solver did not stand still.
+    The end rate is read at the last samples at which the solver did not stand still. For ``max`` and ``1/2 max``, the
+    trace ends at the last sample at which the time moved: a solver that stands still after it shows nothing more.
     """
     criterion_type = getattr(criterion_type, 'value', criterion_type)
     target = getattr(target, 'value', target)
@@ -2928,6 +2983,11 @@ def source_defined_idt_is_resolved(times,
     values_array = np.asarray(values, dtype=np.float64)
     if len(times_array) < 3 or len(times_array) != len(values_array):
         return False
+    if criterion_type in ('max', '1/2 max'):
+        moved = np.flatnonzero(slope_counts(times_array, np.append(np.inf, np.diff(times_array)), np.inf))
+        times_array, values_array = times_array[:moved[-1] + 1], values_array[:moved[-1] + 1]
+        if len(times_array) < 3:
+            return False
 
     span = float(np.ptp(values_array))
     minimum_span = (max(abs(float(values_array[0])), 1.0) * 1e-6

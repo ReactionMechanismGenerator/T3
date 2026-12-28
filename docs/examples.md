@@ -277,7 +277,9 @@ derivative criteria, including extrapolated criteria; the crossing itself for
 hotter than this non-reactive reference. This signal isolates chemical heating
 from compression/expansion, with a threshold above integration noise. Without
 it, T3 returns the typed `ignition not resolved` refusal with a
-`no ignition within horizon` detail, never a numeric delay.
+`no ignition within horizon` detail, never a numeric delay. The rules for a
+`target event apart from the heating` (see the input reference) are then applied
+to the trace after the compression.
 
 
 ## Input reference
