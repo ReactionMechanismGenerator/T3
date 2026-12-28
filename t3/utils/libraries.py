@@ -442,6 +442,8 @@ def append_to_rmg_libraries(
     logger: "Logger",
     not_shared: set[str] | None = None,
     replaced: dict[str, str] | None = None,
+    not_wanted: set[str] | None = None,
+    failed_before: set[str] | None = None,
 ) -> None:
     """
     Creates RMG libraries in the RMG database repository if they don't already exist,
@@ -455,10 +457,14 @@ def append_to_rmg_libraries(
         paths: The T3 paths dictionary.
         logger: The T3 logger.
         not_shared: The labels of thermo entries that stay out of the shared library. The project's
-                    own library gets them.
+                    own library gets them, unless they are in ``not_wanted``.
         replaced: The thermo entries of the project's own library that make room for a new one, since ARC
-                  marked them in an earlier iteration: their labels by the label of ARC's entry that takes the
-                  place. An entry stays if ARC's entry is refused. The shared library never had a marked entry.
+                  marked them, or may have marked them, in an earlier iteration: their labels by the label of
+                  ARC's entry that takes the place. An entry stays if ARC's entry is refused. The shared
+                  library never had a marked entry.
+        not_wanted: The labels of thermo entries that stay out of the project's own library.
+        failed_before: The labels of ARC's entries in ``replaced`` for which it is not known whether ARC had
+                       marked the old entry, since T3 had stored the species as failed. For the log only.
     """
     for token in ["thermo", "kinetics"]:
         arc_lib_path = paths.get(f"ARC {token} lib")
@@ -468,7 +474,7 @@ def append_to_rmg_libraries(
         # (Destination Path, Library Name, Should Lock?, Labels Of Thermo Entries To Leave Out, Thermo Entries To Replace)
         targets = [
             (shared_lib_path, library_name, True, not_shared or set(), dict()),
-            (t3_lib_path, shared_library_name, False, set(), replaced or dict()),
+            (t3_lib_path, shared_library_name, False, not_wanted or set(), replaced or dict()),
         ]
 
         for dest_path, lib_name, use_lock, excluded_labels, replaced_labels in targets:
@@ -502,6 +508,7 @@ def append_to_rmg_libraries(
                         logger=logger,
                         excluded_labels=excluded_labels,
                         replaced_labels=replaced_labels,
+                        failed_before_labels=failed_before,
                     )
                     continue
 
@@ -569,6 +576,7 @@ def append_to_rmg_library(
     logger: "Logger",
     excluded_labels: set[str] | None = None,
     replaced_labels: dict[str, str] | None = None,
+    failed_before_labels: set[str] | None = None,
 ) -> None:
     """
     Append entries from an ARC-generated library to an RMG library.
@@ -577,9 +585,12 @@ def append_to_rmg_library(
     ``excluded_labels`` are the labels of thermo entries of the source that are not appended.
     ``replaced_labels`` are the labels of thermo entries of the destination that make room, by the label of the
     source entry that takes the index and the place of each. If that one is refused, the old entry stays.
+    ``failed_before_labels`` are the labels of those source entries that take the place of an entry of which it is
+    not known whether ARC had marked it. The log says so.
     """
     excluded_labels = excluded_labels or set()
     replaced_labels = replaced_labels or dict()
+    failed_before_labels = failed_before_labels or set()
     if lib_type == "thermo":
         to_py_path = destination_lib_path
         from_py_path = source_lib_path
@@ -689,8 +700,12 @@ def append_to_rmg_library(
             content = rmg_shim.write_library_to_string(destination_lib)
             write_atomic(to_py_path, content)
         for label in replacing_labels:
-            logger.info(f"The thermo of {label} takes the place of the value of an earlier iteration, "
-                        f"which ARC had marked as not reliable.")
+            if label in failed_before_labels:
+                logger.info(f"The thermo of {label} takes the place of the value of an earlier iteration. T3 had stored "
+                            f"this species as failed, so it is not known whether ARC had marked that value.")
+            else:
+                logger.info(f"The thermo of {label} takes the place of the value of an earlier iteration, "
+                            f"which ARC had marked as not reliable.")
 
     elif lib_type == "kinetics":
         existing_rxn_labels = {e.label for e in destination_lib.entries}
