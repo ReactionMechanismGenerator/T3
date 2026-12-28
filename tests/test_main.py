@@ -5116,7 +5116,7 @@ def test_arc_again_after_a_corrected_setting(minimal_project_directory, monkeypa
 def test_arc_again_beside_the_restart_file_of_an_earlier_run(minimal_project_directory, monkeypatch):
     """
     T3 starts a new ARC run in the folder of an ended one, and dies before ARC saves its first restart file. The next
-    T3 starts the new run again and does not resume the ended one. ARC's constructor still finds the old file.
+    T3 starts the new run again and does not resume the ended one. The old file is gone before ARC's constructor.
     """
     t3 = build_t3_that_asks_for_arc(minimal_project_directory)
     write_ended_arc_run(t3)
@@ -5138,7 +5138,7 @@ def test_arc_again_beside_the_restart_file_of_an_earlier_run(minimal_project_dir
     assert (len(arc_runs), asked) == (1, [ALL_ASKED])
     assert arc_runs[0][1] != 'the_ended_run'
     assert get_states(second) == ALL_ASKED_CONVERGED
-    assert there == {'constructor': True, 'execute': False}
+    assert there == {'constructor': False, 'execute': False}
 
 
 def test_arc_again_keeps_the_restart_file_that_it_resumes(minimal_project_directory, monkeypatch):
@@ -5173,6 +5173,33 @@ def test_arc_again_moves_the_restart_files_of_earlier_runs(minimal_project_direc
     assert [read_yaml_file(path)['project'] for path in paths] == ['the_first_run', 'the_second_run']
     log = read_t3_log(t3)
     assert all(f'earlier ARC run was moved to {path}\n' in log for path in paths)
+
+
+def test_fresh_arc_run_whose_constructor_raises_after_it_moved_the_old_log(minimal_project_directory, monkeypatch):
+    """
+    A new ARC run begins in the folder of an ended one. ARC's constructor moves the log of the ended run away, and with
+    it the line that says so, and raises. The next T3 does not resume the ended run from its restart file.
+    """
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(t3)
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'the_ended_run', 'species': [], 'reactions': []})
+    there = []
+
+    def move_the_log(step: str):
+        there.append((step, os.path.isfile(t3.paths['ARC restart'])))
+        os.replace(t3.paths['ARC log'], f'{t3.paths["ARC log"]}.old')
+        with open(t3.paths['ARC log'], 'w') as f:
+            f.write('ARC execution initiated on Sat Nov  7 09:00:00 2026\n')
+
+    replace_arc_class(t3, monkeypatch, watch=move_the_log, constructor_error=ValueError('a wrong setting'))
+    with pytest.raises(ValueError, match='a wrong setting'):
+        t3.run_arc(arc_kwargs=t3.qm)
+
+    second, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    error, _ = _execute(second, monkeypatch)
+    assert error is None
+    assert 'the_ended_run' not in [project for _, project in arc_runs]
+    assert there == [('constructor', False)]
 
 
 NOT_QUEUED_AGAIN_WARNING = 'were asked for before, were not computed, and are not queued again'
