@@ -23,7 +23,7 @@ from t3.simulate.cantera_idt import (CanteraIDT, Refusal, SteepestRiseRows, _ste
                                      find_idt_index, source_defined_idt_is_resolved, trace_ended_heating)
 from t3.utils.cantera_network import SolverStalledError
 from tests.test_simulate.test_sensitivity_accuracy import (H2_MIX, H2_MODEL, StandingNetwork, _assert_facts,
-                                                           _make_adapter, _make_t3)
+                                                           _made_residence_times, _make_adapter, _make_t3, _run_sa)
 
 HEPTANE_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_1', 'RMG', 'cantera_from_ck',
                              'chem_annotated.yaml')
@@ -405,3 +405,24 @@ def test_last_round_a_profile_reactor_that_stands_still_ends_with_an_error(tmp_p
     with open(t3.logger.log_file) as f:
         lines = [line for line in f if 'stands still' in line]
     assert len(lines) == 1 and lines[0].startswith('ERROR: ')
+
+
+# ---------------------------------------------------------------------------
+# A stirred reactor without reactions
+# ---------------------------------------------------------------------------
+
+def test_last_round_rows_without_a_rate_stand_still():
+    """No reaction, so no coefficient to a rate: the made-up reactor ends after the least number of residence times."""
+    assert _made_residence_times(lambda time: (np.zeros((2, 0)), np.ones((2, 2)))) == 5
+
+
+def test_last_round_a_stirred_reactor_without_reactions_has_a_steady_state(tmp_path):
+    """The hydrogen model without its reactions, by T3's own route: a result after five residence times of 5 s."""
+    bare = ct.Solution(thermo='ideal-gas', kinetics='gas', species=ct.Solution(H2_MODEL).species(), reactions=[])
+    path = str(tmp_path / 'bare.yaml')
+    bare.write_yaml(path)
+    t3, adapter = _run_sa(tmp_path / 'run', path, H2_MIX, ['H'], method='CanteraJSR')
+    assert adapter.num_ct_reactions == 0
+    assert t3.sa_dict['time'][0] == pytest.approx([25.0])
+    assert t3.sa_dict['kinetics'] == [dict()]
+    assert np.isfinite(list(t3.sa_dict['thermo'][0]['H(3)'].values())).all()
