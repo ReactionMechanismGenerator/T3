@@ -298,3 +298,89 @@ def test_no_ignition_at_a_switch_temperature_where_the_solver_stands(tmp_path, c
     assert (point['samples_passed_over'], point['stall_was_steepest']) == (11, True)
     lines = [entry.getMessage() for entry in caplog.records if 'stood still' in entry.getMessage()]
     assert len(lines) == 2 and all('T=1000.0 K' in line and '11 samples' in line for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# A run that ends at its steepest rise, with stalls among its last samples
+# ---------------------------------------------------------------------------
+
+CRITERIA = ['max_dTdt', 'max_dOHdt', 'max_radical_dt']
+
+
+def _cut_trace(end, stalls, step=0.0):
+    """
+    The made-up trace up to ``end`` (s). ``stalls`` gives, by the index of a sample, how many more samples come after it
+    at which the solver stands still: the time goes on by ``step`` (s), and nothing else changes.
+    """
+    times, temperatures, radicals = _made_up_trace()
+    n = int(np.argmin(np.abs(times - end))) + 1
+    copies = np.ones(n, dtype=int)
+    for index, n_stalls in stalls.items():
+        copies[index] += n_stalls
+    passed = np.concatenate([step * np.arange(count) for count in copies])
+    times, temperatures, radicals = (np.repeat(series[:n], copies) for series in (times, temperatures, radicals))
+    return _time_history(times + passed, temperatures, radicals)
+
+
+def _assert_refused_as_late(history, criterion):
+    """The trace is refused since its steepest rise is among its last samples, and it counts as heating at its end."""
+    detection = find_idt_index(history, radical_label='OH', criterion=criterion)
+    assert (detection.refusal, detection.index, detection.horizon_ended) == (Refusal.LATE_INDEX, None, True)
+    assert trace_ended_heating(history)
+
+
+@pytest.mark.parametrize('step', [0.0, 1e-19])
+@pytest.mark.parametrize('end, n_stalls', [(0.69e-3, 0), (0.69e-3, 1), (0.69e-3, 9), (0.69e-3, 10), (0.69e-3, 12),
+                                           (0.69e-3, 40), (0.78e-3, 0), (0.78e-3, 1)])
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_a_run_that_ends_too_early_is_refused_with_stalls_before_its_end(criterion, end, n_stalls, step):
+    """
+    A run that ends just before its ignition at 0.70 ms, and one that has nine samples from it on, one too few: however
+    long the solver stood still before the last sample, neither gives an ignition.
+    """
+    _assert_refused_as_late(_cut_trace(end, {-2: n_stalls}, step), criterion)
+
+
+@pytest.mark.parametrize('n_stalls', [0, 1, 40])
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_a_run_that_ends_well_after_its_ignition_gives_it(criterion, n_stalls):
+    """The run goes on to 1.5 ms: the ignition stays at 0.70 ms."""
+    history = _cut_trace(1.5e-3, {-2: n_stalls})
+    detection = find_idt_index(history, radical_label='OH', criterion=criterion)
+    assert detection.refusal is None and history.t[detection.index] == pytest.approx(IGNITION)
+    assert not trace_ended_heating(history)
+
+
+@pytest.mark.parametrize('n_stalls', [0, 1, 40])
+@pytest.mark.parametrize('place, index', [('at the steepest rise', 69), ('after it', 72),
+                                          ('before the last sample', -2), ('at the last sample', -1)])
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_the_limit_does_not_move_with_a_stall(criterion, place, index, n_stalls):
+    """
+    A run that has nine samples from its steepest rise on is refused, and one that has ten is not, wherever the solver
+    stood still and for however many samples. If it did at the steepest rise itself, T3 takes the sample beside it.
+    """
+    _assert_refused_as_late(_cut_trace(0.78e-3, {index: n_stalls}), criterion)
+    history = _cut_trace(0.79e-3, {index: n_stalls})
+    detection = find_idt_index(history, radical_label='OH', criterion=criterion)
+    beside = 1e-5 if place == 'at the steepest rise' and n_stalls else 0
+    assert detection.refusal is None and abs(history.t[detection.index] - IGNITION) == pytest.approx(beside, abs=1e-9)
+    assert not trace_ended_heating(history)
+
+
+@pytest.mark.parametrize('criterion', CRITERIA)
+def test_last_round_a_run_that_ends_too_early_is_refused_with_a_stall_at_each_of_its_last_samples(criterion):
+    """The run ends just before its ignition, and T3 passes over the slope at each of its last twelve samples."""
+    _assert_refused_as_late(_cut_trace(0.69e-3, {-1 - i: 1 for i in range(12)}), criterion)
+
+
+@pytest.mark.parametrize('n', [2, 9, 10, 11, 30])
+def test_last_round_the_rule_for_a_trace_without_a_stall(n):
+    """The steepest rise at each sample that has one after it: late if there are fewer than ten samples from it on."""
+    times = 1e-5 * np.cumsum(1.1 ** np.arange(n))
+    for index in range(n - 1):
+        history = _time_history(times, np.where(np.arange(n) > index, 2500.0, 1000.0), np.zeros(n))
+        assert _steepest_rise_index(history.t, history.T) == index
+        late = index > n - 10
+        assert (find_idt_index(history, criterion='max_dTdt').refusal is Refusal.LATE_INDEX) == late, index
+        assert trace_ended_heating(history) == late, index
