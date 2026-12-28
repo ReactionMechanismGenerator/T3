@@ -1130,9 +1130,9 @@ def write_thermo_result(t3: T3, result: str, entry_label: str = JUDGED):
                        content={JUDGED: {'job_types': {'opt': False}, 'errors': f'no luck in iteration {t3.iteration}'}})
 
 
-def take_first_result(tmp_path, result: str, entry_label: str = JUDGED) -> T3:
+def take_first_result(tmp_path, result: str, entry_label: str = JUDGED, **judged_kwargs) -> T3:
     """Return a T3 object that took a first result for the judged species, and that is now in iteration 2."""
-    t3 = build_thermo_run(tmp_path, records=None, entries={})
+    t3 = build_thermo_run(tmp_path, records=None, entries={}, **judged_kwargs)
     write_thermo_result(t3, result, entry_label=entry_label)
     t3.process_arc_run()
     t3.iteration = 2
@@ -1162,12 +1162,32 @@ def lines_on_two_results(log: str) -> list[str]:
 
 REPLACED_LINE = f'The thermo of {JUDGED} takes the place of the value of an earlier iteration, which ARC had marked as not ' \
                 f'reliable.'
+KEPT_LINE = f'ARC has no reliable thermo of species {JUDGED} this time. Its value of an earlier iteration stays in the ' \
+            f'library of this project.'
+NOT_IN_LINE = f'WARNING: The thermo of species {JUDGED} is still not refined: the value that ARC computed this time did ' \
+              f'not get into the library of this project. The cause from before stays: {MARKED_CAUSES[1]}.'
+MARKED_LINE = f'WARNING: The thermo of species {JUDGED} is not counted as refined: ARC marked it in its thermo library ' \
+              f"({MARK_CAUSES[2]}). It is kept in this project's library only, not in the shared library."
+LEFT_OUT_LINE = f'WARNING: The thermo of species {JUDGED} is not refined: ARC left it out of its thermo library ' \
+                f'({MARK_CAUSES[2]}). RMG will use its own estimate.'
+RESULTS = ['clean', 'marked', 'left out', 'failed']
 
 
 @pytest.mark.parametrize('first, second, status, cause, own, shared, lines', [
-    pytest.param('marked', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, [REPLACED_LINE],
-                 id='marked then clean'),
-])
+    pytest.param(*row, id=f'{row[0]} then {row[1]}') for row in [
+        ('marked', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, [REPLACED_LINE]),
+        ('marked', 'marked', T3Status.SKIPPED, MARKED_CAUSES[1], FIRST_VALUE, None, [KEPT_LINE]),
+        ('marked', 'left out', T3Status.SKIPPED, MARKED_CAUSES[1], FIRST_VALUE, None, [KEPT_LINE]),
+        ('marked', 'failed', T3Status.SKIPPED, MARKED_CAUSES[1], FIRST_VALUE, None, [KEPT_LINE]),
+        ('clean', 'clean', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, []),
+        ('clean', 'marked', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, [KEPT_LINE]),
+        ('clean', 'left out', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, [KEPT_LINE]),
+        ('clean', 'failed', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, [KEPT_LINE]),
+        ('left out', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, []),
+        ('left out', 'marked', T3Status.SKIPPED, MARKED_CAUSES[2], SECOND_VALUE, None, [MARKED_LINE]),
+        ('failed', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, []),
+        ('failed', 'marked', T3Status.SKIPPED, MARKED_CAUSES[2], SECOND_VALUE, None, [MARKED_LINE]),
+    ]])
 def test_second_result_state_and_value(tmp_path, first, second, status, cause, own, shared, lines):
     """The state of a species that ARC computed twice agrees with its value in the project's own library."""
     t3 = take_first_result(tmp_path, first)
@@ -1177,6 +1197,9 @@ def test_second_result_state_and_value(tmp_path, first, second, status, cause, o
     own_values, shared_values = read_values(t3.paths['T3 thermo lib']), read_values(t3.paths['shared T3 thermo lib'])
     assert (own_values.get(JUDGED), shared_values.get(JUDGED)) == (own, shared)
     assert lines_on_two_results(log) == lines
+    failed_lines = [line for line in log.splitlines() if line.startswith(f'0: {JUDGED} ')]
+    assert len(failed_lines) == (1 if second == 'failed' else 0)
+    assert all('status: Failed' in line and 'no luck in iteration 2' in line for line in failed_lines)
     # The other species of the two runs keeps its first value.
     assert (t3.species[1].t3_status, t3.species[1].status_cause) == (T3Status.CONVERGED, None)
     assert own_values[OTHER] == shared_values[OTHER] == OTHER_VALUE
@@ -1204,6 +1227,162 @@ def test_second_result_under_another_label(tmp_path, marked_beside):
     assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
     assert read_values(t3.paths['shared T3 thermo lib']) == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
     assert lines_on_two_results(log) == [REPLACED_LINE]
+
+
+def read_file(path: str) -> bytes | None:
+    """Return the content of a file, ``None`` if there is none."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+@pytest.mark.parametrize('states_were_stored', [True, False], ids=['died before the end marker', 'died before the states'])
+@pytest.mark.parametrize('second', RESULTS)
+@pytest.mark.parametrize('first', RESULTS)
+def test_second_result_taken_twice(tmp_path, first, second, states_were_stored):
+    """T3 died after it wrote the libraries of the second run. The next T3 takes the same results, and nothing moves."""
+    t3 = take_first_result(tmp_path, first)
+    store_path = os.path.join(t3.project_directory, 'species.yml')
+    store_before = read_file(store_path)
+    write_thermo_result(t3, second)
+    take_results(t3)
+
+    def read_all(project: T3) -> tuple:
+        return [(species.t3_status, species.status_cause) for species in project.species.values()], \
+            read_file(project.paths['T3 thermo lib']), read_file(project.paths['shared T3 thermo lib'])
+
+    after_the_first_time = read_all(t3)
+    os.remove(t3.paths['ARC finalization marker'])
+    if not states_were_stored:
+        with open(store_path, 'wb') as f:
+            f.write(store_before)
+    restarted = open_thermo_project(tmp_path, iteration=2)
+    restarted.species = dict()
+    restarted.load_species_and_reactions()
+    log = take_results(restarted)
+    assert read_all(restarted) == after_the_first_time
+    assert read_values(restarted.paths['T3 thermo lib'])[OTHER] == OTHER_VALUE
+    has_an_earlier_value = first in ('clean', 'marked') and second != 'clean'
+    assert [line for line in lines_on_two_results(log) if 'earlier iteration' in line] == \
+        ([KEPT_LINE] if has_an_earlier_value else [])
+
+
+def test_second_result_after_a_run_that_was_not_asked_for_thermo(tmp_path):
+    """A species is converged without an entry if its thermo was not needed. That is no value that could stay."""
+    t3 = take_first_result(tmp_path, 'left out', reasons=['(i 1) no need to compute thermo'])
+    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert read_values(t3.paths['T3 thermo lib']) == {OTHER: OTHER_VALUE}
+    t3.species[0].reasons.append('(i 2) All core species')
+    write_thermo_result(t3, 'left out')
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARK_CAUSES[2])
+    assert lines_on_two_results(log) == [LEFT_OUT_LINE]
+
+
+def test_second_result_over_the_end_marker_of_an_older_t3(tmp_path):
+    """The states that an older T3 stored with its end marker are those of this same run: ARC's mark counts."""
+    t3 = take_first_result(tmp_path, 'clean')
+    write_thermo_result(t3, 'marked')
+    with open(t3.paths['ARC finalization marker'], 'w') as f:
+        f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    assert [species.t3_status for species in t3.species.values()] == [T3Status.CONVERGED, T3Status.CONVERGED]
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARKED_CAUSES[2])
+    assert lines_on_two_results(log) == [MARKED_LINE]
+
+
+def test_second_result_of_a_run_whose_mark_was_not_seen(tmp_path):
+    """
+    An older T3 stored the species as converged and died before its end marker, and ARC marked the thermo in this run.
+    The entry in the library is of this same run, so it is no proof of a reliable value.
+    """
+    t3 = take_first_result(tmp_path, 'failed')
+    write_thermo_result(t3, 'marked')
+    t3.process_arc_run()
+    assert read_values(t3.paths['T3 thermo lib']) == {OTHER: OTHER_VALUE, JUDGED: SECOND_VALUE}
+    t3.species[0].t3_status, t3.species[0].status_cause = T3Status.CONVERGED, None
+    os.remove(t3.paths['ARC finalization marker'])
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARKED_CAUSES[2])
+    assert lines_on_two_results(log) == [MARKED_LINE]
+
+
+def test_second_result_is_asked_for_as_a_partner_in_a_reaction(tmp_path, monkeypatch):
+    """T3 hands ARC a species that was skipped for a mark again, inside a reaction, with its thermo asked for."""
+    t3 = take_first_result(tmp_path, 'marked')
+    assert t3.species[0].t3_status == T3Status.SKIPPED
+    t3.species[0].label = 'CH4O'  # T3 makes the label for ARC, s0_CH4O, from this one.
+    r_species = [T3Species(label='OH', smiles='[OH]'), T3Species(label='CH3OH', smiles=JUDGED_SMILES)]
+    p_species = [T3Species(label='H2O', smiles='O'), T3Species(label='CH2OH', smiles='[CH2]O')]
+    t3.add_reaction(T3Reaction(r_species=r_species, p_species=p_species), reasons='(i 2) the most sensitive reaction')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    partners = {species.label: species for species in got['reactions'][0].r_species}
+    assert partners[JUDGED].compute_thermo is True and partners[JUDGED].include_in_thermo_lib is True
+    # It is not queued on its own: T3 is done with it.
+    assert JUDGED not in [species.label for species in got['species']]
+
+
+def take_the_structure_out_of_arcs_entry(t3: T3):
+    """Leave the judged species an entry in ARC's thermo library that has its label and its thermo, but no structure."""
+    with open(t3.paths['ARC thermo lib']) as f:
+        library = parse_rmg_library(f.read())
+    next(entry for entry in library.entries if entry.label == JUDGED).molecule = None
+    with open(t3.paths['ARC thermo lib'], 'w') as f:
+        f.write(write_library_to_string(library))
+
+
+def break_the_projects_library(t3: T3):
+    """Leave the project a thermo library that cannot be parsed."""
+    with open(t3.paths['T3 thermo lib'], 'a') as f:
+        f.write('\nentry(\n')
+
+
+NOT_GETTING_IN = [pytest.param(take_the_structure_out_of_arcs_entry, id='no structure'),
+                  pytest.param(break_the_projects_library, id='own library cannot be parsed')]
+
+
+@pytest.mark.parametrize('damage', NOT_GETTING_IN)
+def test_second_result_that_does_not_get_in(tmp_path, damage):
+    """A species is not converged by a clean value that did not get into the project's own library."""
+    t3 = take_first_result(tmp_path, 'marked')
+    write_thermo_result(t3, 'clean')
+    damage(t3)
+    library = read_file(t3.paths['T3 thermo lib'])
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARKED_CAUSES[1])
+    assert lines_on_two_results(log) == [NOT_IN_LINE]
+    assert read_file(t3.paths['T3 thermo lib']) == library
+
+
+@pytest.mark.parametrize('second, damage, stands', [
+    pytest.param('clean', None, False, id='marked then clean'),
+    pytest.param('marked', None, True, id='marked then marked'),
+    pytest.param('left out', None, True, id='marked then left out'),
+    pytest.param('failed', None, True, id='marked then failed'),
+    pytest.param('clean', take_the_structure_out_of_arcs_entry, True, id='no structure'),
+    pytest.param('clean', break_the_projects_library, True, id='own library cannot be parsed'),
+])
+def test_second_result_in_the_end_report(tmp_path, second, damage, stands):
+    """T3 ends with a report that calls no species converged while its marked value stands in the project's library."""
+    t3 = take_first_result(tmp_path, 'marked')
+    write_thermo_result(t3, second)
+    if damage is not None:
+        damage(t3)
+    take_results(t3)
+    log = read_t3_log(t3)
+    t3.logger.log_species_summary(species_dict=t3.species)
+    t3.logger.log_refinement_outcome(species_dict=t3.species, reactions_dict=t3.reactions)
+    report = [line for line in read_t3_log(t3)[len(log):].splitlines() if line]
+    state = 'Skipped' if stands else 'Converged'
+    outcome = ['Not refined (1); RMG uses its own estimate unless the cause says otherwise:',
+               f'{JUDGED} (status: Skipped, cause: {MARKED_CAUSES[1]})'] if stands else \
+        ['All 2 species and 0 reactions that T3 asked for were refined.']
+    assert report == ['Species Summary:', '----------------', f'0: {JUDGED} "CO" (status: {state})',
+                      f'1: {OTHER} "CC" (status: Converged)', *outcome]
+    # What the report says is true of the library.
+    marked_value_stands = f'H298=({FIRST_VALUE}, ' in read_file(t3.paths['T3 thermo lib']).decode()
+    assert marked_value_stands is stands
 
 
 def test_get_current_rmg_tol(minimal_project_directory):

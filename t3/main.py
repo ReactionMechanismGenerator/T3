@@ -162,7 +162,9 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # without a mark. A redo finds this value in its place and changes nothing.
 # KNOWN LIMITATION: a redo over the marker of an older T3 does not make this exception. The states that it
 # finds are those of the same ARC run, so nothing tells it that an entry with another value was a marked one:
-# the destination keeps its entry, and the new one is dropped.
+# the destination keeps its entry, the new one is dropped, and the state comes from that ARC run alone.
+# Before the next bump: a state stored by version 4 may be that of an earlier iteration whose value stayed
+# in the library (see T3._keep_earlier_state()), and a redo over its marker would not know that.
 # v2: finalization now also writes the hybrid P-dep network inputs; a v1 (unversioned) marker
 # predates them.
 # v3: finalization now also sets a species whose thermo ARC left out of its library, or marked as not
@@ -179,7 +181,8 @@ ARC_FINALIZATION_MARKER_VERSION = 4
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
 
 # The states of a species that T3 is done with: it is not computed again and asks for no further iteration.
-# A failed species is among them, since T3 sends no species to ARC twice.
+# A failed species is among them, since T3 queues no species twice. T3 still hands any of them to ARC inside a reaction
+# in which it is a partner.
 SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED, T3Status.FAILED)
 # The thermo methods that are estimates, for which T3 asks ARC to compute the thermo of a species.
 ESTIMATED_THERMO_METHODS = (ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML)
@@ -1817,17 +1820,76 @@ class T3:
                 earlier_thermo[key] = entry
         return earlier_thermo
 
-    def _judge_computed_thermo(self,
-                               arc_labels: dict[int, str],
-                               computed_thermo: dict[int, Entry | None],
-                               ) -> set[str]:
+    def _keep_earlier_state(self,
+                            key: int,
+                            earlier_thermo: dict[int, Entry],
+                            stored_states: dict[int, tuple[T3Status, str | None]],
+                            ) -> bool:
         """
-        Set the status of species to ``T3Status.SKIPPED``, with a warning, if T3 asked for their thermo and ARC
-        left them out of its thermo library or marked their entry as not reliable. ARC reports success for these.
+        Give a species, of which the present ARC run has no reliable thermo, its state and cause from before the run
+        back if the project's own library has a value of an earlier run for it. This value stays, and so does its state.
+
+        Args:
+            key (int): The T3 key of the species.
+            earlier_thermo (dict[int, Entry]): See ``_find_earlier_thermo()``.
+            stored_states (dict[int, tuple[T3Status, str | None]]): The status and its cause from before the run.
+
+        Returns:
+            bool: Whether the species has a value of an earlier run.
+        """
+        if key not in earlier_thermo:
+            return False
+        species = self.species[key]
+        species.t3_status, species.status_cause = stored_states[key]
+        self.logger.info(f'ARC has no reliable thermo of species {species.qm_label} this time. '
+                         f'Its value of an earlier iteration stays in the library of this project.')
+        return True
+
+    def _keep_skipped_without_new_thermo(self,
+                                         arc_labels: dict[int, str],
+                                         computed_thermo: dict[int, Entry | None],
+                                         stored_states: dict[int, tuple[T3Status, str | None]],
+                                         ) -> None:
+        """
+        Give a species that was skipped before the present ARC run its state and cause back, with a warning, if the new
+        value did not get into the project's own thermo library: its entry was refused, or the library could not be read
+        or written. The species would else be converged while a marked entry, or none, stands there. This looks into the
+        library, since the append says nothing of what it refused.
 
         Args:
             arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
             computed_thermo (dict[int, Entry | None]): The entry of each species in ARC's thermo library.
+            stored_states (dict[int, tuple[T3Status, str | None]]): The status and its cause from before the run.
+        """
+        labels = {key: label for key, label in arc_labels.items()
+                  if key in stored_states and stored_states[key][0] == T3Status.SKIPPED
+                  and self.species[key].t3_status == T3Status.CONVERGED}
+        for key, entry in self._find_thermo_entries('T3 thermo lib', labels).items():
+            computed = computed_thermo[key]
+            if entry is not None and computed is not None and entry.thermo == computed.thermo:
+                continue
+            species = self.species[key]
+            species.t3_status, species.status_cause = stored_states[key]
+            self.logger.warning(f'The thermo of species {species.qm_label} is still not refined: the value that ARC '
+                                f'computed this time did not get into the library of this project. The cause from '
+                                f'before stays: {species.status_cause or "cause unknown"}.')
+
+    def _judge_computed_thermo(self,
+                               arc_labels: dict[int, str],
+                               computed_thermo: dict[int, Entry | None],
+                               earlier_thermo: dict[int, Entry],
+                               stored_states: dict[int, tuple[T3Status, str | None]],
+                               ) -> set[str]:
+        """
+        Set the status of species to ``T3Status.SKIPPED``, with a warning, if T3 asked for their thermo and ARC
+        left them out of its thermo library or marked their entry as not reliable. ARC reports success for these.
+        A species that has a value of an earlier ARC run keeps the state of that one, see ``_keep_earlier_state()``.
+
+        Args:
+            arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
+            computed_thermo (dict[int, Entry | None]): The entry of each species in ARC's thermo library.
+            earlier_thermo (dict[int, Entry]): See ``_find_earlier_thermo()``.
+            stored_states (dict[int, tuple[T3Status, str | None]]): The status and its cause from before the run.
 
         Returns:
             set[str]: The labels that ARC marked. Their entries must not reach the shared thermo library.
@@ -1840,20 +1902,21 @@ class T3:
             for key, label in judged.items():
                 species = self.species[key]
                 entry_label = computed_thermo[key].label if computed_thermo[key] is not None else None
+                is_reliable = entry_label is not None and entry_label not in marks
+                if is_reliable or self._keep_earlier_state(key, earlier_thermo, stored_states):
+                    continue
                 if entry_label is None:
                     cause = '; '.join(causes[label] for causes in (marks, thermo_failures) if label in causes)
                     self.logger.warning(f'The thermo of species {species.qm_label} is not refined: ARC left it out of '
                                         f'its thermo library ({cause or "cause unknown"}). '
                                         f'RMG will use its own estimate.')
                     species.status_cause = cause or None
-                elif entry_label in marks:
+                else:
                     self.logger.warning(f'The thermo of species {species.qm_label} is not counted as refined: ARC '
                                         f'marked it in its thermo library ({marks[entry_label]}). It is kept in this '
                                         f"project's library only, not in the shared library.")
                     species.status_cause = f"ARC marked its thermo, which is in this project's library: " \
                                            f'{marks[entry_label]}'
-                else:
-                    continue
                 species.t3_status = T3Status.SKIPPED
         return set(marks)
 
@@ -1894,6 +1957,8 @@ class T3:
         Sets the self.species[<key>]['converged'] and the self.rxns[<key>]['converged'] parameters.
         A species whose thermo ARC left out of its library, or marked as not reliable, is not counted as converged,
         and neither is a reaction whose rate ARC left out. The cause is kept with each that is not converged.
+        If ARC computed a species in an earlier iteration too, its state is that of the value in the project's own
+        thermo library: a reliable value takes the place of a marked one, any other new result changes nothing.
 
         Todo:
             - Check for non-physical species in unconverged species.
@@ -1973,7 +2038,9 @@ class T3:
         )
         computed_thermo = self._find_thermo_entries('ARC thermo lib', all_arc_labels)
         earlier_thermo = self._find_earlier_thermo(all_arc_labels, computed_thermo, stored_states)
-        marked_labels = self._judge_computed_thermo(arc_labels, computed_thermo)
+        for key in unconverged_spc_keys:
+            self._keep_earlier_state(key, earlier_thermo, stored_states)
+        marked_labels = self._judge_computed_thermo(arc_labels, computed_thermo, earlier_thermo, stored_states)
         # ARC marked the entry of a species that was skipped. Now that it has a reliable value, this one takes the place.
         replaced_labels = {computed_thermo[key].label: entry.label for key, entry in earlier_thermo.items()
                            if stored_states[key][0] == T3Status.SKIPPED
@@ -1987,6 +2054,7 @@ class T3:
                                     logger=self.logger,
                                     not_shared=marked_labels,
                                     replaced=replaced_labels)
+            self._keep_skipped_without_new_thermo(arc_labels, computed_thermo, stored_states)
 
         # clear the calculated objects from self.qm:
         self.qm['species'], self.qm['reactions'] = list(), list()
