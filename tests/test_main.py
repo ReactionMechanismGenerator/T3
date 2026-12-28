@@ -1461,6 +1461,22 @@ def test_marked_value_of_a_species_that_an_older_t3_stored_as_failed(tmp_path, f
     assert lines_on_two_results(log) == lines
 
 
+def test_marked_value_that_covers_two_species(tmp_path):
+    """
+    One marked value covers two species, and T3 asked for the thermo of one. It does not replace a clean value.
+    The second species is put into the store by hand, since no way is known by which T3 makes one.
+    """
+    t3 = take_first_result(tmp_path, 'clean')
+    t3.species[2] = T3Species(label='methanol', key=2, qm_label='s2_CH4O', smiles=JUDGED_SMILES,
+                              thermo_method='Library', reasons=['(i 1) a partner in a reaction'])
+    t3.species[2].t3_status, t3.species[2].status_cause = T3Status.FAILED, 'no luck in iteration 1'
+    write_thermo_result(t3, 'marked')
+    t3.process_arc_run()
+    assert read_values(t3.paths['T3 thermo lib']) == {JUDGED: FIRST_VALUE, OTHER: OTHER_VALUE}
+    states = [(species.t3_status, species.status_cause) for species in t3.species.values()]
+    assert states == [(T3Status.CONVERGED, None)] * 3
+
+
 @pytest.mark.parametrize('states_were_stored', [True, False], ids=['died before the end marker', 'died before the states'])
 @pytest.mark.parametrize('way, first, second', [
     *[pytest.param(way, 'left out', second, id=f'{way}, {second}') for way in NOT_ASKED_FOR for second in RESULTS[:3]],
@@ -2523,7 +2539,8 @@ def add_partner_reaction(t3: T3, label: str, **species_kwargs):
     r_species, p_species = ([make_partner(spc, **species_kwargs) for spc in side.split(' + ')]
                             for side in label.split(' <=> '))
     reaction = T3Reaction(r_species=r_species, p_species=p_species)
-    assert t3.add_reaction(reaction, reasons=f'(i {t3.iteration}) the most sensitive reaction') is not None
+    key = t3.add_reaction(reaction, reasons=f'(i {t3.iteration}) the most sensitive reaction')
+    assert key is not None
 
 
 def begin_iteration(t3: T3, iteration: int):
@@ -5448,9 +5465,11 @@ def test_input_species_reach_arc_as_the_user_wrote_them(minimal_project_director
     alone = ARCSpecies(species_dict=dict(entry))
     assert species.is_isomorphic(alone)
     queued, expected = species.as_dict(), alone.as_dict()
-    assert queued.pop('label') == 's0_water' and expected.pop('label') == 'water'
+    queued_label, expected_label = queued.pop('label'), expected.pop('label')
+    assert queued_label == 's0_water' and expected_label == 'water'
     # The graphs were compared above. Their atoms have other IDs.
-    assert queued.pop('mol') and expected.pop('mol')
+    queued_mol, expected_mol = queued.pop('mol'), expected.pop('mol')
+    assert queued_mol and expected_mol
     assert queued == expected
 
 

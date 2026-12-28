@@ -2061,6 +2061,7 @@ class T3:
         replaced_labels, failed_before_labels = dict(), set()
         for key, entry in earlier_thermo.items():
             computed = computed_thermo[key]
+            # append_to_rmg_library() leaves a marked entry out too, unless T3 asked for its thermo for another species.
             if stored_states[key][0] in (T3Status.SKIPPED, T3Status.FAILED) \
                     and self.species[key].t3_status == T3Status.CONVERGED \
                     and computed is not None and computed.label not in marked_labels:
