@@ -342,6 +342,7 @@ Entries that differ only in cis and trans, or in another stereochemistry, are on
 for RMG, and only the first of them is computed.
 An entry that is added to the QM section after the project has begun is not computed; T3 names such a species
 in a warning.
+A species that takes part in a reaction of a later iteration is computed again there.
 
 See the [pre-QM example](examples.md#pre-qm-iteration-0) for a working input file.
 

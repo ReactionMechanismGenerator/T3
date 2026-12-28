@@ -4,6 +4,7 @@
 t3 tests test_main module
 """
 
+import copy
 import datetime
 import os
 import shutil
@@ -27,7 +28,7 @@ from t3.chem import T3_SPECIES_METADATA_KEYS, T3Reaction, T3Species, T3Status, T
 from t3.common import TEST_DATA_BASE_PATH, EXAMPLES_BASE_PATH
 from t3.pdep.cache import write_sa_cache_metadata
 from t3.pdep.join import JOIN_STATUS_NOT_QUEUED, JOIN_STATUS_QUEUED
-from tests.common import run_minimal
+from tests.common import pass_as_arcs_scheduler, run_minimal
 from tests.test_pdep._wiring_helpers import (NETWORK_NAME,
                                              build_pdep_rxns_to_explore,
                                              build_sa_dict,
@@ -1319,8 +1320,8 @@ def test_second_result_is_asked_for_as_a_partner_in_a_reaction(tmp_path, monkeyp
     got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
     partners = {species.label: species for species in got['reactions'][0].r_species}
     assert partners[JUDGED].compute_thermo is True and partners[JUDGED].include_in_thermo_lib is True
-    # It is not queued on its own: T3 is done with it.
-    assert JUDGED not in [species.label for species in got['species']]
+    # ARC computes the reaction from the species on its list only: it is there, once.
+    assert [species.label for species in got['species']].count(JUDGED) == 1
 
 
 def take_the_structure_out_of_arcs_entry(t3: T3):
@@ -2373,6 +2374,295 @@ def test_add_reaction_qm_label_round_trip(copy_test_data):
     # ARC reports results using the label of the reaction object it actually ran (qm_reaction).
     arc_reported_label = qm_reaction.label
     assert t3.get_reaction_key(label=arc_reported_label) == rxn_key
+
+
+# A reaction of a later iteration in which species of an earlier one take part.
+PARTNER_SMILES = {'OH': '[OH]', 'CH4O': 'CO', 'H2O': 'O', 'CH2OH': '[CH2]O', 'H': '[H]', 'H2': '[H][H]', 'CH3O': 'C[O]',
+                  'O': '[O]', 'HO2': 'O[O]', 'CH4': 'C'}
+FIRST_RXN, SECOND_RXN = 'OH + CH4O <=> H2O + CH2OH', 'H + CH4O <=> H2 + CH2OH'
+HYDROXYL_XYZ = 'O 0.0 0.0 0.0\nH 0.0 0.0 0.97'
+
+
+def make_partner(label: str, **kwargs) -> T3Species:
+    """Return a species of ``PARTNER_SMILES``, with an estimated thermo unless ``kwargs`` says otherwise."""
+    return T3Species(label=label, smiles=PARTNER_SMILES[label], **{'thermo_method': 'GAV', **kwargs})
+
+
+def add_partner_reaction(t3: T3, label: str, **species_kwargs):
+    """Let T3 ask for a new reaction of species of ``PARTNER_SMILES``."""
+    r_species, p_species = ([make_partner(spc, **species_kwargs) for spc in side.split(' + ')]
+                            for side in label.split(' <=> '))
+    reaction = T3Reaction(r_species=r_species, p_species=p_species)
+    assert t3.add_reaction(reaction, reasons=f'(i {t3.iteration}) the most sensitive reaction') is not None
+
+
+def begin_iteration(t3: T3, iteration: int):
+    """Bring T3 to a later iteration, after it took the results of ARC: nothing is queued."""
+    t3.iteration = iteration
+    t3.set_paths()
+    t3.qm['species'], t3.qm['reactions'] = list(), list()
+
+
+def open_partner_project(project_directory, iteration: int = 1) -> T3:
+    """Return a T3 object that has read its store from the disk, and that has nothing queued."""
+    t3 = open_thermo_project(project_directory, iteration=iteration)
+    t3.species, t3.reactions = dict(), dict()
+    t3.load_species_and_reactions()
+    begin_iteration(t3, iteration)
+    return t3
+
+
+def settle(t3: T3, status: T3Status = T3Status.CONVERGED):
+    """Give each species and reaction in the store a state, and a cause if it is not converged."""
+    for entry in list(t3.species.values()) + list(t3.reactions.values()):
+        entry.t3_status = status
+        entry.status_cause = None if status == T3Status.CONVERGED else f'a cause of {entry.qm_label}'
+
+
+def go_to_iteration_2(t3: T3, restarted: bool) -> T3:
+    """Return a T3 object in iteration 2: the same one, or a new one that read the store of the first from the disk."""
+    if not restarted:
+        begin_iteration(t3, 2)
+        return t3
+    t3.dump_species_and_reactions()
+    return open_partner_project(t3.project_directory, iteration=2)
+
+
+def take_first_partner_reaction(project_directory, status: T3Status = T3Status.CONVERGED, restarted: bool = False,
+                                also: str | None = None) -> T3:
+    """
+    Return a T3 object in iteration 2, after ARC had ``FIRST_RXN`` and its four species in iteration 1, and one more
+    reaction with its species if ``also`` names one.
+    """
+    t3 = open_partner_project(project_directory)
+    add_partner_reaction(t3, FIRST_RXN)
+    assert [species.qm_label for species in t3.species.values()] == ['s0_OH', 's1_CH4O', 's2_H2O', 's3_CH2OH']
+    if also is not None:
+        add_partner_reaction(t3, also)
+    settle(t3, status)
+    return go_to_iteration_2(t3, restarted)
+
+
+def read_store(t3: T3) -> dict[int, dict]:
+    """Return all that T3 stores of each species, by its key."""
+    return copy.deepcopy({key: species.as_dict() for key, species in t3.species.items()})
+
+
+def given_again_lines(log: str) -> list[str]:
+    """Return the lines of a log on species that are given to ARC again."""
+    return [line for line in log.splitlines() if 'given to ARC again' in line]
+
+
+def given_again_line(label: str) -> str:
+    """Return the line of the log on one species that is given to ARC again."""
+    return f'Species {label} was given to ARC before. It is given to ARC again, for a reaction in which it takes part.'
+
+
+def check_partners_of_second_reaction(t3: T3, monkeypatch):
+    """Let T3 ask for ``SECOND_RXN``, and check what ARC gets, what T3 stores and what it logs."""
+    before, log = read_store(t3), read_t3_log(t3)
+    add_partner_reaction(t3, SECOND_RXN)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s4_H', 's1_CH4O'], ['s5_H2', 's3_CH2OH'])]
+    assert sorted(species.label for species in got['species']) == ['s1_CH4O', 's3_CH2OH', 's4_H', 's5_H2']
+    after = read_store(t3)
+    assert list(after) == [0, 1, 2, 3, 4, 5]
+    assert {key: after[key] for key in before} == before
+    assert given_again_lines(read_t3_log(t3)[len(log):]) == [given_again_line('s1_CH4O'), given_again_line('s3_CH2OH')]
+
+
+@pytest.mark.parametrize('status', list(T3Status))
+def test_old_partner_in_each_state(tmp_path, monkeypatch, status):
+    """ARC finds each species of the reaction on its list, whatever became of the old ones, and T3's store stays."""
+    t3 = take_first_partner_reaction(tmp_path, status=status)
+    check_partners_of_second_reaction(t3, monkeypatch)
+    assert {species.t3_status for key, species in t3.species.items() if key < 4} == {status}
+
+
+@pytest.mark.parametrize('also, label, sides, given_again', [
+    pytest.param(None, 'OH + CH4O <=> HO2 + CH4', (['s0_OH', 's1_CH4O'], ['s4_HO2', 's5_CH4']),
+                 ['s0_OH', 's1_CH4O'], id='all reactants are old'),
+    pytest.param(None, 'HO2 + CH4 <=> OH + CH4O', (['s4_HO2', 's5_CH4'], ['s0_OH', 's1_CH4O']),
+                 ['s0_OH', 's1_CH4O'], id='all products are old'),
+    pytest.param(SECOND_RXN, 'H + H2O <=> OH + H2', (['s4_H', 's2_H2O'], ['s0_OH', 's5_H2']),
+                 ['s4_H', 's2_H2O', 's0_OH', 's5_H2'], id='all are old'),
+])
+def test_old_partner_on_a_whole_side(tmp_path, monkeypatch, also, label, sides, given_again):
+    """ARC would go on with a reaction that has an empty side: its check looks only at a side that has a species."""
+    t3 = take_first_partner_reaction(tmp_path, also=also)
+    log = read_t3_log(t3)
+    add_partner_reaction(t3, label)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [sides]
+    assert given_again_lines(read_t3_log(t3)[len(log):]) == [given_again_line(spc) for spc in given_again]
+
+
+def test_old_partner_in_three_reactions(tmp_path, monkeypatch):
+    """Three new reactions of one iteration share old species, and one has old species only: each is on the list once."""
+    t3 = take_first_partner_reaction(tmp_path, also=SECOND_RXN)
+    log = read_t3_log(t3)
+    for label in ('OH + CH4O <=> H2O + CH3O', 'H + CH4O <=> H2 + CH3O', 'H + H2O <=> OH + H2'):
+        add_partner_reaction(t3, label)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert len(pass_as_arcs_scheduler(got['species'], got['reactions'])) == 3
+    old = ['s0_OH', 's1_CH4O', 's2_H2O', 's4_H', 's5_H2']
+    assert sorted(species.label for species in got['species']) == old + ['s6_CH3O']
+    assert sorted(given_again_lines(read_t3_log(t3)[len(log):])) == [given_again_line(label) for label in old]
+
+
+def test_old_partner_twice_on_one_side(tmp_path, monkeypatch):
+    """The label of the reaction keeps both of two equal old reactants, and the species is on the list once."""
+    t3 = take_first_partner_reaction(tmp_path)
+    add_partner_reaction(t3, 'OH + OH <=> H2O + O')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert got['reactions'][0].label == 's0_OH + s0_OH <=> s2_H2O + s4_O'
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s0_OH'], ['s2_H2O', 's4_O'])]
+    assert sorted(species.label for species in got['species']) == ['s0_OH', 's2_H2O', 's4_O']
+
+
+def test_old_partner_after_a_new_start_of_t3(tmp_path, monkeypatch):
+    """T3 was started again between the two iterations and read its store from the disk."""
+    check_partners_of_second_reaction(take_first_partner_reaction(tmp_path, restarted=True), monkeypatch)
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['one start', 'new start'])
+@pytest.mark.parametrize('method, reasons, include, compute', [
+    pytest.param('GAV', None, True, True, id='group additivity'),
+    pytest.param('Library', None, False, True, id='library'),
+    pytest.param('GAV', '(i 1) no need to compute thermo', True, False, id='no need')])
+def test_old_partner_asks_for_thermo_as_at_its_first_time(tmp_path, monkeypatch, method, reasons, include, compute, restarted):
+    """The two switches of a species that say what ARC does with its thermo are the same at both times."""
+    t3 = open_partner_project(tmp_path)
+    if reasons is not None:
+        t3.add_species(make_partner('CH4O'), reasons=reasons)
+    add_partner_reaction(t3, FIRST_RXN, thermo_method=method)
+
+    def read_switches() -> tuple[bool, bool]:
+        got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+        found = [species for species in got['species'] if species.label.endswith('_CH4O')]
+        assert len(found) == 1
+        return found[0].include_in_thermo_lib, found[0].compute_thermo
+
+    assert read_switches() == (include, compute)
+    settle(t3)
+    t3 = go_to_iteration_2(t3, restarted)
+    add_partner_reaction(t3, SECOND_RXN, thermo_method=method)
+    assert read_switches() == (include, compute)
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['one start', 'new start'])
+def test_old_partner_keeps_the_geometry_of_the_rmg_block(tmp_path, monkeypatch, restarted):
+    """The geometry that the user gave in the rmg block goes to ARC the second time too, and not into T3's store."""
+    def give_geometry(project: T3):
+        next(species for species in project.rmg['species'] if species['label'] == 'OH')['xyz'] = [HYDROXYL_XYZ]
+
+    def read_geometry(label: str) -> list[dict]:
+        add_partner_reaction(t3, label)
+        got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+        found = [species for species in got['species'] if species.label == 's0_OH']
+        assert len(found) == 1
+        return found[0].conformers
+
+    t3 = open_partner_project(tmp_path)
+    give_geometry(t3)
+    assert read_geometry(FIRST_RXN) == [str_to_xyz(HYDROXYL_XYZ)]
+    settle(t3)
+    t3 = go_to_iteration_2(t3, restarted)
+    give_geometry(t3)
+    before = read_store(t3)[0]
+    assert read_geometry('OH + CH4O <=> H2O + CH3O') == [str_to_xyz(HYDROXYL_XYZ)]
+    assert read_store(t3)[0] == before
+
+
+@pytest.mark.parametrize('asked', [['CH4'], ['OH', 'CH4'], ['OH', 'CH4', 'H2O', 'CH3']],
+                         ids=['one partner', 'both reactants', 'all four'])
+def test_old_partner_of_the_qm_block(minimal_project_directory, monkeypatch, asked):
+    """Species that the qm block asked for in iteration 0 take part in a reaction of iteration 1."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=[{'label': label, 'smiles': RATE_SMILES[label]} for label in asked])
+    assert len(get_queue_of_iteration_0(t3)) == len(asked)
+    del t3.run_arc  # The stand-in of get_queue_of_iteration_0().
+    settle(t3)
+    begin_iteration(t3, 1)
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='(i 1) the most sensitive reaction')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    (reactants, products), = pass_as_arcs_scheduler(got['species'], got['reactions'])
+    assert [sorted(label.split('_')[1] for label in side) for side in (reactants, products)] == [['CH4', 'OH'], ['CH3', 'H2O']]
+    labels = [species.label for species in got['species']]
+    assert sorted(labels) == sorted(species.qm_label for species in t3.species.values()) and len(labels) == 4
+
+
+def test_old_partner_is_not_a_species_of_the_same_iteration(tmp_path, monkeypatch):
+    """A species that is new and that was put on the list earlier in this iteration is there once, without a word."""
+    t3 = open_partner_project(tmp_path)
+    t3.add_species(make_partner('CH4O'), reasons='(i 1) All core species')
+    add_partner_reaction(t3, FIRST_RXN)
+    add_partner_reaction(t3, SECOND_RXN)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert len(pass_as_arcs_scheduler(got['species'], got['reactions'])) == 2
+    assert [species.label for species in got['species']] == ['s0_CH4O', 's1_OH', 's2_H2O', 's3_CH2OH', 's4_H', 's5_H2']
+    assert given_again_lines(read_t3_log(t3)) == []
+
+
+def test_old_partner_beside_entries_that_t3_did_not_read_yet(tmp_path):
+    """Before T3 is executed, its list for ARC may still hold the entries of the user, which are dictionaries."""
+    t3 = open_partner_project(tmp_path)
+    t3.qm['species'] = [{'label': 'hydroperoxyl', 'smiles': 'O[O]'}]
+    add_partner_reaction(t3, FIRST_RXN)
+    add_partner_reaction(t3, SECOND_RXN)
+    assert [species.label for species in t3.qm['species'][1:]] == ['s0_OH', 's1_CH4O', 's2_H2O', 's3_CH2OH', 's4_H', 's5_H2']
+
+
+@pytest.mark.parametrize('first, second, value', [('marked', 'clean', 'second'), ('clean', 'clean', 'first'),
+                                                  ('clean', 'failed', 'first')])
+def test_old_partner_from_its_first_result_to_its_second(tmp_path, monkeypatch, first, second, value):
+    """A species has a result, comes back as a partner in a reaction, reaches ARC, and has a second result."""
+    t3 = take_first_result(tmp_path, first)
+    t3.species[0].label = 'CH4O'  # T3 makes the label for ARC, s0_CH4O, from this one.
+    state = t3.species[0].t3_status, t3.species[0].status_cause
+    add_partner_reaction(t3, FIRST_RXN, thermo_method='Library')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s2_OH', JUDGED], ['s3_H2O', 's4_CH2OH'])]
+    judged, = [species for species in got['species'] if species.label == JUDGED]
+    assert judged.compute_thermo is True and judged.include_in_thermo_lib is True
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == state
+
+    write_thermo_result(t3, second)
+    # ARC says nothing about the species that it did not get.
+    info = read_yaml_file(t3.paths['ARC info'])
+    info['species'] = [entry for entry in info['species'] if entry['label'] in [species.label for species in got['species']]]
+    assert len(info['species']) == 4
+    save_yaml_file(path=t3.paths['ARC info'], content=info)
+    t3.process_arc_run()
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert read_values(t3.paths['T3 thermo lib'])[JUDGED] == (FIRST_VALUE if value == 'first' else SECOND_VALUE)
+    assert read_values(t3.paths['shared T3 thermo lib'])[JUDGED] == (FIRST_VALUE if value == 'first' else SECOND_VALUE)
+
+
+def test_old_partner_in_the_end_report(tmp_path):
+    """The report at the end names each species that ARC got again, with the iterations, and no other one."""
+    def read_report(project: T3) -> list[str]:
+        settle(project)
+        log = read_t3_log(project)
+        project.logger.log_refinement_outcome(species_dict=project.species, reactions_dict=project.reactions)
+        return [line for line in read_t3_log(project)[len(log):].splitlines() if line]
+
+    t3 = take_first_partner_reaction(tmp_path)
+    assert read_report(t3) == ['All 4 species and 1 reactions that T3 asked for were refined.']
+    add_partner_reaction(t3, SECOND_RXN)
+    settle(t3)
+    t3.dump_species_and_reactions()
+    t3 = open_partner_project(tmp_path, iteration=3)
+    assert read_report(t3) == ['All 6 species and 2 reactions that T3 asked for were refined.',
+                               'Given to ARC again, for a reaction of a later iteration (2):',
+                               's1_CH4O (iteration 2)',
+                               's3_CH2OH (iteration 2)']
+    add_partner_reaction(t3, 'O + CH4O <=> OH + CH2OH')
+    assert read_report(t3) == ['All 7 species and 3 reactions that T3 asked for were refined.',
+                               'Given to ARC again, for a reaction of a later iteration (3):',
+                               's0_OH (iteration 3)',
+                               's1_CH4O (iterations 2, 3)',
+                               's3_CH2OH (iterations 2, 3)']
 
 
 def test_dump_species(dump_species_path):

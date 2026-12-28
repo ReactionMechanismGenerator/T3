@@ -180,9 +180,9 @@ ARC_FINALIZATION_MARKER_VERSION = 4
 # closing parenthesis keeps the match exact: 'v2)' can never prefix-match a hypothetical 'v20)'.
 ARC_FINALIZATION_MARKER_TEXT = f'ARC finalization completed (v{ARC_FINALIZATION_MARKER_VERSION})'
 
-# The states of a species that T3 is done with: it is not computed again and asks for no further iteration.
-# A failed species is among them, since T3 queues no species twice. T3 still hands any of them to ARC inside a reaction
-# in which it is a partner.
+# The states of a species that T3 is done with: it is not computed again for its own sake and asks for no further
+# iteration. A failed species is among them. T3 gives any of them to ARC again only for a new reaction in which it takes
+# part, see T3._queue_species_again().
 SETTLED_SPECIES_STATUSES = (T3Status.CONVERGED, T3Status.SKIPPED, T3Status.FAILED)
 # The thermo methods that are estimates, for which T3 asks ARC to compute the thermo of a species.
 ESTIMATED_THERMO_METHODS = (ThermoMethod.GAV, ThermoMethod.UNKNOWN, ThermoMethod.ML)
@@ -2801,7 +2801,7 @@ class T3:
         """
         Determine which species and reactions in the executed RMG job should be calculated.
         Species/reactions which were previously attempted to be calculated but did not converge
-        will not be reconsidered.
+        will not be reconsidered, except for a species that takes part in a new reaction.
 
         Updates:
             self.rmg_species
@@ -2896,15 +2896,17 @@ class T3:
     def _warn_about_pending_entries(self) -> None:
         """
         Name the species and reactions that are still pending although nothing is queued for ARC. T3 queues only
-        entries that are new in its store, so these are not computed. Each is named once in a T3 run.
+        entries that are new in its store, and the species of a new reaction, so these are not computed. Each is named
+        once in a T3 run.
         """
         labels = [entry.qm_label for entry in list(self.species.values()) + list(self.reactions.values())
                   if entry.t3_status == T3Status.PENDING and entry.qm_label not in self.named_pending_labels]
         if labels:
             self.named_pending_labels.update(labels)
             self.logger.warning(f'These species and reactions were asked for before, were not computed, and are not '
-                                f'queued again: {", ".join(labels)}. What can be done about it is in the '
-                                f'documentation of the output, under "Restarting a project".')
+                                f'queued again: {", ".join(labels)}. Only a species that takes part in a new reaction '
+                                f'is given to ARC again. What can be done about it is in the documentation of the '
+                                f'output, under "Restarting a project".')
 
     def determine_species_based_on_sa(self) -> list[int]:
         """
@@ -4261,31 +4263,7 @@ class T3:
 
             self.species[key] = species
 
-            # Check whether T3 has xyz information for this species, if so process it.
-            for rmg_species in self.rmg['species']:
-                if rmg_species['label'] == species.label and rmg_species['xyz'] is not None:
-                    xyzs = list()
-                    if not isinstance(rmg_species['xyz'], list):
-                        rmg_species['xyz'] = [rmg_species['xyz']]
-                    for xyz in rmg_species['xyz']:
-                        # Only pass valid xyzs to ARC.
-                        try:
-                            xyz_dict = check_xyz_dict(xyz)
-                        except ConverterError:
-                            pass
-                        else:
-                            xyzs.append(xyz_dict)
-                    if len(xyzs):
-                        if self.qm['adapter'] == 'ARC':
-                            # Update the qm_species with XYZ
-                            qm_species.xyz = xyzs
-                            qm_species.conformers = xyzs  # ARC uses conformers list
-                            # Also update the stored T3Species
-                            species.xyz = xyzs
-                            species.conformers = xyzs
-                        else:
-                            raise NotImplementedError(f"Passing XYZ information to {self.qm['adapter']} "
-                                                      f"is not yet implemented.")
+            self._add_geometry_of_rmg_block(species.label, qm_species, species)
 
             qm_species.include_in_thermo_lib = self.species_requires_refinement(qm_species)
             self.qm['species'].append(qm_species)
@@ -4297,6 +4275,63 @@ class T3:
                 self.species[key].reasons.append(reason)
         return None
 
+    def _add_geometry_of_rmg_block(self,
+                                   label: str,
+                                   *targets: T3Species,
+                                   ) -> None:
+        """
+        Give species objects the geometries that the user gave for a species in the rmg block, if there are any.
+        A copy of a species, and a species that was read from the store on the disk, do not have them.
+
+        Args:
+            label (str): The label of the species in T3's store.
+            *targets (T3Species): The objects that get the geometries.
+        """
+        for rmg_species in self.rmg['species']:
+            if rmg_species['label'] == label and rmg_species['xyz'] is not None:
+                xyzs = list()
+                if not isinstance(rmg_species['xyz'], list):
+                    rmg_species['xyz'] = [rmg_species['xyz']]
+                for xyz in rmg_species['xyz']:
+                    # Only pass valid xyzs to ARC.
+                    try:
+                        xyz_dict = check_xyz_dict(xyz)
+                    except ConverterError:
+                        pass
+                    else:
+                        xyzs.append(xyz_dict)
+                if len(xyzs):
+                    if self.qm['adapter'] == 'ARC':
+                        for target in targets:
+                            target.xyz = xyzs
+                            target.conformers = xyzs  # ARC uses conformers list
+                    else:
+                        raise NotImplementedError(f"Passing XYZ information to {self.qm['adapter']} "
+                                                  f"is not yet implemented.")
+
+    def _queue_species_again(self, key: int) -> None:
+        """
+        Put a species that T3 has in its store on ARC's list again, for a new reaction in which it takes part, whatever
+        became of it. ARC takes the species of a reaction from this list only, and has no results of an earlier ARC run.
+        ARC is asked for the same as at the first time, see ``add_species()``. The store does not change. Nothing is done
+        if the species is on the list already.
+
+        Args:
+            key (int): The T3 key of the species.
+        """
+        species = self.species[key]
+        qm_species = get_species_with_qm_label(species=species, key=key)
+        # Before T3 is executed, the list may also have entries of the user, which are dictionaries.
+        if qm_species.label in [queued.label for queued in self.qm['species'] if not isinstance(queued, dict)]:
+            return
+        self._add_geometry_of_rmg_block(species.label, qm_species)
+        # Not by species_requires_refinement(), which says no for a species that T3 is done with: a new value that ARC
+        # trusts may take the place of a marked one.
+        qm_species.include_in_thermo_lib = species.thermo_method in ESTIMATED_THERMO_METHODS
+        self.qm['species'].append(qm_species)
+        self.logger.info(f'Species {qm_species.label} was given to ARC before. It is given to ARC again, for a reaction '
+                         f'in which it takes part.')
+
     def add_reaction(self,
                      reaction: T3Reaction,
                      reasons: list[str] | str,
@@ -4304,6 +4339,7 @@ class T3:
         """
         Add a reaction to self.reactions and to self.qm['reactions'].
         If the reaction already exists in self.reactions, only the reasons to compute will be appended.
+        Each species of a new reaction is in self.qm['species'] afterwards, also one that ARC computed before.
 
         Args:
             reaction (T3Reaction): The reaction to consider.
@@ -4329,9 +4365,12 @@ class T3:
 
             rxn_key = len(list(self.reactions.keys()))
             for spc in reaction.r_species + reaction.p_species:
-                if self.get_species_key(species=spc) is None:
+                spc_key = self.get_species_key(species=spc)
+                if spc_key is None:
                     self.add_species(species=spc, reasons=f'(i {self.iteration}) Participates in a reaction for which '
                                                           f'a rate coefficient is computed.')
+                else:
+                    self._queue_species_again(key=spc_key)
 
             reaction.t3_index = rxn_key
             reaction.created_at_iteration = self.iteration
