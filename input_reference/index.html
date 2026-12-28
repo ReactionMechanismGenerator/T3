@@ -872,6 +872,9 @@ together for reference purposes.</p>
 <span class="w">                                   </span><span class="c1"># The file also has stalled_points if the solver stood still in time at</span>
 <span class="w">                                   </span><span class="c1"># some point: the samples there are passed over in the search for the</span>
 <span class="w">                                   </span><span class="c1"># ignition, and their number is given for each such point.</span>
+<span class="w">                                   </span><span class="c1"># If the solver stops with an error at a point, T3 makes this run once</span>
+<span class="w">                                   </span><span class="c1"># more at 1/100 of its absolute tolerance, with a warning in t3.log, and</span>
+<span class="w">                                   </span><span class="c1"># second_tries in the file lists the point with the tolerance used.</span>
 <span class="w">    </span><span class="nt">delta_h</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.1</span><span class="w">  </span><span class="c1"># optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1</span>
 <span class="w">    </span><span class="nt">delta_k</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.05</span><span class="w">  </span><span class="c1"># optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05</span>
 <span class="w">    </span><span class="nt">adaptive_perturbation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">  </span><span class="c1"># optional, enable adaptive perturbation sizing. When true,</span>
@@ -1030,7 +1033,12 @@ together for reference purposes.</p>
 <span class="w">  </span><span class="nt">model</span><span class="p">:</span>
 <span class="w">    </span><span class="c1"># primary tolerances:</span>
 <span class="w">    </span><span class="nt">core_tolerance</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">0.05</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">0.01</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># *required*, float or list (toleranceMoveToCore)</span>
-<span class="w">    </span><span class="nt">atol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-16</span><span class="w">  </span><span class="c1"># optional, default: 1e-16</span>
+<span class="w">    </span><span class="nt">atol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-16</span><span class="w">  </span><span class="c1"># optional, default: 1e-16. The absolute tolerance of the solver, for RMG and for T3's</span>
+<span class="w">                 </span><span class="c1"># own simulations. A Cantera run with the energy equation on ('CanteraIDT',</span>
+<span class="w">                 </span><span class="c1"># 'CanteraRCM', 'CanteraConstantHP', 'CanteraConstantUV') has 1e-20 if this value is</span>
+<span class="w">                 </span><span class="c1"># looser, and t3.log says so: at 1e-16 the solver now and then lost the time of the</span>
+<span class="w">                 </span><span class="c1"># ignition on one model of 184 species (n-octane, 20 bar, 750.00 to 750.15 K). This is</span>
+<span class="w">                 </span><span class="c1"># the tolerance of T3's adapter; RMG gets the value that is set here.</span>
 <span class="w">    </span><span class="nt">rtol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-8</span><span class="w">  </span><span class="c1"># optional, default: 1e-8</span>
 <span class="w">    </span><span class="c1"># filtering:</span>
 <span class="w">    </span><span class="nt">filter_reactions</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">  </span><span class="c1"># optional, default: True</span>

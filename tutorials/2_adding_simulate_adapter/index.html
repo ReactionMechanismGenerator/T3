@@ -960,8 +960,10 @@ A new adapter only needs to:</p>
   The <code>self.model</code> attribute (a <code>ct.Solution</code> object) is set up by <code>CanteraBase</code> during
   initialization with the mechanism and initial conditions.</li>
 <li><strong><code>get_idt_by_T()</code></strong>: The default implementation in <code>CanteraBase</code> computes ignition
-  delay from the maximum <code>dT/dt</code>. Since a constant-T reactor has no temperature rise,
-  we override it to return empty lists.</li>
+  delay from the maximum <code>dT/dt</code>. It gives <code>None</code>, and a warning with the reason, for a condition
+  that did not ignite: the steepest rise is among the last 10 samples or before 1e-12 s, or the
+  temperature there is less than 50 K above the start. Since a constant-T reactor has no
+  temperature rise, we override it to return empty lists.</li>
 </ul>
 <h2 id="step-3-register-the-adapter">Step 3: Register the adapter<a class="headerlink" href="#step-3-register-the-adapter" title="Permanent link">&para;</a></h2>
 <p>At the bottom of the file, register the adapter with the factory:</p>
