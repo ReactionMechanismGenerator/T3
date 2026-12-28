@@ -1469,8 +1469,8 @@ class T3:
         # make process_arc_run() treat the new run as already finalized and skip it entirely.
         self._clear_arc_finalization_marker()
         # The same holds for ARC's info file, from which process_arc_run() takes the results. A restart from ARC's own
-        # restart file goes on with the same run, so the file stays then.
-        if input_file_path != self.paths['ARC restart']:
+        # restart file goes on with the same run, so the file stays then, however the caller wrote the path.
+        if input_file_path is None or os.path.realpath(input_file_path) != os.path.realpath(self.paths['ARC restart']):
             self._clear_arc_info()
 
         if input_file_path is not None:

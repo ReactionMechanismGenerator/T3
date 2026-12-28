@@ -726,6 +726,32 @@ def test_arc_restarted_from_its_own_file_keeps_its_info_file(copy_test_data, mon
     assert not any('Removed' in message for message in messages)
 
 
+@pytest.mark.parametrize('written, is_its_own', [('as a relative path', True), ('through a link to its folder', True),
+                                                 ('through a link to the file', True), ('as a file elsewhere', False)])
+def test_last_round_arc_restarted_by_another_path(copy_test_data, monkeypatch, tmp_path, written, is_its_own):
+    """The info file stays if ARC goes on from its own restart file, and goes for a file of the same name elsewhere."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    own_path, info_path = t3.paths['ARC restart'], t3.paths['ARC info']
+    save_yaml_file(path=own_path, content={'project': 'T3', 'species': list()})
+    elsewhere = str(tmp_path / 'elsewhere')
+    path = os.path.join(elsewhere, os.path.basename(own_path))
+    if written == 'as a relative path':
+        path = os.path.relpath(own_path)
+    elif written == 'through a link to its folder':
+        os.symlink(os.path.dirname(own_path), elsewhere)
+    else:
+        os.makedirs(elsewhere)
+        if is_its_own:
+            os.symlink(own_path, path)
+        else:
+            shutil.copy(own_path, path)
+    assert path != own_path and os.path.isfile(path)
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(input_file_path=path)
+    assert os.path.isfile(info_path) == is_its_own
+    assert any('Removed' in message and info_path in message for message in messages) != is_its_own
+
+
 def run_process_arc_and_capture_log(copy_test_data, monkeypatch, status_content: str | None) -> list[str]:
     """
     Run the real ``process_arc_run()`` on a copy of the ``process_arc`` fixture and return the log.
