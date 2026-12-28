@@ -83,8 +83,44 @@ t3:
                                 # Available adapters: 'CanteraConstantTP', 'CanteraConstantHP',
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
                                 # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'
-    atol: 1e-6  # optional, default: 1e-6
+    atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
+                # at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',
+                # 'CanteraJSR') can pick other species and reactions than before, and can take longer.
+                # atol: 1e-6 sets the old tolerance; a value that is set here goes to every adapter.
+                # default: None, which is 1e-14 for the closed reactors at a given temperature
+                # ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile'), 1e-12 for the stirred reactor
+                # ('CanteraJSR'), and 1e-6, as before, for all others.
+                # 1e-14 protects the ranking of cold runs: at a given temperature the coefficients of a
+                # trace radical are about 1, and in ammonia at 700 K only six of the ten leading reactions
+                # of H are right at 1e-12, with no error from the solver. It costs time: the largest slowing
+                # that was measured, from 1e-12 to 1e-14, is about 2.5 times (heptane, 900 K, 10 bar: 89 s
+                # to 224 s). If that is too slow, set a looser value here, e.g. atol: 1e-12, and look at the
+                # result of check_coefficients.
+                # The stirred reactor stands at its steady state for many residence times, where the solver
+                # crawls at a tighter value than 1e-12. At a looser one, the coefficients of a trace in a cold
+                # reactor may never stand still, and the run ends with an error (ammonia, 680 K, atol: 1e-6).
+                # With the energy on ('CanteraConstantHP', 'CanteraConstantUV', 'CanteraIDT', 'CanteraRCM')
+                # the coefficients in the ignition are 200 to 1,000,000, far above such noise, and a tight
+                # value can make the solver crawl for hours after the ignition.
+                # T3 warns if a value is looser than the default of the adapter that uses it, and if it is
+                # so tight that the run may crawl: under 1e-16 for a closed reactor at a given temperature,
+                # under 1e-12 for the stirred reactor, and under 1e-9 with the energy on. A run with the
+                # energy on that crawls after its ignition, with over a million solver steps left, ends with
+                # an error; T3 does not end a slow run at a given temperature.
     rtol: 1e-4  # optional, default: 1e-4
+    check_coefficients: true  # optional, default: true. After the simulation, compare the coefficients of
+                              # the species and reactions that T3 takes with finite differences: the same
+                              # reactor without SA, with each parameter changed up and down. t3.log gets one
+                              # line with the number of mismatches and the time it took, and a warning if
+                              # there are any. The choice does not change.
+                              # At a given temperature, a rate coefficient changes by 1 % and an enthalpy
+                              # by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes
+                              # are smaller, since 1 % moves an ignition by more than its width, and all
+                              # values are divided by the leading one before they are compared, so an error
+                              # that all of them have in common is not seen.
+                              # A parameter whose own run fails is counted as not checked.
+                              # Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and
+                              # 'RMGConstantTP'.
     global_observables: ['IDT', 'ESR', 'SL']  # optional, only implemented in Cantera adapters,
                                                # default: None
                                                # IDT = ignition delay time
@@ -133,6 +169,19 @@ t3:
                                 # 'forward': Cantera built-in forward SA (one simulation per condition,
                                 #   whose cost grows with the number of reactions and species)
                                 # 'adjoint': deprecated alias of 'forward', runs the same method and warns
+    idt_sa_end_slope: 0.1  # optional, forward IDT SA only, above 0 and below 1, default: 0.1. T3 knows the
+                           # ignition time of each point from the run without SA. The run with SA ends when
+                           # it has reached this time and the slope of the watched series (OH, another
+                           # radical, or the temperature, by idt_criterion) has fallen below this part of
+                           # its largest value. The ignition time and the coefficients are those of a run to
+                           # max_idt; t3.log gets one line per point. null: run to max_idt.
+                           # If the steepest rise of the run with SA is over 1 % away from the known time,
+                           # the point runs to max_idt, with a warning.
+                           # With an atol near 1e-11, the solver can begin to crawl on an ammonia model
+                           # before this end, and T3 then ends the run with an error; at the default
+                           # atol of 1e-6 this does not happen.
+                           # 'CanteraConstantHP' and 'CanteraConstantUV' do not end early: T3 ranks there by
+                           # the largest coefficient over the whole time that was asked for.
     idt_sa_top_rop_reactions: 50  # optional, brute-force IDT SA only: perturb, at each working point,
                                   # only the N reactions with the largest |net rate of progress| at the
                                   # ignition of the unperturbed run. T3 picks them for each point in each
@@ -163,6 +212,9 @@ t3:
                                    # Figures/idt_refused_points.yaml of the iteration lists each of these
                                    # points with its condition and reason, also when there is none, and
                                    # t3.log gives their number after the simulation and at its end.
+                                   # The file also has stalled_points if the solver stood still in time at
+                                   # some point: the samples there are passed over in the search for the
+                                   # ignition, and their number is given for each such point.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,

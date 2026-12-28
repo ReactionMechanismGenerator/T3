@@ -16,7 +16,7 @@ from arc.species.perceive import perceive_molecule_from_xyz
 from t3.chem import T3Species
 # Re-exported: ``METHOD_MAP`` is defined in ``t3.common`` so ``t3.schema`` can validate against it
 # without importing this module, and is imported from here by everything that renders a method.
-from t3.common import METHOD_MAP
+from t3.common import METHOD_MAP, SA_ATOL_RMG
 from t3.utils.generator import generate_radicals
 from t3.utils.network_thermo import TGridClampRecord, format_skipped_species, network_thermo_t_max
 
@@ -290,10 +290,11 @@ liquidReactor(
 
     # simulator
     if t3['sensitivity'] is not None and t3['sensitivity']['adapter'] == 'RMGConstantTP':
+        sens_atol = t3['sensitivity']['atol']
         simulator_template = """\nsimulator(atol=${atol}, rtol=${rtol}, sens_atol=${sens_atol}, sens_rtol=${sens_rtol})\n"""
         rmg_input += Template(simulator_template).render(atol=model_input['atol'],
                                                          rtol=model_input['rtol'],
-                                                         sens_atol=t3['sensitivity']['atol'],
+                                                         sens_atol=SA_ATOL_RMG if sens_atol is None else sens_atol,
                                                          sens_rtol=t3['sensitivity']['rtol']
                                                          )
     else:

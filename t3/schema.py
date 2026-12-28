@@ -445,8 +445,11 @@ class T3Sensitivity(BaseModel):
     A class for validating input.T3.sensitivity arguments
     """
     adapter: Annotated[str, Field(max_length=255)] | None = 'CanteraConstantTP'
-    atol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-6
+    # None: by the adapter, each names its own default. A value goes to every adapter.
+    atol: Annotated[float, Field(gt=0, lt=1e-1)] | None = None
     rtol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-4
+    # Compare the coefficients of the chosen parameters with finite differences. It reports, and never changes the choice.
+    check_coefficients: bool = True
     global_observables: list[Annotated[str, Field(min_length=2, max_length=3)]] | None = None
     SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] = 0.01
     max_sa_workers: Annotated[int, Field(ge=1)] = 24
@@ -468,6 +471,9 @@ class T3Sensitivity(BaseModel):
     # of progress at ignition; None is all. `strict=True` refuses `true`, which would otherwise validate as 1.
     idt_sa_top_rop_reactions: Annotated[int, Field(ge=0, strict=True)] | None = None
     idt_sa_top_rop_species: Annotated[int, Field(ge=0, strict=True)] | None = None
+    # A forward IDT run with sensitivities ends when it has reached the known ignition time and the slope of the watched
+    # series is below this part of its largest value. None runs to max_idt.
+    idt_sa_end_slope: Annotated[float, Field(gt=0, lt=1)] | None = 0.1
     # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
     # A horizon ending between two heat-release stages is not detected; set it well above the longest expected IDT.
     max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
@@ -740,7 +746,7 @@ class RMGReactor(BaseModel):
     P: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     V: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     termination_conversion: dict[str, Annotated[float, Field(gt=0, lt=1)]] | None = None
-    termination_time: tuple[Annotated[float, Field(gt=0)], TerminationTimeEnum] | None = None
+    termination_time: tuple[Annotated[float, Field(gt=0, allow_inf_nan=False)], TerminationTimeEnum] | None = None
     termination_rate_ratio: Annotated[float, Field(gt=0, lt=1)] | None = None
     conditions_per_iteration: Annotated[int, Field(gt=0)] = 12
     idt_mode: IDTModeEnum = IDTModeEnum.matrix

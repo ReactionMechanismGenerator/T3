@@ -6,7 +6,8 @@ t3 tests test_cantera_constantUV module
 """
 
 import os
-import shutil
+
+import pytest
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH
 from tests.common import run_minimal
@@ -14,6 +15,8 @@ from t3.simulate.cantera_constant_uv import CanteraConstantUV
 
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
+# Each test gets its own copy of the folder named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def test_set_up_no_sa():
@@ -122,20 +125,3 @@ def test_get_t50():
     cantera_simulator_adapter.simulate()
     t50_list = cantera_simulator_adapter.get_t50('H2(1)')
     assert len(t50_list) == 1
-
-
-def teardown_module():
-    """
-    A method that is run after all unit tests in this class.
-    Delete all project directories created during these unit tests
-    """
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    dirs = [log_archive]
-    for dir in dirs:
-        if os.path.isdir(dir):
-            shutil.rmtree(dir, ignore_errors=True)
-    files = [os.path.join(TEST_DIR, 't3.log')]
-    for file in files:
-        if os.path.isfile(file):
-            os.remove(file)
-

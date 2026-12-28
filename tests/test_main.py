@@ -84,12 +84,14 @@ t3_minimal = {'options': {'all_core_reactions': False,
                               'SA_threshold': 0.01,
                               'adapter': 'CanteraConstantTP',
                               'adaptive_perturbation': False,
-                              'atol': 1e-06,
+                              'atol': None,
+                              'check_coefficients': True,
                               'delta_h': 0.1,
                               'delta_k': 0.05,
                               'experimental_idt_path': None,
                               'global_observables': None,
                               'idt_criterion': 'max_dOHdt',
+                              'idt_sa_end_slope': 0.1,
                               'idt_sa_method': 'brute_force',
                               'idt_sa_top_rop_reactions': None,
                               'idt_sa_top_rop_species': None,
@@ -671,6 +673,83 @@ def test_process_arc_run(copy_test_data):
         # remove it so the tracked fixture tree stays pristine across test runs.
         if os.path.isfile(t3.paths['ARC finalization marker']):
             os.remove(t3.paths['ARC finalization marker'])
+
+
+class StoppedARC:
+    """A stand-in for ARC that breaks before it writes anything."""
+    def __init__(self, **kwargs):
+        pass
+
+    def as_dict(self) -> dict:
+        """What T3 writes as ARC's input file."""
+        return dict()
+
+    def execute(self):
+        """Break at the start of the run."""
+        raise RuntimeError('ARC was stopped')
+
+
+def _t3_with_a_complete_arc_run(copy_test_data, monkeypatch) -> tuple[T3, list[str]]:
+    """Return a T3 object whose ARC run of iteration 2 is complete and processed, and the list that its log goes to."""
+    t3 = run_minimal(project='T3', project_directory=copy_test_data('process_arc'), iteration=2, set_paths=True)
+    t3.species = {0: T3Species(label='imipramine_ol_2_ket_4', qm_label='imipramine_ol_2_ket_4', smiles='C',
+                               reasons=['reason 1'], t3_status=T3Status.PENDING, t3_index=0, created_at_iteration=1)}
+    t3.process_arc_run()
+    assert t3.species[0].is_converged is True
+    assert os.path.isfile(t3.paths['ARC info']) and os.path.isfile(t3.paths['ARC finalization marker'])
+    messages = list()
+    monkeypatch.setattr(t3.logger, 'log', lambda message, level='info': messages.append(message))
+    monkeypatch.setattr(t3_main, 'ARC', StoppedARC)
+    return t3, messages
+
+
+def test_a_new_arc_run_does_not_leave_the_results_of_the_old_one(copy_test_data, monkeypatch):
+    """ARC ran to its end, is started anew, and breaks before it writes anything: a restart does not take the old results."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    info_path = t3.paths['ARC info']
+    t3.species[0].t3_status = T3Status.PENDING
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(arc_kwargs={'project': 'T3', 'species': list()})
+    with pytest.raises(ValueError, match='ARC did not save a project_info.yml'):
+        t3.handle_arc_finalization_restart(2)
+    assert t3.species[0].t3_status is T3Status.PENDING
+    assert len([message for message in messages if info_path in message and 'Removed' in message]) == 1
+
+
+def test_arc_restarted_from_its_own_file_keeps_its_info_file(copy_test_data, monkeypatch):
+    """A restart of ARC from its restart file goes on with the same run, so the info file stays, and nothing is logged on it."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'T3', 'species': list()})
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    assert os.path.isfile(t3.paths['ARC info'])
+    assert not any('Removed' in message for message in messages)
+
+
+@pytest.mark.parametrize('written, is_its_own', [('as a relative path', True), ('through a link to its folder', True),
+                                                 ('through a link to the file', True), ('as a file elsewhere', False)])
+def test_last_round_arc_restarted_by_another_path(copy_test_data, monkeypatch, tmp_path, written, is_its_own):
+    """The info file stays if ARC goes on from its own restart file, and goes for a file of the same name elsewhere."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    own_path, info_path = t3.paths['ARC restart'], t3.paths['ARC info']
+    save_yaml_file(path=own_path, content={'project': 'T3', 'species': list()})
+    elsewhere = str(tmp_path / 'elsewhere')
+    path = os.path.join(elsewhere, os.path.basename(own_path))
+    if written == 'as a relative path':
+        path = os.path.relpath(own_path)
+    elif written == 'through a link to its folder':
+        os.symlink(os.path.dirname(own_path), elsewhere)
+    else:
+        os.makedirs(elsewhere)
+        if is_its_own:
+            os.symlink(own_path, path)
+        else:
+            shutil.copy(own_path, path)
+    assert path != own_path and os.path.isfile(path)
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(input_file_path=path)
+    assert os.path.isfile(info_path) == is_its_own
+    assert any('Removed' in message and info_path in message for message in messages) != is_its_own
 
 
 def run_process_arc_and_capture_log(copy_test_data, monkeypatch, status_content: str | None) -> list[str]:
@@ -4474,3 +4553,77 @@ def test_lost_files_of_arc_part_of_the_log(minimal_project_directory, monkeypatc
     t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
     assert t3.restart() == (1, False, False)
     t3.run_arc.assert_not_called()
+
+
+def leave_an_old_info_file(project_directory: str) -> dict[str, str]:
+    """
+    Leave an ARC run that did not end, with its input file and T3's start file, beside the info file of an earlier ARC
+    run in the same folder, by which no species and no reaction converged. Return the paths.
+    """
+    t3 = build_t3_that_asks_for_arc(project_directory)
+    write_interrupted_arc_log(t3)
+    with open(t3.paths['ARC log']) as f:
+        cut_log = f.read()
+    write_arc_run(t3, species={label: False for label in ASKED_SPECIES}, reactions={ASKED_RXN: False})
+    with open(t3.paths['ARC log'], 'w') as f:
+        f.write(cut_log)
+    write_arc_input(t3)
+    write_start_file(project_directory)
+    assert os.path.isfile(t3.paths['ARC info'])
+    return t3.paths
+
+
+def look_for_the_two_files(paths: dict[str, str]) -> tuple[bool, bool]:
+    """Return whether ARC's info file is there, and whether T3's start file is there."""
+    return os.path.isfile(paths['ARC info']), os.path.isfile(paths['ARC start file'])
+
+
+def test_old_info_file_is_gone_when_arc_starts_again_from_its_input(minimal_project_directory, monkeypatch):
+    """A new ARC run from the saved input removes the info file of an earlier run, and keeps T3's start file."""
+    paths = leave_an_old_info_file(minimal_project_directory)
+    seen, asked = [], []
+    t3, rmg_runs, _ = start_t3_again(minimal_project_directory, monkeypatch, asked=asked,
+                                     watch=lambda step: seen.append((step, *look_for_the_two_files(paths))))
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert seen == [('constructor', False, True), ('execute', False, True)]
+    assert (asked, rmg_runs) == ([ALL_ASKED], [(2, False)])
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+@pytest.mark.parametrize('broken_step', ['constructor', 'execute'])
+def test_old_info_file_is_not_taken_after_the_new_start_broke(minimal_project_directory, monkeypatch, broken_step):
+    """ARC breaks at the start from the saved input: the next T3 starts it once more, and takes no old result."""
+    paths = leave_an_old_info_file(minimal_project_directory)
+
+    def break_arc(step: str):
+        if step == broken_step:
+            raise RuntimeError('ARC was stopped')
+
+    second, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, watch=break_arc)
+    error, _ = _execute(second, monkeypatch)
+    assert isinstance(error, RuntimeError) and str(error) == 'ARC was stopped'
+    assert (rmg_runs, arc_runs) == ([], [])
+    assert not os.path.isfile(paths['ARC info'])
+
+    asked = []
+    third, rmg_runs, _ = start_t3_again(minimal_project_directory, monkeypatch, asked=asked)
+    error, _ = _execute(third, monkeypatch)
+    assert error is None
+    assert (asked, rmg_runs) == ([ALL_ASKED], [(2, False)])
+    assert get_states(third) == ALL_ASKED_CONVERGED
+
+
+def test_old_info_file_stays_when_arc_goes_on_from_its_restart_file(minimal_project_directory, monkeypatch):
+    """A restart from ARC's own restart file goes on with the same run: the info file and T3's start file stay."""
+    paths = leave_an_old_info_file(minimal_project_directory)
+    save_yaml_file(path=paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+    seen = []
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                     species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True},
+                                     rates=[ASKED_RXN],
+                                     watch=lambda step: seen.append((step, *look_for_the_two_files(paths))))
+    assert t3.restart() == (2, True, False)
+    assert seen == [('constructor', True, True), ('execute', True, True)]
+    assert arc_runs == [(1, 'named_in_the_restart_file')]
+    assert get_states(t3) == ALL_ASKED_CONVERGED

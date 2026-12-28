@@ -10,7 +10,26 @@ from abc import ABC, abstractmethod
 class SimulateAdapter(ABC):
     """
     An abstract Simulate Adapter class
+
+    Attributes:
+        default_sa_atol (float): The absolute tolerance of the sensitivity coefficients if the user gives none. It depends on the
+            kind of reactor, so each adapter class names its own, from the constants in :mod:`t3.common`.
+        sa_atol_may_crawl (float): The value below which a run with sensitivities may take a very long time, from the same
+            constants; T3 warns if the user's tolerance is under it. Zero: not known, no warning.
+        energy_on (bool): Whether the temperature follows from the energy equation, so that the reactor can ignite. ``False`` for
+            a given temperature.
+        supports_sa_check (bool): Whether T3 can check the coefficients of this adapter against finite differences. Such an
+            adapter has ``get_mole_fractions()``, see :class:`t3.simulate.cantera_base.CanteraBase`.
     """
+
+    default_sa_atol: float
+    sa_atol_may_crawl: float = 0.0
+    energy_on: bool = False
+    supports_sa_check: bool = False
+
+    def resolve_sa_atol(self, sa_atol: float | None) -> float:
+        """Return the user's absolute tolerance of the sensitivity coefficients, or the adapter's own if it is ``None``."""
+        return self.default_sa_atol if sa_atol is None else sa_atol
 
     @abstractmethod
     def set_up(self):
