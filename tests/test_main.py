@@ -5837,10 +5837,13 @@ def test_input_species_with_one_label_for_two_molecules(minimal_project_director
     assert (rmg_runs, arc_runs) == ([], [])
 
 
-@pytest.mark.parametrize('labels', [('CH2(T)', 'CH2(S)'), ('CH2', 'CH2')], ids=['two labels', 'one label'])
+@pytest.mark.parametrize('labels', [('O2(T)', 'O2(S)'), ('O2', 'O2')], ids=['two labels', 'one label'])
 def test_input_species_with_one_structure_for_two_spin_states(minimal_project_directory, monkeypatch, labels):
-    """One structure with two multiplicities is an error before anything runs: only one of the two would be computed."""
-    species = [{'label': label, 'smiles': '[CH2]', 'multiplicity': multiplicity}
+    """
+    One structure with two multiplicities is an error before anything runs: only one of the two would be computed. ARC
+    has one structure for both states of O2, since the unpaired electrons are on two atoms.
+    """
+    species = [{'label': label, 'smiles': '[O][O]', 'multiplicity': multiplicity}
                for label, multiplicity in zip(labels, (3, 1))]
     t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
     error, _ = _execute(t3, monkeypatch)
@@ -6043,3 +6046,158 @@ def test_input_species_arc_could_not_be_set_up(minimal_project_directory, monkey
     assert isinstance(error, ValueError) and str(error) == 'a wrong setting'
     _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
     assert warnings == []
+
+
+def queue_and_store_one_species(project_directory: str, monkeypatch, entry: dict) -> tuple[ARCSpecies, T3Species]:
+    """Return the only species of a qm block as ARC gets it, and as T3 stores it."""
+    t3, _, _, _ = build_t3_with_input_species(project_directory, monkeypatch, species=[entry])
+    queued, = get_queue_of_iteration_0(t3)
+    stored, = t3.species.values()
+    return queued, stored
+
+
+def write_arkane_file_of_water(path: str) -> str:
+    """Write the parts of an Arkane species file that ARC reads, for water, and return the path."""
+    xyz = str_to_xyz(WATER_XYZ)
+    save_yaml_file(path=path, content={
+        'label': 'water', 'smiles': 'O',
+        'conformer': {'coordinates': {'value': {'object': [list(coords) for coords in xyz['coords']]}},
+                      'number': {'value': {'object': [8, 1, 1]}},
+                      'E0': {'value': -300.0, 'units': 'kJ/mol'}}})
+    return path
+
+
+@pytest.mark.parametrize('smiles, charge', [('[NH4+]', 1), ('[OH-]', -1), ('[O-][O-]', -2), ('[NH3+]CC[NH3+]', 2)])
+def test_fresh_ion_has_the_charge_of_its_structure(minimal_project_directory, monkeypatch, smiles, charge):
+    """The user gives an ion by its structure alone: ARC computes the ion, not a neutral species."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                                 {'label': 'ion', 'smiles': smiles})
+    assert (queued.charge, queued.multiplicity) == (charge, 1)
+    assert (stored.charge, stored.multiplicity) == (charge, 1)
+
+
+@pytest.mark.parametrize('smiles, charge', [('[NH4+]', 1), ('[O-][O-]', -2)])
+def test_fresh_ion_has_the_charge_of_its_structure_by_run_arc(minimal_project_directory, monkeypatch, smiles, charge):
+    """The same for a dictionary that ``run_arc()`` gets directly."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[])
+    species, = run_arc_up_to_its_constructor(
+        t3, monkeypatch, arc_kwargs={'species': [{'label': 'ion', 'smiles': smiles}]})['species']
+    assert (species.charge, species.multiplicity) == (charge, 1)
+
+
+@pytest.mark.parametrize('key, value', [('conformers', ['O 0 0 0\nO 0 0 1.5']), ('rotors_dict', None)])
+def test_fresh_ion_with_a_key_of_the_restart_file(minimal_project_directory, monkeypatch, key, value):
+    """A key that only ARC's restart file has reaches ARC, beside the charge of the structure."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                                 {'label': 'ion', 'smiles': '[O-][O-]', key: value})
+    assert queued.charge == stored.charge == -2
+    if key == 'conformers':
+        assert queued.conformers == [str_to_xyz(value[0])]
+    else:
+        assert queued.rotors_dict is None
+
+
+@pytest.mark.parametrize('smiles', ['[CH2]', '[O]'])
+@pytest.mark.parametrize('further', [{}, {'rotors_dict': None}], ids=['alone', 'with a key of the restart file'])
+def test_fresh_singlet_has_no_unpaired_electron(minimal_project_directory, monkeypatch, smiles, further):
+    """The multiplicity that the user gives beside SMILES determines the structure, for ARC and in the store."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                                 {'label': 'singlet', 'smiles': smiles, 'multiplicity': 1, **further})
+    for species in (queued, stored):
+        assert (species.multiplicity, species.mol.multiplicity, species.mol.get_radical_count()) == (1, 1, 0)
+
+
+def test_fresh_two_spin_states_by_their_multiplicities(minimal_project_directory, monkeypatch):
+    """CH2 with multiplicity 3 and CH2 with multiplicity 1 are two species with two structures. Both are computed."""
+    species = [{'label': 'CH2_T', 'smiles': '[CH2]', 'multiplicity': 3},
+               {'label': 'CH2_S', 'smiles': '[CH2]', 'multiplicity': 1}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [(['s0_CH2_T', 's1_CH2_S'], [])]
+    assert get_states(t3) == {label: (T3Status.CONVERGED, None) for label in ('s0_CH2_T', 's1_CH2_S')}
+    arc_input = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))
+    for both in ([ARCSpecies(species_dict=entry) for entry in arc_input['species']], list(t3.species.values())):
+        assert [(spc.multiplicity, spc.mol.get_radical_count()) for spc in both] == [(3, 2), (1, 0)]
+
+
+@pytest.mark.parametrize('place', ['qm block', 'restart file'])
+@pytest.mark.parametrize('switch, value', [('compute_thermo', False), ('include_in_thermo_lib', False),
+                                           ('e0_only', True)])
+def test_fresh_switch_beside_an_arkane_file(minimal_project_directory, monkeypatch, switch, value, place):
+    """A switch beside a ``yml_path`` reaches ARC, also if T3 resumes the ARC run."""
+    path = write_arkane_file_of_water(os.path.join(minimal_project_directory, 'water.yml'))
+    entry = {'label': 'water', 'yml_path': path, switch: value}
+    if place == 'qm block':
+        species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, entry)
+    else:
+        t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[])
+        os.makedirs(t3.paths['ARC'])
+        save_yaml_file(path=t3.paths['ARC restart'],
+                       content={'project': 'T3', 'species': [ARCSpecies(**entry).as_dict()]})
+        species, = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])['species']
+    assert getattr(species, switch) is value
+    assert species.yml_path == path and species.final_xyz == str_to_xyz(WATER_XYZ) and species.e0 == -300.0
+
+
+@pytest.mark.parametrize('entry, charge, multiplicity', [
+    pytest.param({'smiles': 'O', 'charge': 1, 'multiplicity': 2}, 1, 2, id='given'),
+    pytest.param({'smiles': '[NH3+]CC(=O)[O-]'}, 0, 1, id='zwitterion')])
+def test_fresh_charge_and_multiplicity(minimal_project_directory, monkeypatch, entry, charge, multiplicity):
+    """What the user gives is taken as it is, and a zwitterion is neutral."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch, {'label': 'spc', **entry})
+    assert (queued.charge, queued.multiplicity) == (charge, multiplicity)
+    assert (stored.charge, stored.multiplicity) == (charge, multiplicity)
+
+
+@pytest.mark.parametrize('smiles', [{}, {'smiles': 'O'}], ids=['alone', 'with SMILES'])
+@pytest.mark.parametrize('key', ['xyz', 'initial_xyz', 'final_xyz'])
+def test_fresh_coordinates_by_each_name(minimal_project_directory, monkeypatch, key, smiles):
+    """The coordinates reach ARC under the name that the user gave them, and are there once."""
+    species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                             {'label': 'water', key: WATER_XYZ, **smiles})
+    xyz = str_to_xyz(WATER_XYZ)
+    assert species.get_xyz(generate=False) == xyz and species.mol.to_smiles() == 'O'
+    assert {'xyz': species.conformers, 'initial_xyz': [species.initial_xyz], 'final_xyz': [species.final_xyz]} \
+        == {'xyz': [], 'initial_xyz': [None], 'final_xyz': [None], key: [xyz]}
+
+
+def test_fresh_graph_by_an_adjacency_list_under_mol(minimal_project_directory, monkeypatch):
+    """ARC's restart reader also takes an adjacency list as ``mol``, and so may the user."""
+    graph = '1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch, {'label': 'CH2', 'mol': graph})
+    for species in (queued, stored):
+        assert (species.multiplicity, species.mol.get_radical_count(), len(species.mol.atoms)) == (1, 0, 3)
+
+
+def test_fresh_record_of_arc_keeps_what_arc_computed(minimal_project_directory, monkeypatch):
+    """The user puts a species as ARC wrote it into the qm block: ARC gets it with all that ARC had found."""
+    record = make_species_of_a_stopped_arc_run()[0].as_dict()
+    species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, record)
+    assert (species.e_elect, species.opt_level) == (-2.0e5, 'wb97xd/def2tzvp')
+    assert species.final_xyz == str_to_xyz(WATER_XYZ)
+
+
+@pytest.mark.parametrize('entry', [{'smiles': 'CCO'}, {'smiles': '[CH2]', 'multiplicity': 1}, {'smiles': '[OH-]'}],
+                         ids=['ethanol', 'singlet CH2', 'OH-'])
+def test_fresh_record_of_arc_without_coordinates(minimal_project_directory, monkeypatch, entry):
+    """A species as ARC wrote it may have its graph alone. It is read by this graph, with what ARC had computed."""
+    species = ARCSpecies(label='spc', **entry)
+    species.e_elect = -2.0e5
+    record = species.as_dict()
+    assert not {'smiles', 'adjlist', 'initial_xyz', 'final_xyz', 'conformers'} & set(record)
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch, record)
+    assert queued.e_elect == -2.0e5
+    for spc in (queued, stored):
+        assert (spc.charge, spc.multiplicity) == (species.charge, species.multiplicity)
+        assert spc.mol.is_isomorphic(species.mol) and spc.mol.get_radical_count() == 0
+
+
+@pytest.mark.parametrize('label', ['OH(4)', 'water#1'])
+def test_fresh_label_that_arc_changes_beside_a_key_of_the_restart_file(minimal_project_directory, monkeypatch, label):
+    """Both labels, the one of ARC and the one of the user, are the same with such a key and without it."""
+    entry = {'label': label, 'smiles': 'O'}
+    labels = list()
+    for further in ({}, {'rotors_dict': None}):
+        species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, {**entry, **further})
+        labels.append((species.label, species.original_label))
+    assert labels[0] == labels[1] and labels[0][1] == label

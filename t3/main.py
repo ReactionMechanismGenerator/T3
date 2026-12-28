@@ -853,7 +853,7 @@ class T3:
 
     def _read_input_species(self) -> tuple[list[ARCSpecies], list[ARCSpecies]]:
         """
-        Read the species that the qm block of the input asks for, as ARC reads them.
+        Read the species that the qm block of the input asks for.
 
         Returns:
             tuple[list[ARCSpecies], list[ARCSpecies]]: The species, with the labels of the user, and the transition
@@ -864,12 +864,49 @@ class T3:
             if isinstance(entry, dict):
                 if not entry.get('label') and 'yml_path' not in entry:
                     entry = {**entry, 'label': entry.get('smiles') or f'species_{index}'}
-                entry = ARCSpecies(species_dict=entry)
+                entry = self._read_species_entry(entry)
             else:
                 # T3 will set its own label, not on the object of the user.
                 entry = copy.copy(entry)
             (transition_states if entry.is_ts else species).append(entry)
         return species, transition_states
+
+    @staticmethod
+    def _read_species_entry(entry: dict) -> ARCSpecies:
+        """
+        Read a species that a user wrote. ARC's constructor determines what the user did not give, e.g., the charge,
+        from the structure. ARC's reader for its restart file does not: it takes a missing charge as 0, keeps the
+        structure of another spin state than that of the given multiplicity, and reads no switch beside a yml_path.
+
+        Args:
+            entry (dict): The species. Besides the arguments of ARC's constructor it may have keys that only ARC's
+                          restart file has, e.g., ``conformers`` or ``rotors_dict``, but not beside a ``yml_path``,
+                          where they are passed over. It may also be a species as ARC wrote it.
+
+        Returns:
+            ARCSpecies: The species.
+        """
+        mol = entry.get('mol')
+        if isinstance(mol, dict) and 'yml_path' not in entry:
+            return ARCSpecies(species_dict=entry)  # ARC wrote this, with all that it had determined and computed.
+        if isinstance(mol, (dict, str)):
+            # The constructor takes neither form. A string is an adjacency list.
+            entry = {key: value for key, value in entry.items() if key != 'mol'}
+            if isinstance(mol, str):
+                entry['adjlist'] = mol
+        arguments = inspect.signature(ARCSpecies.__init__).parameters
+        given = {key: value for key, value in entry.items() if key in arguments}
+        if 'yml_path' in entry:
+            return ARCSpecies(**given)
+        # Of several coordinates, ARC's restart reader takes the first of these too.
+        given['xyz'] = entry.get('final_xyz') or entry.get('initial_xyz') or entry.get('xyz')
+        species = ARCSpecies(**given)
+        if all(key in arguments for key in entry):
+            return species
+        # The restart reader knows the other keys. It gets what the constructor determined, so that it does not guess.
+        record = species.as_dict()
+        determined = {key: record[key] for key in ('charge', 'multiplicity', 'mol') if key in record}
+        return ARCSpecies(**given, species_dict={**entry, **determined})
 
     @staticmethod
     def _read_input_reaction(reaction: ARCReaction | dict) -> tuple[list[str], list[str], dict]:
@@ -1716,7 +1753,13 @@ class T3:
             for spc_ in arc_kwargs['species']:
                 # A dictionary, of ARC's restart file or of the user, is read by ARC's own class. A T3Species would drop
                 # what ARC found so far (geometries, rotors, the chosen transition state) and the user's coordinates.
-                spc = ARCSpecies(species_dict=spc_) if isinstance(spc_, dict) else spc_
+                if not isinstance(spc_, dict):
+                    spc = spc_
+                elif input_file_path is not None and 'yml_path' not in spc_:
+                    spc = ARCSpecies(species_dict=spc_)
+                else:
+                    # Also a species of the restart file with a yml_path, beside which that reader reads no switch.
+                    spc = self._read_species_entry(spc_)
                 key = self.get_species_key(species=spc)
                 if key is not None and self._reasons_switch_thermo_off(self.species[key]):
                     spc.compute_thermo = False
