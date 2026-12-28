@@ -210,7 +210,7 @@ t3:
                   # Set max_idt well above the longest expected IDT: it saves the longer runs.
                   # Not found are a first stage that itself reaches half of the full reaction,
                   # and an ignition after max_idt at a point that is refused. A point of an
-                  # experiment (experimental_idt_path) does not run longer.
+                  # experiment (experimental_idt_path) does not run longer, it gets a mark.
     max_idt_refusal_fraction: 1.0  # optional, from 0 to 1, default: 1, which never fails. The run fails
                                    # when the share of IDT working points without a detected ignition is
                                    # above this limit. The share is taken of all IDT working points of one
@@ -254,7 +254,11 @@ t3:
     # Supported types:
     # 'd/dt max', 'max', '1/2 max', 'd/dt max extrapolated'. Missing target species are refused;
     # no ground-state or radical proxy is substituted. A target event that has not resolved by
-    # the integration horizon is also refused rather than scored from a truncated trace. See
+    # the integration horizon is also refused rather than scored from a truncated trace. For each
+    # compared point without volume_history, SA/idt_comparison.yaml has the highest temperature
+    # rise of the run and part_of_full_reaction, its part of the rise at full reaction. Under a
+    # half, the point has partial_ignition: true, and t3.log a warning: the ignition could be the
+    # first of two stages. Its simulated IDT and the mean error stay. See
     # experimental_idt_v1.yaml in the example directory for a complete file.
 
   # uncertainty analysis (optional block, T3 can run w/o UA)

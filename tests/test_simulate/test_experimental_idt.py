@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
+from unittest import mock
 
 import cantera as ct
 import numpy as np
@@ -827,6 +828,54 @@ def test_ignition_time_at_a_tight_tolerance_is_compared(tmp_path):
     result = _compare(adapter, tmp_path, _shock_tube_points('d/dt max', conditions))
     refused = [condition for condition, point in zip(conditions, result['points']) if point['refusal'] is not None]
     assert refused == [] and result['n_matched'] == 14
+
+
+@pytest.mark.parametrize('make_point, stand_in, marked', [(_point, None, False), (_point, 0.3, True),
+                                                          (_rcm_history_point, 0.3, False)],
+                         ids=['whole_ignition', 'part_of_0.3', 'volume_history'])
+def test_first_stage_mark_of_an_experimental_point(tmp_path, monkeypatch, make_point, stand_in, marked):
+    """
+    The record of a point has the part of full reaction, and under a half of it a mark, with one warning in T3's log. A
+    point with a volume history has none of it, since its compression heats it too.
+    """
+    adapter = _adapter()
+    adapter.logger = mock.MagicMock()
+    if stand_in is not None:
+        monkeypatch.setattr(adapter, '_part_of_full_reaction', lambda *args: (500.0, stand_in))
+    result = _compare(adapter, tmp_path, [make_point()])
+    (record,) = result['points']
+    assert record['refusal'] is None and result['rmse_log'] == abs(record['log10_error'])
+    assert record.get('partial_ignition') is (True if marked else None)
+    if make_point is _rcm_history_point:
+        assert 'highest_rise' not in record and 'part_of_full_reaction' not in record
+    elif stand_in is None:
+        assert record.get('part_of_full_reaction') == pytest.approx(1, abs=0.02) and record['highest_rise'] > 1000
+    else:
+        assert (record['highest_rise'], record['part_of_full_reaction']) == (500.0, stand_in)
+    warnings = [call.args[0] for call in adapter.logger.warning.call_args_list]
+    assert len(warnings) == marked
+    if marked:
+        assert 'point 1 ' in warnings[0] and 'first of two stages' in warnings[0]
+        assert 'sensitivity.max_idt' in warnings[0]
+
+
+def test_first_stage_mark_of_an_experimental_point_whose_run_ended_too_early(tmp_path):
+    """
+    The run of a point ends at 0.3 ms, between the two stages. The time is that of the first one, as before, and one run
+    is made: the comparison only marks it.
+    """
+    point = _point()
+    point['temperature']['value'], point['idt'] = 1300.0, {'value': 0.01, 'units': 'ms'}
+    point['ignition_definition'] = {'target': 'OH', 'type': 'd/dt max'}
+    adapter = _adapter()
+    adapter.logger, adapter.max_idt = mock.MagicMock(), 3e-4
+    with mock.patch.object(adapter, '_integrate_point', side_effect=adapter._integrate_point) as integrate:
+        (record,) = _compare(adapter, tmp_path, [point])['points']
+    assert integrate.call_count == 1
+    assert record['refusal'] is None and record['idt_sim'] == pytest.approx(1.27e-4, rel=0.02)
+    assert record.get('partial_ignition') is True and record['part_of_full_reaction'] < 0.05
+    ((line,),) = [call.args for call in adapter.logger.warning.call_args_list]
+    assert 'to 0.0003 s' in line
 
 
 def _compare_trace(tmp_path, monkeypatch, history: ct.SolutionArray, criterion: str) -> dict:

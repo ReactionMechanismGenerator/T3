@@ -1890,7 +1890,12 @@ class CanteraIDT(SimulateAdapter):
         return math.isfinite(excess) and excess > 1.0
 
     def _compare_versioned_experiment(self, exp: dict) -> dict:
-        """Validate and score version-1 experimental points independently."""
+        """
+        Validate and score version-1 experimental points independently.
+
+        A compared point without a volume history whose run reached under :data:`PARTIAL_REACTION` of the full reaction
+        gets a mark, ``partial_ignition``, and a warning. It does not run longer, and its time stays.
+        """
         # Local import avoids schema -> simulate factory -> adapter import cycles.
         from t3.schema import ExperimentalIDTFile, ExperimentalIDTRefusalReason
 
@@ -1975,15 +1980,18 @@ class CanteraIDT(SimulateAdapter):
                     reference_temperatures = reference_history.T[post_compression]
                     detection_times = time_history.t - point.volume_history.end_of_compression
                 else:
+                    temperature = convert_temperature_to_kelvin(point.temperature.value, point.temperature.units)
+                    pressure = convert_pressure_to_bar(point.pressure.value, point.pressure.units)
+                    end = max(self.max_idt, 10.0 * experimental_idt)
                     time_history = self.simulate_idt_for_a_point(
                         r=0,
-                        t=convert_temperature_to_kelvin(point.temperature.value, point.temperature.units),
-                        p=convert_pressure_to_bar(point.pressure.value, point.pressure.units),
+                        t=temperature,
+                        p=pressure,
                         x=mapped_composition,
                         phi=None,
                         infile=self.paths['cantera annotated'],
                         save_fig=False,
-                        max_idt=max(self.max_idt, 10.0 * experimental_idt),
+                        max_idt=end,
                         apparatus=point.apparatus,
                         return_time_history=True,
                     )
@@ -2052,6 +2060,18 @@ class CanteraIDT(SimulateAdapter):
                 refusals[reason] = refusals.get(reason, 0) + 1
                 comparisons.append(comparison)
                 continue
+
+            if point.volume_history is None:  # With one, the compression heats the mixture too.
+                highest_rise, part = self._part_of_full_reaction(
+                    time_history, temperature, pressure, mapped_composition, self.paths['cantera annotated'],
+                    point.apparatus)
+                comparison.update({'highest_rise': highest_rise, 'part_of_full_reaction': part})
+                if part is not None and part < PARTIAL_REACTION:
+                    comparison['partial_ignition'] = True
+                    (self.logger or py_logger).warning(
+                        f'Experimental IDT point {len(comparisons) + 1} (T={temperature:g} K, P={pressure:g} bar): the '
+                        f'run to {end:g} s ended with {part:.2g} of the temperature rise at full reaction, so the '
+                        f'ignition in it could be the first of two stages. A larger sensitivity.max_idt would show it.')
 
             log_error = math.log10(simulated_idt / experimental_idt)
             comparison['idt_sim'] = simulated_idt
