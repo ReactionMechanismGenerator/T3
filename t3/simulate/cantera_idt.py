@@ -2659,7 +2659,7 @@ def find_idt_index(time_history: ct.SolutionArray,
 
         - every criterion: fewer than two samples.
         - ``max_dTdt``: the solver stood still at every sample; the steepest rise falls
-          within the last 10 samples (late index); it falls before 1e-12 s; the
+          within the last 9 samples (late index); it falls before 1e-12 s; the
           temperature at that sample is under 50 K above the initial one.
         - radical criteria: no radical label; an all-zero trace; the solver stood still
           at every sample; late index; before 1e-12 s; the peak is under 100 times the
@@ -2675,7 +2675,7 @@ def find_idt_index(time_history: ct.SolutionArray,
 
         ``horizon_ended`` is computed on every trace of two or more samples, under every criterion.
         The slopes at which the solver stood still are passed over, and the guards judge the steepest
-        of the others. In the last 10 samples, a stall counts as one sample (:func:`_is_late_index`).
+        of the others. In the last 9 samples, a stall counts as one sample (:func:`_is_late_index`).
     """
     times = time_history.t
     watched = None if criterion == 'max_dTdt' else radical_label

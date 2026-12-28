@@ -1624,7 +1624,7 @@ def test_forward_sa_skips_point_the_shared_detection_voids(caplog):
     At 800 K, 10 bar, phi = 1 on the reduced CH4 model, the point does not ignite within the horizon.
     Before R1, ``max_radical_dt`` selected O2(2), which never grows: the production path voided the point by the
     growth clause, while the forward SA path reported the first sample time (1.1095359569543538e-11 s) with 29
-    kinetic and 8 thermo coefficients. Under R1 the pick is CH3OO(26), whose d[X]/dt peaks in the last 10
+    kinetic and 8 thermo coefficients. Under R1 the pick is CH3OO(26), whose d[X]/dt peaks in the last 9
     samples, so the late-index clause voids it. Either way the forward path shares the production detection, so
     the point must be skipped: no crash (the call returns), no silent zero (no entry at all under 800 K, neither
     real nor zero coefficients), and one log line.
@@ -1952,7 +1952,7 @@ REFUSAL_LIMIT_GRID = [780.0, 800.0, 1200.0, 1400.0, 1600.0]
 REFUSAL_LIMIT_LIST = [{'reactor': 0, 'T': 780.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'BELOW_RADICAL_FLOOR',
                        'refusal': 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION', 'horizon_ended': True},
                       {'reactor': 1, 'T': 800.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'LATE_INDEX',
-                       'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}]
+                       'refusal': 'steepest rise in the last 9 samples', 'horizon_ended': True}]
 
 
 def test_refusal_limit_above_the_share_passes_and_lists_the_refused_points():

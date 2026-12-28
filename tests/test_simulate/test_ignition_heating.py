@@ -234,3 +234,48 @@ def test_belongs_a_refused_point_of_an_experiment_is_counted(tmp_path, monkeypat
     assert (refused['idt_sim'], refused['log10_error']) == (None, None)
     assert refused['refusal'] == {'reason': EXPERIMENT_REASON, 'detail': refused['refusal']['detail']}
     assert 'OH' in refused['refusal']['detail'] and '9.333e-05 s' in refused['refusal']['detail']
+
+
+# ---------------------------------------------------------------------------
+# Rows of the rules that no other test holds
+# ---------------------------------------------------------------------------
+
+def test_loops_the_extrapolated_time_of_an_experiment_is_judged_by_its_steepest_sample(tmp_path, monkeypatch):
+    """
+    OH grows slowly from the start and steeply at 1 ms. The crossing, at 0.84 ms, is before the temperature rise, and
+    the steepest sample is on it: the point has its time.
+    """
+    radicals = 8e-3 * np.minimum(TIMES / 1e-3, 1.0) + 2e-3 * STEP
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [_trace(radicals)], 'OH', 'd/dt max extrapolated')['points']
+    assert point['refusal'] is None and point['idt_sim'] == pytest.approx(0.84e-3, rel=2e-2)
+
+
+def test_loops_a_late_highest_temperature_is_refused_also_if_it_falls_again(tmp_path, monkeypatch):
+    """The highest temperature is at 0.1 s, long after the ignition. A fall after it makes a peak of a species only."""
+    history = _trace(ON_THE_RISE, HOT + 300 * _bump(0.1, 0.06))
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [history], 'temperature', 'max')['points']
+    assert point['idt_sim'] is None and point['refusal']['reason'] == EXPERIMENT_REASON
+    assert 'flat end' in point['refusal']['detail']
+
+
+def test_loops_a_species_with_a_real_peak_keeps_its_time_after_a_slow_last_rise(tmp_path, monkeypatch):
+    """
+    OH is at 99 % of its rise at 0.96 ms and creeps up to a peak at 1.07 ms, over 5 % later, but it falls after it. So
+    this is no flat end, and the peak is on the temperature rise.
+    """
+    creep = 0.99 + 0.01 * _bump(1.07e-3, 5e-5)
+    fall = np.where(TIMES > 1.07e-3, 0.5 + 0.5 * _bump(1.07e-3, 5e-4), 1.0)
+    radicals = 1e-2 / (1 + np.exp(-(TIMES - 0.95e-3) / 2e-6)) * creep * fall
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [_trace(radicals)], 'OH', 'max')['points']
+    assert point['refusal'] is None and point['idt_sim'] == pytest.approx(1.07e-3, rel=5e-3)
+
+
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_radical_dt'])
+def test_loops_a_run_that_ends_while_it_heats_is_refused_as_that(criterion):
+    """
+    The steepest rise of OH is long before the heat, and the run ends in the heat. The reason is the one that a longer
+    max_idt can mend, and not that of an event apart from the heating.
+    """
+    history, label = _trace(EARLY)
+    detection = find_idt_index(history[:int(np.searchsorted(TIMES, 1e-3))], label, criterion)
+    assert detection.refusal.value == 'trace ended while the mixture was still heating'

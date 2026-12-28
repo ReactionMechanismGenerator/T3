@@ -24,6 +24,7 @@ from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH, TEST_DAT
 from t3.main import T3
 from t3.schema import RMGSpecies, T3Sensitivity
 from t3.simulate import cantera_pfr, cantera_pfr_t_profile
+from t3.simulate.cantera_base import Refusal, find_steepest_heating
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.cantera_idt import find_idt_index
 from t3.simulate.factory import simulate_factory
@@ -853,10 +854,10 @@ def test_forward_run_of_a_refused_point(tmp_path, networks, caplog):
     assert known is None and result[:3] == (None, dict(), dict())
     assert adapter.idt_sa_dict == {'thermo': {'IDT': {0: {}}}, 'kinetics': {'IDT': {0: {}}}}
     (line,) = [record.getMessage() for record in caplog.records if 'point skipped' in record.getMessage()]
-    assert 'T=800.0 K' in line and 'steepest rise in the last 10 samples' in line and 'raise sensitivity.max_idt' in line
+    assert 'T=800.0 K' in line and 'steepest rise in the last 9 samples' in line and 'raise sensitivity.max_idt' in line
     (point,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors'][0]['points']
     assert point == {'phi': 0, 'P': 10.0, 'T': 800.0, 'idt': None, 'idt_species': 'OH(6)',
-                     'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}
+                     'refusal': 'steepest rise in the last 9 samples', 'horizon_ended': True}
 
 
 def test_forward_run_without_a_known_time(tmp_path, networks):
@@ -989,7 +990,8 @@ def test_forward_report_of_a_refused_point_beside_points_that_ignite(tmp_path, o
 # An ignition time of a plain reactor is one of a mixture that ignited
 # ---------------------------------------------------------------------------
 
-LATE, SMALL_RISE, EARLY = 'steepest rise in the last 10 samples', 'temperature rise under 50 K', 'steepest rise before 1e-12 s'
+LATE, SMALL_RISE = 'steepest rise in the last 9 samples', 'temperature rise under 50 K'
+EARLY = 'steepest rise before 1e-12 s'
 
 
 def _run_plain_ignition(tmp_path, method, T, end):
@@ -1652,6 +1654,45 @@ def test_loops_a_plug_flow_run_that_fails_keeps_no_results(tmp_path, monkeypatch
     assert adapter.all_data == [] and adapter.distance_data == []
     assert adapter.get_sa_coefficients()['time'] == []
     assert method == 'CanteraPFR' or adapter.temperature_data == []
+
+
+# ---------------------------------------------------------------------------
+# Rules that no other test holds
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('after, refused', [(8, True), (9, False)])
+def test_loops_the_refusal_names_the_number_of_samples_of_its_rule(after, refused):
+    """The steepest rise has 8 samples after it, so it is in the last 9, and is refused; with 9 after it, it is not."""
+    n = 100 + after + 1
+    temperatures = np.where(np.arange(n) > 100, 2500.0, 1000.0)
+    index, refusal = find_steepest_heating(np.linspace(1e-6, 1e-3, n), temperatures)
+    assert index == 100
+    if refused:
+        assert refusal.value == 'steepest rise in the last 9 samples'
+    else:
+        assert refusal is not Refusal.LATE_INDEX
+
+
+def test_loops_the_forward_run_of_a_point_with_a_longer_run_ends_after_its_ignition(tmp_path, networks):
+    """The time of this point is that of a run to ten times the end. Its run with sensitivities does not go that far."""
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1300, P=10, max_idt=3e-4, idt_sa_method='forward')
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.get_sa_coefficients()
+    (forward,) = [network for network in networks if network.n_sensitivity_params]
+    assert 7.2396e-4 < forward.time < 8e-4
+    assert max(network.time for network in networks if network is not forward) >= 3e-3
+
+
+def test_loops_a_coefficient_that_was_not_a_number_still_moves():
+    """A coefficient that is a number only from 7.5 residence times on: the eighth one has it at its end alone."""
+    def coefficients(time):
+        rates, enthalpies = _still()
+        if time < 7.5:
+            rates[0, 1] = np.nan
+        return rates, enthalpies
+
+    assert _made_residence_times(coefficients) == 9
 
 
 # ---------------------------------------------------------------------------

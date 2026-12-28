@@ -116,7 +116,7 @@ class Refusal(str, Enum):
     NO_RADICAL_LABEL = 'no radical label'
     ALL_ZERO = 'all-zero trace'
     STALLED = 'the solver stood still at every sample'
-    LATE_INDEX = 'steepest rise in the last 10 samples'
+    LATE_INDEX = 'steepest rise in the last 9 samples'
     BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
     NO_GROWTH = 'peak under 100 times the first sample'
     BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
@@ -171,7 +171,7 @@ def find_steepest_heating(times: np.ndarray, temperatures: np.ndarray) -> tuple[
     Returns:
         tuple[int | None, Refusal | None]: The sample of the steepest rise, ``None`` if no slope counts; and the first clause
         that says that it is no ignition, or ``None`` if it is one: no slope counts, the steepest rise is in the last
-        10 samples, it is before 1e-12 s, or the temperature there is under 50 K above the first one.
+        9 samples, it is before 1e-12 s, or the temperature there is under 50 K above the first one.
     """
     index = _steepest_rise_index(times, temperatures)
     if index is None:
