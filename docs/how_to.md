@@ -103,7 +103,7 @@ adapter that reproduces its idealized chemistry:
 | Flow reactor (adiabatic) | not yet supported | Would require an adiabatic PFR variant of `CanteraPFR`. |
 | Closed isothermal/isobaric vessel | `CanteraConstantTP` | Energy equation disabled. |
 | Closed adiabatic vessel at constant P | `CanteraConstantHP` | Energy equation enabled. |
-| Jet-stirred reactor (JSR / PSR / CSTR) | `CanteraJSR` | Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the `termination_time` of the corresponding `gas batch constant T P` reactor entry, and the mass flow rate is set so that `mdot = m_reactor / tau`. Reactor volume is controlled by the module-level `VOLUME` constant in `t3/simulate/cantera_jsr.py` (defaults to 100 cm³). |
+| Jet-stirred reactor (JSR / PSR / CSTR) | `CanteraJSR` | Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the `termination_time` of the corresponding `gas batch constant T P` reactor entry, and the mass flow rate is set so that `mdot = m_reactor / tau`. The simulation runs to the steady state (no mole fraction above 1e-9 moves by more than 1e-6 of it in one residence time), usually 5 to 20 residence times, and ends with an error if there is none after 100. Reactor volume is controlled by the module-level `VOLUME` constant in `t3/simulate/cantera_jsr.py` (defaults to 100 cm³). |
 | Laminar premixed flame | not yet supported as an adapter | Cantera's `FreeFlame` is used internally for the `SL` global observable, but there is no standalone flame adapter. |
 
 If your target is not covered by an existing adapter, see
@@ -211,6 +211,16 @@ sa_dict = {
 SA results are saved to `sa_coefficients.yml` in YAML format for persistence
 and can be loaded back with `sa_dict_from_yaml()`.
 
+!!! Note "JSR: SA of the steady state only"
+    `get_sa_coefficients()` of the `CanteraJSR` adapter gives one time per
+    condition, the one at which the reactor is at its steady state, and
+    arrays of one coefficient. T3 ranks a JSR by these and not by the start-up.
+    With SA, the reactor goes on until the coefficients of the species that were
+    asked for stand still, too: none moves by more than 1e-3 of the largest one of
+    its species in one residence time, nor the mole fraction of such a species, if
+    it is under 1e-9, by more than 1e-4 of it. A trace that is so small that it is
+    the noise of the solver never does, and a run that asks for it ends with an error.
+
 !!! Note "PFR with prescribed `T(z)`: SA is indexed by distance"
     The `CanteraPFRTProfile` adapter is the one exception to the time-axis
     convention.  It is steady-state in the lab frame, so the natural
@@ -222,6 +232,9 @@ and can be loaded back with `sa_dict_from_yaml()`.
     populated (with the cumulative residence time at each cell) so all of
     T3's existing SA-consuming code keeps working unchanged; code that
     wants to plot SA against `z` should use `sa_dict['distance']`.
+    With SA each cell ends at a step of the solver, so the mole fractions
+    differ a little from those of a run without SA: in three profiles, by up
+    to 0.2 % at the outlet and 7 % in the ramp, for species above 1e-9.
 
 
 ## Save an input file from the API

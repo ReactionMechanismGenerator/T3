@@ -12,6 +12,7 @@ import pydot
 
 from arc.molecule.draw import MoleculeDrawer
 
+from t3.utils.cantera_network import check_residence_time, load_model, steady_state_samples
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.libraries import load_rmg_species_dictionary_file
 
@@ -44,6 +45,7 @@ def generate_flux(model_path: str,
                   draw_molecule_images: bool = True,
                   species_dictionary_path: str | None = None,
                   logger=None,
+                  iteration_folder: str | None = None,
                   ):
     """
     Generate a flux diagram for a given model and composition.
@@ -86,7 +88,8 @@ def generate_flux(model_path: str,
         n_cells (int, optional): The number of discrete CSTRs to simulate the PFR. Default: 100.
         draw_molecule_images (bool, optional): Whether to render species as molecule images instead of text labels.
         species_dictionary_path (Optional[str], optional): Path to an RMG species_dictionary.txt used to render images.
-        logger: Optional logger with ``.warning``; falls back to ``print``.
+        logger: Optional logger with ``.info`` and ``.warning``; warnings about images fall back to ``print``.
+        iteration_folder (Optional[str], optional): The folder of the iteration, for the file on the jumps in the thermo.
 
     Structures:
         profiles: {<time in s>: {'P': <pressure in bar>,
@@ -112,6 +115,8 @@ def generate_flux(model_path: str,
                                             a_tol=a_tol,
                                             r_tol=r_tol,
                                             energy=energy,
+                                            logger=logger,
+                                            iteration_folder=iteration_folder,
                                             )
 
     generate_top_rop_bar_figs(profiles=profiles, observables=observables, folder_path=folder_path)
@@ -174,6 +179,8 @@ def get_profiles_from_simulation(model_path: str,
                                  a_tol: float = 1e-16,
                                  r_tol: float = 1e-10,
                                  energy: bool = False,
+                                 logger=None,
+                                 iteration_folder: str | None = None,
                                  ) -> dict:
     """
     Get the profiles of the simulation.
@@ -197,11 +204,13 @@ def get_profiles_from_simulation(model_path: str,
         a_tol (float, optional): The absolute tolerance for the simulation.
         r_tol (float, optional): The relative tolerance for the simulation.
         energy (bool, optional): Whether to turn energy equations on (False means adiabatic conditions).
+        logger: Optional logger with ``.info`` and ``.warning``.
+        iteration_folder (Optional[str], optional): The folder of the iteration, for the file on the jumps in the thermo.
 
     Returns:
         dict: The profiles of the simulation.
     """
-    gas = ct.Solution(model_path)
+    gas = load_model(model_path, report=True, iteration_folder=iteration_folder, logger=logger)
     mark_rxn_duplicity_correctly(gas)
     if reactor_type == 'BatchP':
         profiles = run_batch_p(gas=gas,
@@ -322,7 +331,7 @@ def set_pfr(gas: ct.Solution,
     upstream = inlet
 
     for _ in range(n_cells):
-        gas_cell = ct.Solution(model_path)
+        gas_cell = load_model(model_path)
         gas_cell.TPX = gas.TPX
         reactor = ct.IdealGasReactor(gas_cell, energy="off", volume=cell_volume)
         mfc = ct.MassFlowController(upstream, reactor, mdot=flow_rate)
@@ -376,7 +385,6 @@ def set_jsr(gas: ct.Solution,
         downstream=stirred_reactor,
         mdot=stirred_reactor.mass / time,
     )
-    mfc.mass_flow_coeff = 1.0
     pr = ct.PressureController(
         upstream=stirred_reactor,
         downstream=exhaust,
@@ -474,7 +482,7 @@ def run_pfr(model_path: str,
     Returns:
         dict: Outlet profiles (T, P, X, ROPs) for each residence time.
     """
-    gas = ct.Solution(model_path, name='gas')
+    gas = load_model(model_path, name='gas')
     surfaces = list()
     if surface_names:
         surfaces = [ct.Interface(model_path, name=surface_name, phases=[gas]) for surface_name in surface_names]
@@ -544,11 +552,11 @@ def run_jsr(gas: ct.Solution,
             V: float = 100,
             a_tol: float = 1e-16,
             r_tol: float = 1e-10,
-            tau_tolerance: float = 0.005,
             ) -> dict[float, dict]:
     """
-    Run a JSR reactor with constant pressure, constant temperature, and constant volume.
-    This will address stiff equations in which small time steps are required.
+    Run a JSR with constant pressure, constant temperature, and constant volume to its steady state, once per residence time.
+    The steady state is the one of the JSR simulate adapter, see :func:`steady_state_samples`: in one whole residence time no
+    mole fraction above 1e-9 moved by more than 1e-6 of it. The start-up is not in the profiles.
 
     Args:
         gas (ct.Solution): The cantera Solution object.
@@ -559,41 +567,31 @@ def run_jsr(gas: ct.Solution,
         V (float, optional): The reactor volume in cm^3.
         a_tol (float, optional): The absolute tolerance for the simulation.
         r_tol (float, optional): The relative tolerance for the simulation.
-        tau_tolerance (float, optional): Cantera will solve JSR equations with step()
-                                         till tau * tolerance time, after that, it will 
-                                         solve them by advance(t_i).
 
     Returns:
-        dict: The T, P, X, and ROP profiles (values) at a specific time.
+        dict: The T, P, X, and ROP values at the steady state (values) of each residence time (keys).
+
+    Raises:
+        NoSteadyStateError: If the reactor has no steady state after 100 residence times.
+        ValueError: If one of the times is not a finite number above zero, or 100 times it is not finite. No reactor runs then.
     """
-    num_steps = 500
+    for tau in times:
+        check_residence_time(tau)
     profiles = dict()
     stoichiometry = get_rxn_stoichiometry(gas)
     for tau in times:
-        t = 0
-        dt = tau / num_steps
-        time_steps_array = np.arange(t, tau + dt, dt)  # the last number is tau
         network, reactor = set_jsr(gas=gas, time=tau, composition=composition, T=T, P=P, V=V, a_tol=a_tol, r_tol=r_tol)
-        while t <= tau * tau_tolerance:
-            network.step()
-            t = network.time
-        t = network.time
-        t, t_step_index = closest_bigger_number(time_steps_array, t)
-        while t_step_index < len(time_steps_array) - 1:  # till t =tau
-            rops = {spc.name: dict() for spc in gas.species()}
-            network.advance(t)
-            t_step_index += 1
-            t = time_steps_array[t_step_index]
-            cantera_reaction_rops = gas.net_rates_of_progress
-            for spc in gas.species():
-                for i, rxn in enumerate(gas.reactions()):
-                    if stoichiometry[spc.name][i]:
-                        if rxn.equation not in rops[spc.name].keys():
-                            rops[spc.name][rxn.equation] = 0
-                        rops[spc.name][rxn.equation] += cantera_reaction_rops[i] * stoichiometry[spc.name][i]
-            profile = {'P': gas.P, 'T': gas.T, 'X': {s.name: x for s, x in zip(gas.species(), gas.X)}, 'ROPs': rops}
-            if t == tau:
-                profiles[t] = profile
+        for _ in steady_state_samples(network=network, phase=gas, residence_time=tau):
+            pass
+        rops = {spc.name: dict() for spc in gas.species()}
+        cantera_reaction_rops = gas.net_rates_of_progress
+        for spc in gas.species():
+            for i, rxn in enumerate(gas.reactions()):
+                if stoichiometry[spc.name][i]:
+                    if rxn.equation not in rops[spc.name].keys():
+                        rops[spc.name][rxn.equation] = 0
+                    rops[spc.name][rxn.equation] += cantera_reaction_rops[i] * stoichiometry[spc.name][i]
+        profiles[tau] = {'P': gas.P, 'T': gas.T, 'X': {s.name: x for s, x in zip(gas.species(), gas.X)}, 'ROPs': rops}
     return profiles
 
 

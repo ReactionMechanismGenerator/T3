@@ -9,7 +9,8 @@ All Cantera adapters in T3 share a common base class that handles mechanism load
 condition generation, time integration, sensitivity analysis, and data storage.
 A new adapter only needs to:
 
-1. Set the `cantera_reactor_type` class attribute.
+1. Set the `cantera_reactor_type`, `default_sa_atol` and `sa_atol_may_crawl` class attributes, and `energy_on = True` if the
+   energy equation is on.
 2. Implement `create_reactor()` to return the appropriate Cantera reactor.
 3. Optionally override `get_idt_by_T()` if the default behavior is not appropriate.
 
@@ -26,6 +27,7 @@ Used to run mechanism analysis with Cantera as an ideal gas in a batch reactor a
 
 import cantera as ct
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 ```
@@ -33,6 +35,8 @@ from t3.simulate.factory import register_simulate_adapter
 These imports are the minimum required for any Cantera adapter:
 
 - `cantera` provides the reactor objects.
+- `SA_ATOL_FIXED_TEMPERATURE` is T3's default tolerance of the sensitivity coefficients of a closed reactor at a given
+  temperature. Below `SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL`, such a run can take a very long time.
 - `CanteraBase` provides all shared simulation logic.
 - `register_simulate_adapter` registers the adapter so T3 can find it by name.
 
@@ -48,6 +52,8 @@ class CanteraConstantTV(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 
     def create_reactor(self):
         """Create a constant-volume reactor with the energy equation disabled (isothermal)."""
@@ -67,6 +73,14 @@ Key points:
 
 - **`cantera_reactor_type`**: A string identifying the Cantera reactor class. Used
   internally for logging and identification.
+- **`default_sa_atol`**: The absolute tolerance of the sensitivity coefficients when the user
+  gives none. Take `SA_ATOL_FIXED_TEMPERATURE` for a closed reactor with `energy='off'`, and
+  `SA_ATOL_STIRRED` for one with a feed that goes on to its steady state. With the energy
+  equation on, take `SA_ATOL_ENERGY_ON`, and set `energy_on = True` as well. All three are in
+  `t3/common.py`, where the reasons are given.
+- **`sa_atol_may_crawl`**: The value below which a run may take a very long time; T3 warns if the
+  user's tolerance is under it. Each of the three defaults has one, of the same name with
+  `_MAY_CRAWL` at its end.
 - **`create_reactor()`**: The only required method. It returns a Cantera reactor instance.
   The `self.model` attribute (a `ct.Solution` object) is set up by `CanteraBase` during
   initialization with the mechanism and initial conditions.
@@ -98,6 +112,7 @@ Used to run mechanism analysis with Cantera as an ideal gas in a batch reactor a
 
 import cantera as ct
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 
@@ -110,6 +125,8 @@ class CanteraConstantTV(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 
     def create_reactor(self):
         """Create a constant-volume reactor with the energy equation disabled (isothermal)."""
@@ -162,7 +179,7 @@ For reference, here is how the existing adapters differ:
 | `CanteraConstantHP` | `IdealGasConstPressureReactor` | (default: on) | Adiabatic, constant P |
 | `CanteraConstantUV` | `IdealGasReactor` | (default: on) | Adiabatic, constant V |
 | `CanteraPFR` | `IdealGasConstPressureReactor` | `'off'` | Isothermal PFR (Lagrangian) |
-| `CanteraPFRTProfile` | `IdealGasConstPressureReactor` | `'off'` | PFR with prescribed `T(z)` (Lagrangian, no SA) |
+| `CanteraPFRTProfile` | `IdealGasConstPressureReactor` | `'off'` | PFR with prescribed `T(z)` (Lagrangian) |
 | `CanteraJSR` | `IdealGasReactor` (in flow network) | `'off'` | Isothermal, isobaric jet stirred reactor (steady-state, open) |
 | **CanteraConstantTV** | `IdealGasReactor` | `'off'` | **Constant T, constant V** |
 

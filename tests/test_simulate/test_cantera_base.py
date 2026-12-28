@@ -7,7 +7,6 @@ introduced during the refactoring to a common base class.
 """
 
 import os
-import shutil
 
 import numpy as np
 import pytest
@@ -26,6 +25,9 @@ from t3.simulate.cantera_idt import CanteraIDT
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
+NH3_SA_BASE_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'nh3_base_test')
+# Each test gets its own copy of the folders and models named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def _make_adapter(adapter_class, observable_list=None, termination_time=None):
@@ -569,18 +571,3 @@ def test_idt_adapter_resolves_the_labels_to_the_same_species(label, name, tmp_pa
     _make_adapter_for_labels(['CH2'], model_path)
     adapter = CanteraIDT(t3={}, rmg={'species': []}, paths={'cantera annotated': model_path, 'figs': None}, logger=None)
     assert adapter.get_cantera_species_label(label) == name
-
-
-NH3_SA_BASE_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'nh3_base_test')
-
-
-def teardown_module():
-    """Clean up test artifacts."""
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    if os.path.isdir(log_archive):
-        shutil.rmtree(log_archive, ignore_errors=True)
-    for f in [os.path.join(TEST_DIR, 't3.log')]:
-        if os.path.isfile(f):
-            os.remove(f)
-    if os.path.isdir(NH3_SA_BASE_TEST_DIR):
-        shutil.rmtree(NH3_SA_BASE_TEST_DIR, ignore_errors=True)

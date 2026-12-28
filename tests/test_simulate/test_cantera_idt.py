@@ -1729,23 +1729,33 @@ def test_forward_sa_raises_when_a_coefficient_cannot_be_read(error):
 
 def test_steepest_rise_rows_keeps_the_row_that_the_detection_selects():
     """Each kept index is the one ``_steepest_rise_index`` returns, with one row per series at most."""
-    times = [0.0, 1.0, 1.0, 2.5, 3.0]  # one zero time step
-    series = [[1.0, 2.0, 2.0, 5.0, 5.5],  # the steepest rise in the middle
-              [0.0, 3.0, 3.0, 4.0, 4.2],  # at the first sample
-              [0.0, 1.0, 1.0, 2.5, 2.5],  # slope 1 at samples 0 and 2: the first one wins
-              [0.0, 1.0, 2.0, 5.0, 9.0],  # at the zero time step
-              [0.0, 1.0, math.nan, 5.0, 9.0],  # the first NaN wins
-              [5.0, 4.0, 4.0, 2.5, 2.4]]  # no rise at all
-    rows = SteepestRiseRows(n_series=len(series))
-    for k, time_ in enumerate(times):
-        rows.update(time_, np.array([values[k] for values in series]), np.array([10.0 * k]))
-    expected = [_steepest_rise_index(np.array(times), np.array(values)) for values in series]
-    assert expected == [2, 0, 0, 1, 1, 1]
-    assert rows.indices.tolist() == expected
-    assert sorted(rows.rows) == [0, 1, 2]
-    assert [rows.row(index)[0] for index in expected] == [20.0, 0.0, 0.0, 10.0, 10.0, 10.0]
-    with pytest.raises(RuntimeError, match='No row was kept for sample 3'):
-        rows.row(3)
+    series = [[1.0, 2.0, 2.0, 5.0, 5.5],
+              [0.0, 3.0, 3.0, 4.0, 4.2],
+              [0.0, 1.0, 1.0, 2.5, 2.5],
+              [0.0, 1.0, 2.0, 5.0, 9.0],
+              [0.0, 1.0, math.nan, 5.0, 9.0],
+              [5.0, 4.0, 4.0, 2.5, 2.4]]
+
+    def follow(times):
+        rows = SteepestRiseRows(n_series=len(series))
+        for k, time_ in enumerate(times):
+            rows.update(time_, np.array([values[k] for values in series]), np.array([10.0 * k]))
+        expected = [_steepest_rise_index(np.array(times), np.array(values)) for values in series]
+        assert rows.indices.tolist() == expected
+        assert sorted(rows.rows) == sorted(set(expected))
+        assert [rows.row(index)[0] for index in expected] == [10.0 * index for index in expected]
+        return rows, expected
+
+    # Every step counts. In the order of the series: the steepest rise in the middle; at the first sample; slope 1 at samples 0
+    # and 2, of which the first one wins; at the last slope; the first NaN wins; no rise at all, the flat part.
+    rows, expected = follow([0.0, 1.0, 2.0, 3.5, 4.0])
+    assert expected == [2, 0, 0, 3, 1, 1]
+
+    # A zero step from sample 1 to sample 2: neither counts, so the first or the last slope is the steepest, and no NaN is seen.
+    rows, expected = follow([0.0, 1.0, 1.0, 2.5, 3.0])
+    assert expected == [0, 0, 0, 3, 3, 3]
+    with pytest.raises(RuntimeError, match='No row was kept for sample 2'):
+        rows.row(2)
 
 
 @pytest.mark.parametrize('criterion, n_series', [('max_dTdt', 1), ('max_dOHdt', 1), ('max_radical_dt', None)])
