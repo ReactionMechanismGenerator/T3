@@ -762,14 +762,15 @@ def arc_thermo_record(label: str, **fields) -> dict:
             'conformer_change_pending': None, 'statmech_failure': None, **fields}
 
 
-def write_thermo_library(path: str, entries: dict[str, str]):
-    """Write an RMG thermo library with one entry per label, from a {label: SMILES} table."""
+def write_thermo_library(path: str, entries: dict[str, str], h298: dict[str, float] | None = None):
+    """Write an RMG thermo library with one entry per label, from a {label: SMILES} table and, if given, one of H298."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     library = Library(name='lib', longDesc='levels of theory')
     for i, (label, smiles) in enumerate(entries.items()):
         library.entries.append(Entry(index=i + 1, label=label, molecule=Molecule(smiles=smiles).to_adjacency_list(),
                                      thermo=ThermoData(Tdata=([300.0, 1000.0], 'K'), Cpdata=([3.0, 10.0], 'cal/(mol*K)'),
-                                                       H298=(-20.0 - i, 'kcal/mol'), S298=(50.0, 'cal/(mol*K)'))))
+                                                       H298=((h298 or dict()).get(label, -20.0 - i), 'kcal/mol'),
+                                                       S298=(50.0, 'cal/(mol*K)'))))
     with open(path, 'w') as f:
         f.write(write_library_to_string(library))
 
@@ -1089,6 +1090,120 @@ def test_refined_thermo_no_mark(tmp_path, fields):
     assert thermo_warnings(t3) == []
     assert_other_species_is_refined(t3)
     assert JUDGED in read_thermo_library(t3.paths['shared T3 thermo lib'])
+
+
+# A species that ARC computes in two iterations of one project. The two values and the two marks differ, so that a test
+# can tell from which run a value or a cause is.
+FIRST_VALUE, SECOND_VALUE, OTHER_VALUE = -11.0, -22.0, -5.0
+RESULT_MARKS = {1: MISMATCH, 2: UNVERIFIED}
+MARK_CAUSES = {1: 'the energy and the atom energies are of two methods: gfn2 and cbs-qb3',
+               2: 'a lower conformer is known and was not reached: the opt job of conformer 3 failed'}
+MARKED_CAUSES = {run: f"ARC marked its thermo, which is in this project's library: {cause}"
+                 for run, cause in MARK_CAUSES.items()}
+OTHER_LABEL = 's7_CH4O'
+
+
+def write_thermo_result(t3: T3, result: str, entry_label: str = JUDGED):
+    """
+    Write the files of the ARC run of the present iteration, 1 or 2, which computed the judged species and the other one.
+    The other species always has a clean value, a new one in each iteration.
+
+    Args:
+        t3 (T3): The T3 object, with its species, iteration and paths set.
+        result (str): What ARC has for the judged species: 'clean', 'marked' (an entry with a mark), 'left out' (no
+                      entry, for a mark) or 'failed' (no success and no entry).
+        entry_label (str): The label of the judged species in ARC's thermo library and of its record with the mark.
+    """
+    mark = RESULT_MARKS[t3.iteration] if result in ('marked', 'left out') else dict()
+    records = [arc_thermo_record(label, **(mark if label == entry_label else dict()))
+               for label in dict.fromkeys([entry_label, JUDGED, OTHER])]
+    write_arc_thermo_run(t3, records=records, entries={})
+    judged_entry = {entry_label: JUDGED_SMILES} if result in ('clean', 'marked') else dict()
+    write_thermo_library(path=t3.paths['ARC thermo lib'], entries={**judged_entry, OTHER: OTHER_SMILES},
+                         h298={entry_label: FIRST_VALUE if t3.iteration == 1 else SECOND_VALUE,
+                               OTHER: OTHER_VALUE - t3.iteration + 1})
+    if result == 'failed':
+        info = read_yaml_file(t3.paths['ARC info'])
+        info['species'][0]['success'] = False
+        save_yaml_file(path=t3.paths['ARC info'], content=info)
+        save_yaml_file(path=t3.paths['ARC status'],
+                       content={JUDGED: {'job_types': {'opt': False}, 'errors': f'no luck in iteration {t3.iteration}'}})
+
+
+def take_first_result(tmp_path, result: str, entry_label: str = JUDGED) -> T3:
+    """Return a T3 object that took a first result for the judged species, and that is now in iteration 2."""
+    t3 = build_thermo_run(tmp_path, records=None, entries={})
+    write_thermo_result(t3, result, entry_label=entry_label)
+    t3.process_arc_run()
+    t3.iteration = 2
+    t3.set_paths()
+    return t3
+
+
+def read_values(path: str) -> dict[str, float]:
+    """Return H298 of each entry of a thermo library by its label, in the order of the file; empty without a file."""
+    if not os.path.isfile(path):
+        return dict()
+    with open(path) as f:
+        return {entry.label: entry.thermo.H298[0] for entry in parse_rmg_library(f.read()).entries}
+
+
+def take_results(t3: T3) -> str:
+    """Let T3 take the results of the ARC run of the present iteration, and return what it logged meanwhile."""
+    log = read_t3_log(t3)
+    t3.process_arc_run()
+    return read_t3_log(t3)[len(log):]
+
+
+def lines_on_two_results(log: str) -> list[str]:
+    """Return the lines of a log on a species whose thermo is not refined, or that has a value of an earlier iteration."""
+    return [line for line in log.splitlines() if line.startswith('WARNING: The thermo of species ') or 'earlier iteration' in line]
+
+
+REPLACED_LINE = f'The thermo of {JUDGED} takes the place of the value of an earlier iteration, which ARC had marked as not ' \
+                f'reliable.'
+
+
+@pytest.mark.parametrize('first, second, status, cause, own, shared, lines', [
+    pytest.param('marked', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, [REPLACED_LINE],
+                 id='marked then clean'),
+])
+def test_second_result_state_and_value(tmp_path, first, second, status, cause, own, shared, lines):
+    """The state of a species that ARC computed twice agrees with its value in the project's own library."""
+    t3 = take_first_result(tmp_path, first)
+    write_thermo_result(t3, second)
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (status, cause)
+    own_values, shared_values = read_values(t3.paths['T3 thermo lib']), read_values(t3.paths['shared T3 thermo lib'])
+    assert (own_values.get(JUDGED), shared_values.get(JUDGED)) == (own, shared)
+    assert lines_on_two_results(log) == lines
+    # The other species of the two runs keeps its first value.
+    assert (t3.species[1].t3_status, t3.species[1].status_cause) == (T3Status.CONVERGED, None)
+    assert own_values[OTHER] == shared_values[OTHER] == OTHER_VALUE
+    assert set(own_values) == {JUDGED, OTHER}
+
+
+@pytest.mark.parametrize('marked_beside', [False, True], ids=['clean entry alone', 'marked entry of ARC beside it'])
+def test_second_result_under_another_label(tmp_path, marked_beside):
+    """A clean value takes the place of a marked one of the same structure that has another label."""
+    t3 = take_first_result(tmp_path, 'marked', entry_label=OTHER_LABEL)
+    assert read_values(t3.paths['T3 thermo lib']) == {OTHER_LABEL: FIRST_VALUE, OTHER: OTHER_VALUE}
+    write_thermo_result(t3, 'clean')
+    if marked_beside:
+        output_path = os.path.join(t3.paths['ARC'], 'output', 'output.yml')
+        output = read_yaml_file(output_path)
+        output['species'].append(arc_thermo_record(OTHER_LABEL, **UNVERIFIED))
+        save_yaml_file(path=output_path, content=output)
+        write_thermo_library(path=t3.paths['ARC thermo lib'],
+                             entries={OTHER_LABEL: JUDGED_SMILES, JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES},
+                             h298={OTHER_LABEL: -33.0, JUDGED: SECOND_VALUE})
+    log = take_results(t3)
+    values = read_values(t3.paths['T3 thermo lib'])
+    assert values == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+    assert list(values) == [JUDGED, OTHER]
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert read_values(t3.paths['shared T3 thermo lib']) == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+    assert lines_on_two_results(log) == [REPLACED_LINE]
 
 
 def test_get_current_rmg_tol(minimal_project_directory):

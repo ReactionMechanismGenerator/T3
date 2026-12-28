@@ -135,8 +135,12 @@ from t3.utils.arc_status import (NOTHING_RECORDED,
                                  read_arc_thermo_marks,
                                  )
 from t3.utils.flux import generate_flux
-from t3.utils.libraries import append_to_rmg_libraries, find_covering_entries, read_kinetics_library_labels
-from t3.utils.rmg_shim import parse_rmg_library
+from t3.utils.libraries import (append_to_rmg_libraries,
+                                find_covering_entries,
+                                find_covering_thermo,
+                                read_kinetics_library_labels,
+                                )
+from t3.utils.rmg_shim import Entry, parse_rmg_library
 from t3.utils.writer import write_pdep_network_file, write_rmg_input_file
 from t3.utils.cantera_parser import load_cantera_yaml_file
 from t3.utils.uncertainty import is_this_reaction_uncertain
@@ -150,15 +154,15 @@ from t3.utils.uncertainty import is_this_reaction_uncertain
 # single guard: the capture is protected by the authoritative-capture check, the hybrid write is a
 # deterministic rewrite from that capture, the ARC-info pass only re-assigns t3_status, the checks of
 # ARC's thermo marks and libraries read files that stay and give the same states and causes, and the RMG
-# library append skips entries whose label is already in the destination (see
+# library append skips entries whose label or structure is already in the destination (see
 # t3.utils.libraries.append_to_rmg_library, and the idempotency tests in
 # tests/test_utils/test_libraries.py). Bumping this version is only safe while that stays true of
-# the new step too. KNOWN LIMITATION, deliberately not fixed here: the library append's idempotency
-# is dedup-by-LABEL, so it guarantees a redo adds no DUPLICATE entries -- not that it converges on
-# the newer values. If an ARC re-run produced a library carrying the same labels with different
-# values, the redo would silently keep the destination's existing entries and drop the new ones.
-# That is pre-existing behavior of append_to_rmg_library() and out of scope for the P-dep work, but
-# the marker-version redo now leans on it, so it is recorded here rather than left implicit.
+# the new step too. The append keeps the entries of the destination, with one exception: in the
+# project's own thermo library, an entry that ARC marked in an earlier iteration makes room for a value
+# without a mark. A redo finds this value in its place and changes nothing.
+# KNOWN LIMITATION: a redo over the marker of an older T3 does not make this exception. The states that it
+# finds are those of the same ARC run, so nothing tells it that an entry with another value was a marked one:
+# the destination keeps its entry, and the new one is dropped.
 # v2: finalization now also writes the hybrid P-dep network inputs; a v1 (unversioned) marker
 # predates them.
 # v3: finalization now also sets a species whose thermo ARC left out of its library, or marked as not
@@ -1765,8 +1769,57 @@ class T3:
                 if not (self.reactions[key].is_pressure_dependent
                         and (self.reactions[key].ts_label or '').startswith(ARC_TS_LABEL_PREFIX))}
 
+    def _find_thermo_entries(self,
+                             library: str,
+                             labels: dict[int, str],
+                             ) -> dict[int, Entry | None]:
+        """
+        Find the entry of a thermo library that covers each of the given species, see ``find_covering_thermo()``.
+
+        Args:
+            library (str): The key of the library in ``self.paths``.
+            labels (dict[int, str]): The label in ARC of each species, by its T3 key.
+
+        Returns:
+            dict[int, Entry | None]: The entry by the T3 key of the species, ``None`` if there is none.
+        """
+        entries = find_covering_thermo(library_path=self.paths[library],
+                                       molecules={label: self.species[key].mol for key, label in labels.items()},
+                                       logger=self.logger)
+        return {key: entries[label] for key, label in labels.items()}
+
+    def _find_earlier_thermo(self,
+                             labels: dict[int, str],
+                             computed_thermo: dict[int, Entry | None],
+                             stored_states: dict[int, tuple[T3Status, str | None]],
+                             ) -> dict[int, Entry]:
+        """
+        Find the species of an ARC run that have a value of an earlier ARC run in the project's own thermo library.
+
+        An entry with the same thermo as the one of the present run is of the present run: T3 took its results before,
+        and died before it wrote the end marker. The stored state is then of the present run too, and proves nothing.
+        A species that is converged may have no entry, since T3 may not have asked for its thermo.
+
+        Args:
+            labels (dict[int, str]): The label in ARC of each species of the run, by its T3 key.
+            computed_thermo (dict[int, Entry | None]): The entry of each of them in ARC's thermo library.
+            stored_states (dict[int, tuple[T3Status, str | None]]): The status and its cause from before the run.
+
+        Returns:
+            dict[int, Entry]: The entry in the project's own library by the T3 key of the species.
+        """
+        settled = {key: label for key, label in labels.items()
+                   if key in stored_states and stored_states[key][0] in (T3Status.CONVERGED, T3Status.SKIPPED)}
+        earlier_thermo = dict()
+        for key, entry in self._find_thermo_entries('T3 thermo lib', settled).items():
+            computed = computed_thermo[key]
+            if entry is not None and (computed is None or computed.thermo != entry.thermo):
+                earlier_thermo[key] = entry
+        return earlier_thermo
+
     def _judge_computed_thermo(self,
                                arc_labels: dict[int, str],
+                               computed_thermo: dict[int, Entry | None],
                                ) -> set[str]:
         """
         Set the status of species to ``T3Status.SKIPPED``, with a warning, if T3 asked for their thermo and ARC
@@ -1774,6 +1827,7 @@ class T3:
 
         Args:
             arc_labels (dict[int, str]): The label in ARC of each species that ARC reported as successful, by its T3 key.
+            computed_thermo (dict[int, Entry | None]): The entry of each species in ARC's thermo library.
 
         Returns:
             set[str]: The labels that ARC marked. Their entries must not reach the shared thermo library.
@@ -1783,12 +1837,9 @@ class T3:
         if judged:
             if unread is not None:
                 self.logger.info(unread)
-            covering_entries = find_covering_entries(library_path=self.paths['ARC thermo lib'],
-                                                     molecules={label: self.species[key].mol
-                                                                for key, label in judged.items()},
-                                                     logger=self.logger)
             for key, label in judged.items():
-                species, entry_label = self.species[key], covering_entries[label]
+                species = self.species[key]
+                entry_label = computed_thermo[key].label if computed_thermo[key] is not None else None
                 if entry_label is None:
                     cause = '; '.join(causes[label] for causes in (marks, thermo_failures) if label in causes)
                     self.logger.warning(f'The thermo of species {species.qm_label} is not refined: ARC left it out of '
@@ -1877,13 +1928,17 @@ class T3:
 
         unconverged_spc_keys, converged_spc_keys = list(), list()
         unconverged_rxn_keys, converged_rxn_keys = list(), list()
-        arc_labels, arc_rxn_labels = dict(), dict()
+        arc_labels, arc_rxn_labels, all_arc_labels = dict(), dict(), dict()
+        # Over the end marker of an older T3 the stored states are those of this same ARC run, not of an earlier one.
+        stored_states = dict() if self.has_older_arc_finalization_marker() else \
+            {key: (species.t3_status, species.status_cause) for key, species in self.species.items()}
         rate_failures = read_arc_rate_failures(path=self._get_arc_output_path())
         if os.path.isfile(self.paths['ARC info']):
             content = read_yaml_file(path=self.paths['ARC info'])
             for species in content['species']:
                 key = self.get_species_key(label=species['label'])
                 if key is not None:
+                    all_arc_labels[key] = species['label']
                     if species['success']:
                         converged_spc_keys.append(key)
                         arc_labels[key] = species['label']
@@ -1916,7 +1971,13 @@ class T3:
             iteration=self.iteration,
             species_causes=species_causes,
         )
-        marked_labels = self._judge_computed_thermo(arc_labels)
+        computed_thermo = self._find_thermo_entries('ARC thermo lib', all_arc_labels)
+        earlier_thermo = self._find_earlier_thermo(all_arc_labels, computed_thermo, stored_states)
+        marked_labels = self._judge_computed_thermo(arc_labels, computed_thermo)
+        # ARC marked the entry of a species that was skipped. Now that it has a reliable value, this one takes the place.
+        replaced_labels = {computed_thermo[key].label: entry.label for key, entry in earlier_thermo.items()
+                           if stored_states[key][0] == T3Status.SKIPPED
+                           and self.species[key].t3_status == T3Status.CONVERGED and computed_thermo[key] is not None}
         self._judge_computed_rates(arc_rxn_labels, rate_failures)
         if len(converged_spc_keys) or len(converged_rxn_keys):
             # we calculated something, add to thermo/kinetic library
@@ -1924,7 +1985,8 @@ class T3:
                                     shared_library_name=self.t3['options']['shared_library_name'],
                                     paths=self.paths,
                                     logger=self.logger,
-                                    not_shared=marked_labels)
+                                    not_shared=marked_labels,
+                                    replaced=replaced_labels)
 
         # clear the calculated objects from self.qm:
         self.qm['species'], self.qm['reactions'] = list(), list()
