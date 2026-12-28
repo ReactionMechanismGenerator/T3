@@ -2140,8 +2140,10 @@ class T3:
         rate_failures = read_arc_rate_failures(path=self._get_arc_output_path())
         if os.path.isfile(self.paths['ARC info']):
             content = read_yaml_file(path=self.paths['ARC info'])
+            # ARC knows T3's own label alone. A label of the user may be the same as that of T3 for another species.
+            keys = {species.qm_label: key for key, species in self.species.items()}
             for species in content['species']:
-                key = self.get_species_key(label=species['label'])
+                key = keys.get(species['label'])
                 if key is not None:
                     all_arc_labels[key] = species['label']
                     if species['success']:

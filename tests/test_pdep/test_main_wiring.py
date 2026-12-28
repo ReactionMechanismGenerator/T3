@@ -1895,7 +1895,7 @@ class TestProcessArcRunFinalizationWiring(object):
         must NOT invoke append_to_rmg_libraries again -- doing so would append the same converged
         results to the RMG libraries a second time."""
         t3 = _build_t3(tmp_path)
-        t3.species = {0: T3Species(label='dummy', smiles='[OH]')}
+        t3.species = {0: T3Species(label='dummy', qm_label='dummy', smiles='[OH]')}
         _write_arc_info(t3, species=[{'label': 'dummy', 'success': True}])
         calls = []
         monkeypatch.setattr(t3_main, 'append_to_rmg_libraries', lambda **kwargs: calls.append(1))

@@ -6201,3 +6201,16 @@ def test_fresh_label_that_arc_changes_beside_a_key_of_the_restart_file(minimal_p
         species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, {**entry, **further})
         labels.append((species.label, species.original_label))
     assert labels[0] == labels[1] and labels[0][1] == label
+
+
+@pytest.mark.parametrize('failed', ['s0_s1_water', 's1_water'], ids=['methane fails', 'water fails'])
+def test_fresh_label_of_the_user_is_the_one_of_t3_for_another_species(minimal_project_directory, monkeypatch, failed):
+    """The user calls methane as T3 calls water for ARC. Each of the two gets its own result."""
+    species = [{'label': 's1_water', 'smiles': 'C'}, {'label': 'water', 'smiles': 'O'}]
+    labels = ['s0_s1_water', 's1_water']
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    replace_arc_class(t3, monkeypatch, asked=asked, species={label: label != failed for label in labels})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [(labels, [])]
+    assert {label: status for label, (status, _) in get_states(t3).items()} \
+        == {label: T3Status.FAILED if label == failed else T3Status.CONVERGED for label in labels}
