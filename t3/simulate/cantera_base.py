@@ -106,9 +106,10 @@ class Refusal(str, Enum):
     (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
     in which they are checked; a later clause may also hold.
 
-    ``HORIZON_ENDED`` is the radical criteria's last clause: the trace ended while the mixture was still
-    heating (:func:`t3.simulate.cantera_idt.trace_ended_heating`). Under ``max_dTdt`` such a trace is already refused as
-    ``LATE_INDEX``.
+    ``HORIZON_ENDED`` and ``APART_FROM_HEATING`` are the radical criteria's last clauses. The first: the trace ended
+    while the mixture was still heating (:func:`t3.simulate.cantera_idt.trace_ended_heating`). Under ``max_dTdt`` such
+    a trace is already refused as ``LATE_INDEX``. The second: the steepest rise of the species is not on the temperature
+    rise of the trace (:func:`t3.simulate.cantera_idt.is_on_temperature_rise`), so it is an event of the radicals alone.
     """
     FEW_SAMPLES = 'fewer than two samples'
     SMALL_RISE = 'temperature rise under 50 K'
@@ -120,6 +121,7 @@ class Refusal(str, Enum):
     NO_GROWTH = 'peak under 100 times the first sample'
     BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
     HORIZON_ENDED = 'trace ended while the mixture was still heating'
+    APART_FROM_HEATING = 'steepest rise of the species outside the temperature rise'
 
 
 def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int | None:

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+t3 tests test_ignition_heating module
+
+An ignition time that T3 takes from a species lies on the temperature rise of the same run.
+"""
+
+import cantera as ct
+import numpy as np
+import pytest
+from arc.common import read_yaml_file
+
+from t3.simulate.cantera_idt import CanteraIDT, find_idt_index
+from tests.test_simulate.test_experimental_idt import _adapter
+from tests.test_simulate.test_sensitivity_accuracy import CH4_MODEL, H2_IGNITION_MIX, H2_MODEL, _make_adapter, _make_t3
+
+OWN_REASON = 'steepest rise of the species outside the temperature rise'
+THIN_H2_MIX = {'H2(1)': 2e-3 / 3, 'O2(2)': 1e-3 / 3, 'Ar': 0.999}
+THIN_CH4_MIX = {'methane(1)': 1e-3 / 3, 'O2(2)': 2e-3 / 3, 'N2': 0.999}
+
+# ---------------------------------------------------------------------------
+# Made-up traces of 1 s: the ignition is at 1 ms, from 1200 K to 2700 K, and over in 0.1 ms
+# ---------------------------------------------------------------------------
+
+TIMES = np.unique(np.concatenate(([0.0], np.geomspace(1e-6, 1.0, 1201), np.linspace(0.9e-3, 1.1e-3, 401))))
+STEP = 1 / (1 + np.exp(-(TIMES - 1e-3) / 1e-5))
+
+
+def _bump(center, width):
+    """A peak of the height 1."""
+    return np.exp(-((TIMES - center) / width) ** 2)
+
+
+HOT = 1200.0 + 1500.0 * STEP
+ON_THE_RISE = 1e-2 * _bump(1.01e-3, 2e-5) + 1e-3 * STEP
+LATE_PEAK = 2e-3 * STEP + 1e-2 * _bump(0.1, 0.03)  # Long after the heat, and it falls again.
+EARLY = 1e-2 * _bump(1e-4, 1e-5) + 5e-3 * STEP  # The peak and the steepest rise are long before the heat.
+HALF_ON_THE_RISE = 6e-3 * STEP + 4e-3 * (1 - np.exp(-TIMES / 1e-2))  # The peak is far after the heat.
+
+
+def _trace(radicals, temperatures=HOT):
+    """A trace of the methane model at constant volume with these mole fractions of OH, and the full name of OH."""
+    gas = ct.Solution(_adapter().paths['cantera annotated'])
+    oh, n2 = gas.species_index('OH(6)'), gas.species_index('N2')
+    fractions = np.zeros((len(TIMES), gas.n_species))
+    fractions[:, oh], fractions[:, n2] = radicals, 1 - radicals
+    history = ct.SolutionArray(gas, len(TIMES), extra={'t': TIMES})
+    history.TPX = temperatures, 1e6 * temperatures / temperatures[0], fractions
+    return history, gas.species_names[oh]
+
+
+# ---------------------------------------------------------------------------
+# T3's own criteria
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_radical_dt'])
+@pytest.mark.parametrize('radicals, reason', [(ON_THE_RISE, None), (LATE_PEAK, None), (HALF_ON_THE_RISE, None),
+                                              (EARLY, OWN_REASON)],
+                         ids=['on_the_rise', 'late_peak', 'half_on_the_rise', 'early'])
+def test_belongs_the_steepest_rise_of_a_species(radicals, reason, criterion):
+    """A steepest rise at 0.1 ms is refused, since the ignition is at 1 ms. By the temperature the trace has a time."""
+    history, label = _trace(radicals)
+    detection = find_idt_index(history, label, criterion)
+    assert (detection.refusal and detection.refusal.value) == reason
+    if reason is None:
+        assert TIMES[detection.index] == pytest.approx(1e-3, rel=2e-2)
+    by_temperature = find_idt_index(history, criterion='max_dTdt')
+    assert TIMES[by_temperature.index] == pytest.approx(1e-3, rel=2e-2)
+
+
+def test_belongs_a_peak_without_any_heating():
+    """OH has a peak while the gas gets 5 K colder: there is no temperature rise that its time could lie on."""
+    detection = find_idt_index(*_trace(ON_THE_RISE, 1200.0 - 5.0 * STEP), 'max_dOHdt')
+    assert (detection.refusal and detection.refusal.value) == OWN_REASON
+
+
+@pytest.mark.parametrize('model, mix, T, expected', [(H2_MODEL, THIN_H2_MIX, 1500, None),
+                                                     (CH4_MODEL, THIN_CH4_MIX, 2200, 4.60e-4)],
+                         ids=['hydrogen', 'methane'])
+def test_belongs_the_time_of_a_thin_mixture(tmp_path, model, mix, T, expected):
+    """
+    T3's own runs in 99.9 % of an inert gas. OH from hydrogen rises with the fuel still there and the gas no hotter: no
+    time, after one run. Methane burns, and keeps its time.
+    """
+    t3 = _make_t3(tmp_path, model, mix, T=T, P=1, max_idt=1.0)
+    t3.rmg['model']['atol'] = 1e-20
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    idt = adapter.reactor_idt_dict[0][0][1][T]
+    (detection,) = adapter.detections.values()
+    if expected is None:
+        assert idt is None
+        assert detection.refusal.value == OWN_REASON and detection.runs == ()
+    else:
+        assert idt == pytest.approx(expected, rel=5e-3)
+
+
+def _two_mixtures(tmp_path, monkeypatch, points, method):
+    """
+    Run ``simulate()`` and the sensitivities of hydrogen at 1 bar for some points, each a phi, a mixture and a
+    temperature. No input of T3 gives two amounts of argon, so the mixtures are put in; phi is then a mere name. Returns
+    the adapter.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method=method, max_sa_workers=1, max_idt=1.0)
+    t3.rmg['model']['atol'] = 1e-20
+    phis, mixtures, temperatures = (list(column) for column in zip(*points))
+    t3.rmg['reactors'][0].update({'T': temperatures, 'P': [1.0] * len(points), 'idt_mode': 'row'})
+    monkeypatch.setattr(CanteraIDT, 'get_concentration_combinations', lambda self: (phis, mixtures))
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.get_sa_coefficients()
+    return adapter
+
+
+@pytest.mark.parametrize('method', ['brute_force', 'forward'])
+def test_belongs_a_refused_point_beside_one_that_ignites(tmp_path, monkeypatch, method):
+    """
+    The refused point is in both files with its reason and has no coefficients. Those of the other point are, bit for
+    bit, the ones that it has alone.
+    """
+    refused, ignited = (1.0, THIN_H2_MIX, 1500.0), (2.0, H2_IGNITION_MIX, 1000.0)
+    adapter = _two_mixtures(tmp_path / 'both', monkeypatch, [refused, ignited], method)
+    alone = _two_mixtures(tmp_path / 'alone', monkeypatch, [ignited], method)
+    listed = read_yaml_file(adapter.refused_points_path)
+    assert (listed['points'], listed['refused']) == (2, 1)
+    (entry,) = listed['refused_points']
+    assert entry == {'reactor': 0, 'T': 1500.0, 'P': 1.0, 'phi': 1.0, 'refusal_name': 'APART_FROM_HEATING',
+                     'refusal': OWN_REASON, 'horizon_ended': False}
+    report = read_yaml_file(adapter.paths['SA IDT report'])
+    if method == 'brute_force':
+        (reported,) = report['points_without_nominal_idt']
+    else:
+        reported = report['reactors'][0]['points'][0]
+        assert reported['idt'] is None and report['reactors'][0]['igniting'] == 1
+    assert (reported['phi'], reported['T'], reported['refusal']) == (1.0, 1500.0, OWN_REASON)
+    both, one = (read_yaml_file(each.paths['SA IDT dict']) for each in (adapter, alone))
+    for token in ('kinetics', 'thermo'):
+        assert not both[token]['IDT'][0].get(1.0, {}).get(1.0, {}).get(1500.0)
+        coefficients = both[token]['IDT'][0][2.0][1.0][1000.0]
+        assert len(coefficients) > 5 and coefficients == one[token]['IDT'][0][2.0][1.0][1000.0]

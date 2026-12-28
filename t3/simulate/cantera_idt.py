@@ -53,6 +53,12 @@ MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
 # steepest rise of this run may be from it.
 KNOWN_IDT_REACHED = 1e-3
 KNOWN_IDT_AGREES = 0.01
+# The temperature rise of a run, on which an ignition time taken from a species has to lie: it starts and ends where the
+# temperature first reaches these parts of its way from the first value to the highest one, and each of the two times
+# has this factor as a margin (is_on_temperature_rise).
+HEATING_START = 0.01
+HEATING_END = 0.99
+HEATING_MARGIN = 1.05
 # An ignition whose run got less hot than this part of the rise at full reaction may be the first of two stages, with
 # the end of the run between them. The point then runs again to this many times the end, and each time further by the
 # same factor, at most this many times. The search ends if the ignition time stays within the last number, or moves to
@@ -819,8 +825,8 @@ class CanteraIDT(SimulateAdapter):
         :data:`PARTIAL_REACTION`. A run that the detection refuses, or whose solver stops, changes nothing: there is a
         time already, so it does not end T3. If no run ends the search, the time can depend on the end of the run.
 
-        A time that stays does not depend on the end of the run. An early small rise stays as well, so this alone does
-        not make it that of an ignition.
+        A time that stays does not depend on the end of the run. This alone does not make it that of an ignition. The
+        detection of each run looks whether its time lies on its temperature rise.
 
         Args:
             run (Callable): Makes a run of the point to the end that it is given, see :meth:`_run_and_detect`.
@@ -2480,6 +2486,46 @@ class SteepestRiseRows:
         return self.rows[index]
 
 
+def _first_time_at_part_of_rise(times: np.ndarray, values: np.ndarray, part: float) -> float:
+    """
+    Return the first time at which a trace reaches a part of its rise, on the line between two samples.
+
+    Args:
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time. It rises from the first value to the highest one.
+        part (float): The part of the rise, from 0 to 1.
+    """
+    level = values[0] + part * (np.max(values) - values[0])
+    upper = int(np.argmax(values >= level))
+    if upper == 0:
+        return float(times[0])
+    lower = upper - 1
+    fraction = (level - values[lower]) / (values[upper] - values[lower])
+    return float(times[lower] + fraction * (times[upper] - times[lower]))
+
+
+def is_on_temperature_rise(time: float, times: np.ndarray, temperatures: np.ndarray) -> bool:
+    """
+    Whether a time lies on the temperature rise of its trace: not before the first time at :data:`HEATING_START` of the
+    rise, and not after the first one at :data:`HEATING_END` of it, each with the margin :data:`HEATING_MARGIN`. The
+    rise goes from the first temperature to the highest one. On a trace that is never hotter than at its start, no time
+    does.
+
+    A rise of any height counts, since a thin mixture can ignite with a few kelvin. A time on the rise can still be far
+    from the steepest heating.
+
+    Args:
+        time (float): The time, on the axis of ``times``.
+        times (np.ndarray): The sample times.
+        temperatures (np.ndarray): The temperature, one value per time.
+    """
+    if not np.max(temperatures) > temperatures[0]:
+        return False
+    start = _first_time_at_part_of_rise(times, temperatures, HEATING_START) / HEATING_MARGIN
+    end = _first_time_at_part_of_rise(times, temperatures, HEATING_END) * HEATING_MARGIN
+    return start <= time <= end
+
+
 def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
     """
     Whether a trace ended while the mixture was still heating, so the integration horizon cut it short.
@@ -2537,12 +2583,14 @@ def find_idt_index(time_history: ct.SolutionArray,
         - radical criteria: no radical label; an all-zero trace; the solver stood still
           at every sample; late index; before 1e-12 s; the peak is under 100 times the
           first sample (growth clause); the peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor);
-          the trace ended while the mixture was still heating (``horizon_ended``). The
-          last clause is physical and independent of the watched species: a completed
+          the trace ended while the mixture was still heating (``horizon_ended``); the
+          steepest rise is not on the temperature rise (:func:`is_on_temperature_rise`). The
+          last but one is physical and independent of the watched species: a completed
           ignition puts the steepest temperature rise at the ignition, not at the end of
           the window, so a radical peak found on such a trace precedes the ignition
           (780 K reduced CH4 under ``max_radical_dt``: CH3OO at 0.232 s, against a true
-          ignition at 2.827 s).
+          ignition at 2.827 s). The last one refuses an event of the radicals alone: in
+          99.9 % argon, OH rises with the hydrogen still there and the gas no hotter.
 
         ``horizon_ended`` is computed on every trace of two or more samples, under every criterion.
         The slopes at which the solver stood still are passed over, and the guards judge the steepest
@@ -2586,6 +2634,8 @@ def find_idt_index(time_history: ct.SolutionArray,
         return refused(Refusal.BELOW_RADICAL_FLOOR, peak=peak)
     if horizon_ended:
         return refused(Refusal.HORIZON_ENDED, peak=peak)
+    if not is_on_temperature_rise(float(times[idt_index]), times, time_history.T):
+        return refused(Refusal.APART_FROM_HEATING, peak=peak)
     return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=watched, peak=peak,
                      passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 

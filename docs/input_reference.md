@@ -164,6 +164,9 @@ t3:
                               #   if OH is absent from the mechanism)
                               # 'max_dTdt': time of max dT/dt
                               # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt
+                              # An IDT by a species must lie on the temperature rise of its trace, from
+                              # 1 % to 99 % of it, with a margin of 5 % on the times. Else the point is
+                              # refused: e.g. in 99.9 % argon OH rises early, with the hydrogen still there.
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
                                 # 'forward': Cantera built-in forward SA (one simulation per condition,
@@ -205,8 +208,8 @@ t3:
                   # 100 times. It takes the new IDT if it differs by over 1 %, and the
                   # sensitivities of the point are then those of the longer trace. An IDT that
                   # stays does not depend on the end of the trace, but this alone does not make
-                  # it that of an ignition: an early small rise stays as well. If neither longer
-                  # trace settles it, the IDT is marked as one that can depend on the end.
+                  # it that of an ignition (see idt_criterion). If neither longer trace settles
+                  # it, the IDT is marked as one that can depend on the end.
                   # Set max_idt well above the longest expected IDT: it saves the longer runs.
                   # Not found are a first stage that itself reaches half of the full reaction,
                   # and an ignition after max_idt at a point that is refused. A point of an
