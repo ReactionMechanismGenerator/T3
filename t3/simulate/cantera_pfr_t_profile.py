@@ -103,6 +103,7 @@ import numpy as np
 from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
+from t3.utils.cantera_network import check_solver_progress
 from t3.utils.rmg_shim import GenericData
 
 
@@ -249,6 +250,9 @@ class CanteraPFRTProfile(CanteraBase):
         After the sweep, ``self.all_data`` follows the same shape as the
         other Cantera adapters and ``self.distance_data`` /
         ``self.temperature_data`` carry the matching axial axis.
+
+        Raises:
+            SolverStalledError: If a run with SA stands still in a cell, see :func:`check_solver_progress`.
         """
         sa_enabled = bool(self.sensitive_species)
         self.logger.info(
@@ -316,6 +320,7 @@ class CanteraPFRTProfile(CanteraBase):
             species_data = list()
             kinetic_sensitivity_data = list()
             thermo_sensitivity_data = list()
+            step_times, step_temperatures = list(), list()  # After each solver step so far with SA, in all cells.
 
             planned_end = 0.0  # Of the present cell, by the sum of the cell times from the inlet.
             for n in range(N_CELLS):
@@ -353,6 +358,10 @@ class CanteraPFRTProfile(CanteraBase):
                     sim.max_time_step = dt * min(1.0, T_cell / cell_temperatures[n + 1])
                     while sim.time < planned_end:
                         sim.step()
+                        step_times.append(sim.time)
+                        step_temperatures.append(reactor.T)
+                        check_solver_progress(step_times, step_temperatures, reactor.thermo.P, self.sa_atol,
+                                              logger=self.logger)
 
                 times.append(sim.time)
                 temperatures.append(reactor.T)

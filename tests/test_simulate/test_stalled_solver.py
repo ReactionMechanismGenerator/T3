@@ -21,6 +21,9 @@ from t3.common import SIMULATE_TEST_DATA_BASE_PATH
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.cantera_idt import (CanteraIDT, Refusal, SteepestRiseRows, _steepest_rise_index, compute_source_defined_idt,
                                      find_idt_index, source_defined_idt_is_resolved, trace_ended_heating)
+from t3.utils.cantera_network import SolverStalledError
+from tests.test_simulate.test_sensitivity_accuracy import (H2_MIX, H2_MODEL, StandingNetwork, _assert_facts,
+                                                           _make_adapter, _make_t3)
 
 HEPTANE_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_1', 'RMG', 'cantera_from_ck',
                              'chem_annotated.yaml')
@@ -384,3 +387,21 @@ def test_last_round_the_rule_for_a_trace_without_a_stall(n):
         late = index > n - 10
         assert (find_idt_index(history, criterion='max_dTdt').refusal is Refusal.LATE_INDEX) == late, index
         assert trace_ended_heating(history) == late, index
+
+
+# ---------------------------------------------------------------------------
+# A profile reactor that stands still
+# ---------------------------------------------------------------------------
+
+def test_last_round_a_profile_reactor_that_stands_still_ends_with_an_error(tmp_path):
+    """The solver stands still in a cell: the error is that of the other reactors, and T3's log has it once."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_MIX, ['H'], time=0.01)
+    adapter = _make_adapter(t3, ['H'], method='CanteraPFRTProfile')
+    with patch.object(ct, 'ReactorNet', StandingNetwork), pytest.raises(SolverStalledError) as error:
+        adapter.simulate()
+    network = adapter.cantera_simulation
+    _assert_facts(str(error.value), network, f'{network.reactor.T:.2f} K', 1, adapter.sa_atol)
+    assert 'stands still' in str(error.value) and network.steps <= 600
+    with open(t3.logger.log_file) as f:
+        lines = [line for line in f if 'stands still' in line]
+    assert len(lines) == 1 and lines[0].startswith('ERROR: ')
