@@ -833,6 +833,9 @@
 <li><em>t3.log</em>: Details of all project execution procedures.</li>
 <li><em>t3_restart.yml</em>: T3 restart file. T3 can resume from this if interrupted.</li>
 <li><strong>iteration_x</strong>:<ul>
+<li><em>thermo_jumps.yaml</em>: The species whose two NASA7 polynomials miss each other at their switch temperature by too much to be
+  joined, with the jumps of cp/R, h/RT and s/R (written when T3 loads the Cantera model for a simulation or a flux diagram).
+  Smaller jumps are removed in memory; RMG's model file is not changed.</li>
 <li><strong>RMG</strong>:<ul>
 <li><em>input.py</em>: The RMG input file for iteration x (automatically written by T3).</li>
 <li><em>RMG.log</em>: The RMG log file for iteration x.</li>

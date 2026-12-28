@@ -740,8 +740,44 @@ together for reference purposes.</p>
 <span class="w">                                </span><span class="c1"># Available adapters: 'CanteraConstantTP', 'CanteraConstantHP',</span>
 <span class="w">                                </span><span class="c1"># 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',</span>
 <span class="w">                                </span><span class="c1"># 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'</span>
-<span class="w">    </span><span class="nt">atol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-6</span><span class="w">  </span><span class="c1"># optional, default: 1e-6</span>
+<span class="w">    </span><span class="nt">atol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-6</span><span class="w">  </span><span class="c1"># optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs</span>
+<span class="w">                </span><span class="c1"># at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',</span>
+<span class="w">                </span><span class="c1"># 'CanteraJSR') can pick other species and reactions than before, and can take longer.</span>
+<span class="w">                </span><span class="c1"># atol: 1e-6 sets the old tolerance; a value that is set here goes to every adapter.</span>
+<span class="w">                </span><span class="c1"># default: None, which is 1e-14 for the closed reactors at a given temperature</span>
+<span class="w">                </span><span class="c1"># ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile'), 1e-12 for the stirred reactor</span>
+<span class="w">                </span><span class="c1"># ('CanteraJSR'), and 1e-6, as before, for all others.</span>
+<span class="w">                </span><span class="c1"># 1e-14 protects the ranking of cold runs: at a given temperature the coefficients of a</span>
+<span class="w">                </span><span class="c1"># trace radical are about 1, and in ammonia at 700 K only six of the ten leading reactions</span>
+<span class="w">                </span><span class="c1"># of H are right at 1e-12, with no error from the solver. It costs time: the largest slowing</span>
+<span class="w">                </span><span class="c1"># that was measured, from 1e-12 to 1e-14, is about 2.5 times (heptane, 900 K, 10 bar: 89 s</span>
+<span class="w">                </span><span class="c1"># to 224 s). If that is too slow, set a looser value here, e.g. atol: 1e-12, and look at the</span>
+<span class="w">                </span><span class="c1"># result of check_coefficients.</span>
+<span class="w">                </span><span class="c1"># The stirred reactor stands at its steady state for many residence times, where the solver</span>
+<span class="w">                </span><span class="c1"># crawls at a tighter value than 1e-12. At a looser one, the coefficients of a trace in a cold</span>
+<span class="w">                </span><span class="c1"># reactor may never stand still, and the run ends with an error (ammonia, 680 K, atol: 1e-6).</span>
+<span class="w">                </span><span class="c1"># With the energy on ('CanteraConstantHP', 'CanteraConstantUV', 'CanteraIDT', 'CanteraRCM')</span>
+<span class="w">                </span><span class="c1"># the coefficients in the ignition are 200 to 1,000,000, far above such noise, and a tight</span>
+<span class="w">                </span><span class="c1"># value can make the solver crawl for hours after the ignition.</span>
+<span class="w">                </span><span class="c1"># T3 warns if a value is looser than the default of the adapter that uses it, and if it is</span>
+<span class="w">                </span><span class="c1"># so tight that the run may crawl: under 1e-16 for a closed reactor at a given temperature,</span>
+<span class="w">                </span><span class="c1"># under 1e-12 for the stirred reactor, and under 1e-9 with the energy on. A run with the</span>
+<span class="w">                </span><span class="c1"># energy on that crawls after its ignition, with over a million solver steps left, ends with</span>
+<span class="w">                </span><span class="c1"># an error; T3 does not end a slow run at a given temperature.</span>
 <span class="w">    </span><span class="nt">rtol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-4</span><span class="w">  </span><span class="c1"># optional, default: 1e-4</span>
+<span class="w">    </span><span class="nt">check_coefficients</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">  </span><span class="c1"># optional, default: true. After the simulation, compare the coefficients of</span>
+<span class="w">                              </span><span class="c1"># the species and reactions that T3 takes with finite differences: the same</span>
+<span class="w">                              </span><span class="c1"># reactor without SA, with each parameter changed up and down. t3.log gets one</span>
+<span class="w">                              </span><span class="c1"># line with the number of mismatches and the time it took, and a warning if</span>
+<span class="w">                              </span><span class="c1"># there are any. The choice does not change.</span>
+<span class="w">                              </span><span class="c1"># At a given temperature, a rate coefficient changes by 1 % and an enthalpy</span>
+<span class="w">                              </span><span class="c1"># by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes</span>
+<span class="w">                              </span><span class="c1"># are smaller, since 1 % moves an ignition by more than its width, and all</span>
+<span class="w">                              </span><span class="c1"># values are divided by the leading one before they are compared, so an error</span>
+<span class="w">                              </span><span class="c1"># that all of them have in common is not seen.</span>
+<span class="w">                              </span><span class="c1"># A parameter whose own run fails is counted as not checked.</span>
+<span class="w">                              </span><span class="c1"># Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and</span>
+<span class="w">                              </span><span class="c1"># 'RMGConstantTP'.</span>
 <span class="w">    </span><span class="nt">global_observables</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">'IDT'</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">'ESR'</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">'SL'</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># optional, only implemented in Cantera adapters,</span>
 <span class="w">                                               </span><span class="c1"># default: None</span>
 <span class="w">                                               </span><span class="c1"># IDT = ignition delay time</span>
@@ -790,6 +826,19 @@ together for reference purposes.</p>
 <span class="w">                                </span><span class="c1"># 'forward': Cantera built-in forward SA (one simulation per condition,</span>
 <span class="w">                                </span><span class="c1">#   whose cost grows with the number of reactions and species)</span>
 <span class="w">                                </span><span class="c1"># 'adjoint': deprecated alias of 'forward', runs the same method and warns</span>
+<span class="w">    </span><span class="nt">idt_sa_end_slope</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.1</span><span class="w">  </span><span class="c1"># optional, forward IDT SA only, above 0 and below 1, default: 0.1. T3 knows the</span>
+<span class="w">                           </span><span class="c1"># ignition time of each point from the run without SA. The run with SA ends when</span>
+<span class="w">                           </span><span class="c1"># it has reached this time and the slope of the watched series (OH, another</span>
+<span class="w">                           </span><span class="c1"># radical, or the temperature, by idt_criterion) has fallen below this part of</span>
+<span class="w">                           </span><span class="c1"># its largest value. The ignition time and the coefficients are those of a run to</span>
+<span class="w">                           </span><span class="c1"># max_idt; t3.log gets one line per point. null: run to max_idt.</span>
+<span class="w">                           </span><span class="c1"># If the steepest rise of the run with SA is over 1 % away from the known time,</span>
+<span class="w">                           </span><span class="c1"># the point runs to max_idt, with a warning.</span>
+<span class="w">                           </span><span class="c1"># With an atol near 1e-11, the solver can begin to crawl on an ammonia model</span>
+<span class="w">                           </span><span class="c1"># before this end, and T3 then ends the run with an error; at the default</span>
+<span class="w">                           </span><span class="c1"># atol of 1e-6 this does not happen.</span>
+<span class="w">                           </span><span class="c1"># 'CanteraConstantHP' and 'CanteraConstantUV' do not end early: T3 ranks there by</span>
+<span class="w">                           </span><span class="c1"># the largest coefficient over the whole time that was asked for.</span>
 <span class="w">    </span><span class="nt">idt_sa_top_rop_reactions</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">50</span><span class="w">  </span><span class="c1"># optional, brute-force IDT SA only: perturb, at each working point,</span>
 <span class="w">                                  </span><span class="c1"># only the N reactions with the largest |net rate of progress| at the</span>
 <span class="w">                                  </span><span class="c1"># ignition of the unperturbed run. T3 picks them for each point in each</span>
@@ -820,6 +869,9 @@ together for reference purposes.</p>
 <span class="w">                                   </span><span class="c1"># Figures/idt_refused_points.yaml of the iteration lists each of these</span>
 <span class="w">                                   </span><span class="c1"># points with its condition and reason, also when there is none, and</span>
 <span class="w">                                   </span><span class="c1"># t3.log gives their number after the simulation and at its end.</span>
+<span class="w">                                   </span><span class="c1"># The file also has stalled_points if the solver stood still in time at</span>
+<span class="w">                                   </span><span class="c1"># some point: the samples there are passed over in the search for the</span>
+<span class="w">                                   </span><span class="c1"># ignition, and their number is given for each such point.</span>
 <span class="w">    </span><span class="nt">delta_h</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.1</span><span class="w">  </span><span class="c1"># optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1</span>
 <span class="w">    </span><span class="nt">delta_k</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.05</span><span class="w">  </span><span class="c1"># optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05</span>
 <span class="w">    </span><span class="nt">adaptive_perturbation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">  </span><span class="c1"># optional, enable adaptive perturbation sizing. When true,</span>

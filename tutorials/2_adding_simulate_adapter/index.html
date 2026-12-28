@@ -891,7 +891,8 @@ which is not currently part of T3 but is straightforward to add using the existi
 condition generation, time integration, sensitivity analysis, and data storage.
 A new adapter only needs to:</p>
 <ol>
-<li>Set the <code>cantera_reactor_type</code> class attribute.</li>
+<li>Set the <code>cantera_reactor_type</code>, <code>default_sa_atol</code> and <code>sa_atol_may_crawl</code> class attributes, and <code>energy_on = True</code> if the
+   energy equation is on.</li>
 <li>Implement <code>create_reactor()</code> to return the appropriate Cantera reactor.</li>
 <li>Optionally override <code>get_idt_by_T()</code> if the default behavior is not appropriate.</li>
 </ol>
@@ -904,6 +905,7 @@ A new adapter only needs to:</p>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">cantera</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">ct</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">t3.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE</span><span class="p">,</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">t3.simulate.cantera_base</span><span class="w"> </span><span class="kn">import</span> <span class="n">CanteraBase</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">t3.simulate.factory</span><span class="w"> </span><span class="kn">import</span> <span class="n">register_simulate_adapter</span>
 </code></pre></div>
@@ -911,6 +913,8 @@ A new adapter only needs to:</p>
 <p>These imports are the minimum required for any Cantera adapter:</p>
 <ul>
 <li><code>cantera</code> provides the reactor objects.</li>
+<li><code>SA_ATOL_FIXED_TEMPERATURE</code> is T3's default tolerance of the sensitivity coefficients of a closed reactor at a given
+  temperature. Below <code>SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL</code>, such a run can take a very long time.</li>
 <li><code>CanteraBase</code> provides all shared simulation logic.</li>
 <li><code>register_simulate_adapter</code> registers the adapter so T3 can find it by name.</li>
 </ul>
@@ -923,6 +927,8 @@ A new adapter only needs to:</p>
 <span class="sd">    """</span>
 
     <span class="n">cantera_reactor_type</span> <span class="o">=</span> <span class="s1">'IdealGasReactor'</span>
+    <span class="n">default_sa_atol</span> <span class="o">=</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE</span>
+    <span class="n">sa_atol_may_crawl</span> <span class="o">=</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">create_reactor</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Create a constant-volume reactor with the energy equation disabled (isothermal)."""</span>
@@ -942,6 +948,14 @@ A new adapter only needs to:</p>
 <ul>
 <li><strong><code>cantera_reactor_type</code></strong>: A string identifying the Cantera reactor class. Used
   internally for logging and identification.</li>
+<li><strong><code>default_sa_atol</code></strong>: The absolute tolerance of the sensitivity coefficients when the user
+  gives none. Take <code>SA_ATOL_FIXED_TEMPERATURE</code> for a closed reactor with <code>energy='off'</code>, and
+  <code>SA_ATOL_STIRRED</code> for one with a feed that goes on to its steady state. With the energy
+  equation on, take <code>SA_ATOL_ENERGY_ON</code>, and set <code>energy_on = True</code> as well. All three are in
+  <code>t3/common.py</code>, where the reasons are given.</li>
+<li><strong><code>sa_atol_may_crawl</code></strong>: The value below which a run may take a very long time; T3 warns if the
+  user's tolerance is under it. Each of the three defaults has one, of the same name with
+  <code>_MAY_CRAWL</code> at its end.</li>
 <li><strong><code>create_reactor()</code></strong>: The only required method. It returns a Cantera reactor instance.
   The <code>self.model</code> attribute (a <code>ct.Solution</code> object) is set up by <code>CanteraBase</code> during
   initialization with the mechanism and initial conditions.</li>
@@ -964,6 +978,7 @@ A new adapter only needs to:</p>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">cantera</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">ct</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">t3.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE</span><span class="p">,</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">t3.simulate.cantera_base</span><span class="w"> </span><span class="kn">import</span> <span class="n">CanteraBase</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">t3.simulate.factory</span><span class="w"> </span><span class="kn">import</span> <span class="n">register_simulate_adapter</span>
 
@@ -976,6 +991,8 @@ A new adapter only needs to:</p>
 <span class="sd">    """</span>
 
     <span class="n">cantera_reactor_type</span> <span class="o">=</span> <span class="s1">'IdealGasReactor'</span>
+    <span class="n">default_sa_atol</span> <span class="o">=</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE</span>
+    <span class="n">sa_atol_may_crawl</span> <span class="o">=</span> <span class="n">SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">create_reactor</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Create a constant-volume reactor with the energy equation disabled (isothermal)."""</span>
@@ -1048,7 +1065,7 @@ A new adapter only needs to:</p>
 <td><code>CanteraPFRTProfile</code></td>
 <td><code>IdealGasConstPressureReactor</code></td>
 <td><code>'off'</code></td>
-<td>PFR with prescribed <code>T(z)</code> (Lagrangian, no SA)</td>
+<td>PFR with prescribed <code>T(z)</code> (Lagrangian)</td>
 </tr>
 <tr>
 <td><code>CanteraJSR</code></td>

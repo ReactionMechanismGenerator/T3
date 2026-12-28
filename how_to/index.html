@@ -1206,7 +1206,7 @@ adapter that reproduces its idealized chemistry:</p>
 <tr>
 <td>Jet-stirred reactor (JSR / PSR / CSTR)</td>
 <td><code>CanteraJSR</code></td>
-<td>Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the <code>termination_time</code> of the corresponding <code>gas batch constant T P</code> reactor entry, and the mass flow rate is set so that <code>mdot = m_reactor / tau</code>. Reactor volume is controlled by the module-level <code>VOLUME</code> constant in <code>t3/simulate/cantera_jsr.py</code> (defaults to 100 cm³).</td>
+<td>Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the <code>termination_time</code> of the corresponding <code>gas batch constant T P</code> reactor entry, and the mass flow rate is set so that <code>mdot = m_reactor / tau</code>. The simulation runs to the steady state (no mole fraction above 1e-9 moves by more than 1e-6 of it in one residence time), usually 5 to 20 residence times, and ends with an error if there is none after 100. Reactor volume is controlled by the module-level <code>VOLUME</code> constant in <code>t3/simulate/cantera_jsr.py</code> (defaults to 100 cm³).</td>
 </tr>
 <tr>
 <td>Laminar premixed flame</td>
@@ -1298,6 +1298,17 @@ a grid of conditions and runs SA at each point:</p>
 <p>SA results are saved to <code>sa_coefficients.yml</code> in YAML format for persistence
 and can be loaded back with <code>sa_dict_from_yaml()</code>.</p>
 <div class="admonition note">
+<p class="admonition-title">JSR: SA of the steady state only</p>
+<p><code>get_sa_coefficients()</code> of the <code>CanteraJSR</code> adapter gives one time per
+condition, the one at which the reactor is at its steady state, and
+arrays of one coefficient. T3 ranks a JSR by these and not by the start-up.
+With SA, the reactor goes on until the coefficients of the species that were
+asked for stand still, too: none moves by more than 1e-3 of the largest one of
+its species in one residence time, nor the mole fraction of such a species, if
+it is under 1e-9, by more than 1e-4 of it. A trace that is so small that it is
+the noise of the solver never does, and a run that asks for it ends with an error.</p>
+</div>
+<div class="admonition note">
 <p class="admonition-title">PFR with prescribed <code>T(z)</code>: SA is indexed by distance</p>
 <p>The <code>CanteraPFRTProfile</code> adapter is the one exception to the time-axis
 convention.  It is steady-state in the lab frame, so the natural
@@ -1308,7 +1319,10 @@ an extra <code>'distance'</code> key — a list of one numpy array per condition
 holding the cell-center positions [m].  <code>sa_dict['time']</code> is still
 populated (with the cumulative residence time at each cell) so all of
 T3's existing SA-consuming code keeps working unchanged; code that
-wants to plot SA against <code>z</code> should use <code>sa_dict['distance']</code>.</p>
+wants to plot SA against <code>z</code> should use <code>sa_dict['distance']</code>.
+With SA each cell ends at a step of the solver, so the mole fractions
+differ a little from those of a run without SA: in three profiles, by up
+to 0.2 % at the outlet and 7 % in the ramp, for species above 1e-9.</p>
 </div>
 <h2 id="save-an-input-file-from-the-api">Save an input file from the API<a class="headerlink" href="#save-an-input-file-from-the-api" title="Permanent link">&para;</a></h2>
 <p>Saving an input file using the Python API may come handy
