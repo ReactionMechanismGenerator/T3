@@ -21,8 +21,8 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import (check_solver_progress, counting_samples, load_model, run_with_second_try, slope_counts,
-                                      step_within)
+from t3.utils.cantera_network import (SolverStandsStillError, check_run_moves, check_solver_progress, counting_samples,
+                                      load_model, run_with_second_try, slope_counts, step_within)
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -465,12 +465,14 @@ class CanteraBase(SimulateAdapter):
         """
         Simulate the mechanism and store all results to the all_data attribute.
         If one condition ends with an error, ``all_data`` is empty.
-        With the energy on, a condition at which the solver stops with an error gets one second try at a tighter tolerance, see
-        :func:`t3.utils.cantera_network.run_with_second_try` and :attr:`second_tries`.
+        With the energy on, a condition at which the solver stops with an error, or stands still without SA, gets one
+        second try at a tighter tolerance, see :func:`t3.utils.cantera_network.run_with_second_try` and
+        :attr:`second_tries`.
 
         Raises:
             SolverStalledError: If a run with SA stands still, or crawls after its ignition, see :func:`check_solver_progress`.
-            SolverStoppedError: If the solver stops in the second try too.
+            SolverStandsStillError: If a run without SA at a given temperature stands still (:func:`check_run_moves`).
+            SolverStoppedError: If the solver stops, or stands still, in the second try too.
         """
         if self.sensitive_species:
             self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}, '
@@ -488,7 +490,12 @@ class CanteraBase(SimulateAdapter):
                 if second_try_atol is not None:
                     second_tries[i] = second_try_atol
             else:
-                condition_data = self._simulate_condition(condition, self.atol)
+                try:
+                    condition_data = self._simulate_condition(condition, self.atol)
+                except SolverStandsStillError as e:
+                    # The error stops T3, so its log has to say why.
+                    self.logger.error(f'{e} The condition: {self._describe_condition(condition)}.')
+                    raise
             all_data.append(condition_data)
         self.all_data, self.second_tries = all_data, second_tries
 
@@ -535,6 +542,8 @@ class CanteraBase(SimulateAdapter):
                 kin_sa, thermo_sa = self.get_present_coefficients(condition)
                 kinetic_sensitivity_data.append(kin_sa.ravel())
                 thermo_sensitivity_data.append(thermo_sa.ravel())
+            else:
+                check_run_moves(times, temperature[-1], pressure[-1])
 
         # Convert species_data and sensitivity data to numpy arrays
         species_data = np.array(species_data)
@@ -797,6 +806,9 @@ class CanteraBase(SimulateAdapter):
 
         Returns:
             t50_list (list): List whose entries are the time [sec] of 50% conversion from initial amount.
+
+        Raises:
+            SolverStandsStillError: If the solver stands still, see :func:`check_run_moves`. There is no second try.
         """
         t50_list = list()
         spc_index = self.spc_identifier_lookup[species]
@@ -811,8 +823,10 @@ class CanteraBase(SimulateAdapter):
             else:
                 raise ValueError(f'Invalid criteria: {criteria}')
 
-            found = False
+            found, times = False, list()
             for _ in self.integrate(condition):
+                times.append(self.cantera_simulation.time)
+                check_run_moves(times, self.cantera_reactor.T, self.cantera_reactor.thermo.P)
                 if criteria == 'mol_frac':
                     x1 = self.model.X[spc_index]
                 else:

@@ -36,8 +36,8 @@ from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import (Refusal, _is_late_index, _steepest_rise_index, expand_pressures, expand_temperatures,
                                      find_steepest_heating, match_species_label)
 from t3.simulate.factory import register_simulate_adapter
-from t3.utils.cantera_network import (SolverStoppedError, check_solver_progress, counting_samples, load_model,
-                                      no_thermo_report, run_with_second_try, slope_counts, solver_step)
+from t3.utils.cantera_network import (SolverStoppedError, check_run_moves, check_solver_progress, counting_samples,
+                                      load_model, no_thermo_report, run_with_second_try, slope_counts, solver_step)
 
 py_logger = logging.getLogger(__name__)
 
@@ -107,8 +107,9 @@ class Detection:
             (:func:`t3.utils.cantera_network.slope_counts`).
         stall_was_steepest (bool): One of them has a steeper rise of the watched quantity than every sample that
             counts, so without the rule it would have been taken for the steepest rise.
-        second_try_atol (float | None): The absolute tolerance of the run if it is a second try, after the solver stopped with an
-            error (:func:`t3.utils.cantera_network.run_with_second_try`); ``None`` if the first one came to its end.
+        second_try_atol (float | None): The absolute tolerance of the run if it is a second try, after the solver
+            stopped with an error or stood still (:func:`t3.utils.cantera_network.run_with_second_try`); ``None`` if the
+            first one came to its end.
         highest_rise (float | None): The highest temperature of the run over the one at its start, K. This and the next
             one are set for an ignition of the nominal run only.
         part_of_full_reaction (float | None): ``highest_rise`` as a part of the rise at full reaction, see
@@ -620,7 +621,8 @@ class CanteraIDT(SimulateAdapter):
 
     def _run_with_second_try(self, run: Callable[[float], Any], point: str) -> tuple[Any, float | None]:
         """
-        Make a run at :attr:`atol`, with one second try if the solver stops: :func:`t3.utils.cantera_network.run_with_second_try`.
+        Make a run at :attr:`atol`, with one second try if the solver stops with an error or stands still:
+        :func:`t3.utils.cantera_network.run_with_second_try`.
 
         Args:
             run (Callable): Makes the whole run at the absolute tolerance that it is given.
@@ -673,11 +675,13 @@ class CanteraIDT(SimulateAdapter):
             time_history = ct.SolutionArray(model, extra='t')
             if prepend_initial_state:
                 time_history.append(reactor.thermo.state, t=0.0)
-            t_ = 0.0
+            t_, step_times = 0.0, list()
             while t_ < max_idt:
                 with solver_step():
                     t_ = net.step()
                 time_history.append(reactor.thermo.state, t=t_)
+                step_times.append(t_)
+                check_run_moves(step_times, reactor.T, reactor.thermo.P)
             return time_history
 
         time_history, second_try_atol = self._run_with_second_try(run, point or f'T={t} K, P={p} bar')
@@ -825,8 +829,9 @@ class CanteraIDT(SimulateAdapter):
 
         The point runs again to later ends, at most :data:`MAX_LONGER_RUNS` times. If such a run gives the time that is
         held, the search ends. If it gives another time, that one is held, and the search ends if this run reached
-        :data:`PARTIAL_REACTION`. A run that the detection refuses, or whose solver stops, changes nothing: there is a
-        time already, so it does not end T3. If no run ends the search, the time can depend on the end of the run.
+        :data:`PARTIAL_REACTION`. A run that the detection refuses, or whose solver stops or stands still in two tries,
+        changes nothing: there is a time already, so it does not end T3. If no run ends the search, the time can depend
+        on the end of the run.
 
         A time that stays does not depend on the end of the run. This alone does not make it that of an ignition. The
         detection of each run looks whether its time lies on its temperature rise.
@@ -1344,7 +1349,8 @@ class CanteraIDT(SimulateAdapter):
             report['second_tries'] = self._describe_sa_second_tries(sa_second_tries)
             (self.logger or py_logger).warning(
                 f"{report['second_tries']['runs']} runs of the brute-force IDT SA are second tries with atol = "
-                f"{report['second_tries']['second_try_atol']:g}, since the solver stopped with an error with atol = {self.atol:g}. "
+                f"{report['second_tries']['second_try_atol']:g}, since the solver stopped with an error or stood still "
+                f"with atol = {self.atol:g}. "
                 f"Their parameters: {', '.join(entry['parameter'] for entry in report['second_tries']['parameters'])}.")
         log_brute_force_sa_report(report)
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict_all,
@@ -1810,6 +1816,8 @@ class CanteraIDT(SimulateAdapter):
     def _integrate_rcm_volume_history(self, point, composition: dict, reactive: bool, sample_times, atol: float) -> ct.SolutionArray:
         """Drive an RCM reactor through each linear-volume segment and a constant-volume tail.
 
+        The time axis can start anywhere, also before zero. A reactive run whose solver stands still ends with an error
+        (:func:`check_run_moves`); the reference runs go by advance(), whose steps Cantera limits.
         A unit-area wall has velocity minus the forward volume slope. Keeping each
         segment's slope constant until its boundary, then reinitializing CVODE,
         prevents internal integration steps from smearing slope discontinuities.
@@ -1839,6 +1847,7 @@ class CanteraIDT(SimulateAdapter):
         boundaries = np.unique(np.concatenate((times, [compression_time, horizon])))
         samples = (None if sample_times is None else
                    np.unique(np.concatenate((boundaries, np.asarray(sample_times, dtype=np.float64)))))
+        step_times = list()
         for start, end in zip(boundaries, boundaries[1:]):
             segment = int(np.searchsorted(times, start, side='right') - 1)
             velocity = (-(volumes[segment + 1] - volumes[segment]) / (times[segment + 1] - times[segment])
@@ -1875,6 +1884,8 @@ class CanteraIDT(SimulateAdapter):
                             network.advance(float(end))
                     sample = end
                 history.append(reactor.thermo.state, t=float(sample), volume=reactor.volume)
+                step_times.append(float(sample))
+                check_run_moves(step_times, reactor.T, reactor.thermo.P, start=float(times[0]))
         return history
 
     @staticmethod
@@ -2291,8 +2302,9 @@ def worker(task: tuple,
 
     The integration tolerances are passed through so the perturbed run uses the same
     ``atol``/``rtol`` as the baseline run; otherwise the finite-difference SA
-    ``(IDT_pert - IDT) / (IDT * delta)`` would be biased by differing integrator accuracy. Only a second try after an error
-    of the solver has a tighter ``atol``; ``second_tries`` of the result lists such points.
+    ``(IDT_pert - IDT) / (IDT * delta)`` would be biased by differing integrator accuracy. Only a second try, after the
+    solver stopped with an error or stood still, has a tighter ``atol``; ``second_tries`` of the result lists such
+    points.
 
     ``adapter_class`` is the class of the adapter that submits the task, so that the perturbed
     run uses the same reactor type as the baseline run. It defaults to ``CanteraIDT`` and must

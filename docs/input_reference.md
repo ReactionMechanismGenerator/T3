@@ -228,9 +228,12 @@ t3:
                                    # The file also has stalled_points if the solver stood still in time at
                                    # some point: the samples there are passed over in the search for the
                                    # ignition, and their number is given for each such point.
-                                   # If the solver stops with an error at a point, T3 makes this run once
-                                   # more at 1/100 of its absolute tolerance, with a warning in t3.log, and
-                                   # second_tries in the file lists the point with the tolerance used.
+                                   # If the solver stops with an error at a point, or stands still (500
+                                   # steps in a row that move the time by no more than 1e-9 of it), T3 makes
+                                   # this run once more at 1/100 of its absolute tolerance, with a warning
+                                   # in t3.log, and second_tries in the file lists the point with the
+                                   # tolerance used. A run with sensitivities that stands still has no
+                                   # second try: it ends T3 with an error.
                                    # partial_ignitions in the file lists each point that ran again to a
                                    # later end (see max_idt): the end, the IDT and the part of full
                                    # reaction of each of its runs, whether the IDT moved, and

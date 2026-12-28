@@ -42,11 +42,12 @@ STEADY_STATE_TRACE_RTOL = 1e-4
 STEADY_STATE_COEFFICIENT_RTOL = 1e-3
 STEADY_STATE_MIN_LARGEST_COEFFICIENT = 0.01
 
-# A run with sensitivities stands still when this many steps in a row move the time by less than this fraction of it.
+# A run stands still when this many steps in a row move the time by no more than this part of the time since the start.
 STALL_STEPS = 500
 STALL_FRACTION = 1e-9
-# With the energy on, it crawls when this many steps in a row change the temperature by less than CRAWL_MAX_CHANGE (K), it is over
-# CRAWL_MIN_RISE (K) above its start, and at the pace of these steps it has more than CRAWL_MAX_STEPS_LEFT to its end.
+# A run with sensitivities and the energy on crawls when this many steps in a row change the temperature by less than
+# CRAWL_MAX_CHANGE (K), it is over CRAWL_MIN_RISE (K) above its start, and at the pace of these steps it has more than
+# CRAWL_MAX_STEPS_LEFT to its end.
 CRAWL_STEPS = 5000
 CRAWL_MAX_CHANGE = 1.0
 CRAWL_MIN_RISE = 400.0
@@ -61,11 +62,22 @@ class NoSteadyStateError(RuntimeError):
 
 
 class SolverStalledError(RuntimeError):
-    """The solver goes on taking steps, but the time does not move, or so little that the run would not come to its end."""
+    """
+    In a run with sensitivities, the solver goes on taking steps, but the time does not move, or so little that the run
+    would not come to its end. Such a run has no second try.
+    """
+
+
+class SolverStandsStillError(ct.CanteraError):
+    """
+    In a run without sensitivities, the solver goes on taking steps, but the time does not move. It counts as an error
+    of a solver step, see :func:`run_with_second_try`.
+    """
+    from_solver_step = True
 
 
 class SolverStoppedError(ct.CanteraError):
-    """The solver ended a run with an error, and the second try at a tighter tolerance too."""
+    """The solver ended a run with an error, or stood still in it, and in the second try at a tighter tolerance too."""
 
 
 @contextlib.contextmanager
@@ -87,8 +99,9 @@ def run_with_second_try(run: Callable[[float], Any],
                         logger: logging.Logger | Logger | None,
                         ) -> tuple[Any, float | None]:
     """
-    Make a run, and if a step of the solver ends with an error, make it once more from its start at a tighter absolute tolerance.
-    Any other error goes through, and so does a :class:`SolverStalledError`.
+    Make a run, and if a step of the solver ends with an error, or the solver stands still (:func:`check_run_moves`),
+    make it once more from its start at a tighter absolute tolerance. Any other error goes through, and so does a
+    :class:`SolverStalledError`.
 
     Args:
         run (Callable): Makes the whole run, from the loading or the setting of the mixture on, at the absolute tolerance that it is
@@ -101,27 +114,66 @@ def run_with_second_try(run: Callable[[float], Any],
         tuple[Any, float | None]: What ``run`` returned, and the tolerance of the second try, ``None`` if there was none.
 
     Raises:
-        SolverStoppedError: If a step of the second try ends with an error too.
+        SolverStoppedError: If a step of the second try ends with an error, or the solver stands still in it, too.
     """
+    def what_happened(error: ct.CanteraError) -> str:
+        return 'stood still' if isinstance(error, SolverStandsStillError) else 'stopped with an error'
+
     try:
         return run(atol), None
     except ct.CanteraError as e:
         if not getattr(e, 'from_solver_step', False):
             raise
+        first = what_happened(e)
     second_atol = float(Decimal(str(atol)) / SECOND_TRY_DIVISOR)  # As a decimal number, since 1e-20 / 100 is not 1e-22.
     if logger is not None:
-        logger.warning(f'The solver stopped with an error at {point}, with atol = {atol:g}. T3 makes this run once more from its '
+        logger.warning(f'The solver {first} at {point}, with atol = {atol:g}. T3 makes this run once more from its '
                        f'start, with atol = {second_atol:g}.')
     try:
         return run(second_atol), second_atol
     except ct.CanteraError as e:
         if not getattr(e, 'from_solver_step', False):
             raise
-        message = (f'The solver stopped with an error at {point}, with atol = {atol:g} and again with atol = {second_atol:g}. No '
-                   f'results are taken from this run. The error of the solver: {" ".join(str(e).replace("*", " ").split())}')
+        second = what_happened(e)
+        message = (f'The solver {first} at {point}, with atol = {atol:g} and {"again" if second == first else second} '
+                   f'with atol = {second_atol:g}. No results are taken from this run. The error of the solver: '
+                   f'{" ".join(str(e).replace("*", " ").split())}')
         if logger is not None:
             logger.error(message)  # The error stops T3, so its log has to say why.
         raise SolverStoppedError(message) from e
+
+
+def _stands_still(times: Sequence[float], start: float = 0.0) -> bool:
+    """
+    Whether the last ``STALL_STEPS`` steps of a run moved the time by no more than ``STALL_FRACTION`` of the time since
+    its start. So a run that never leaves its start stands still too.
+
+    Args:
+        times (Sequence[float]): The time after each solver step so far, in seconds.
+        start (float, optional): The time at which the run started, in seconds.
+    """
+    return len(times) > STALL_STEPS and times[-1] - times[-1 - STALL_STEPS] <= STALL_FRACTION * (times[-1] - start)
+
+
+def check_run_moves(times: Sequence[float], temperature: float, pressure: float, start: float = 0.0) -> None:
+    """
+    End a run without sensitivities that stands still, see :func:`_stands_still`. Call it after each solver step.
+    For a run with sensitivities, there is :func:`check_solver_progress`.
+
+    Args:
+        times (Sequence[float]): The time after each solver step so far, in seconds.
+        temperature (float): The present temperature in K.
+        pressure (float): The present pressure in Pa.
+        start (float, optional): The time at which the run started, in seconds.
+
+    Raises:
+        SolverStandsStillError: If the run stands still. The log gets no line here: with a second try, the run goes on.
+    """
+    if _stands_still(times, start):
+        raise SolverStandsStillError(
+            f'The simulation stands still at t = {times[-1]:.10g} s, T = {temperature:.2f} K, '
+            f'P = {pressure / 1e5:.4g} bar, after {len(times)} solver steps: the last {STALL_STEPS} of them moved the '
+            f'time by no more than {STALL_FRACTION:g} of the time since the start.')
 
 
 def check_solver_progress(times: list[float],
@@ -135,7 +187,7 @@ def check_solver_progress(times: list[float],
     End a run with sensitivities that stands still, or that crawls after its ignition. Call it after each solver step.
 
     Args:
-        times (list[float]): The time after each solver step so far, in seconds.
+        times (list[float]): The time after each solver step so far, in seconds. The run started at 0.
         temperatures (list[float]): The temperature after each solver step so far, in K. The first one stands for the start.
         pressure (float): The present pressure in Pa.
         sa_atol (float): The absolute tolerance of the sensitivity coefficients.
@@ -144,13 +196,12 @@ def check_solver_progress(times: list[float],
         logger (Logger, optional): T3's logger. The error stops T3, so its log has to say why.
 
     Raises:
-        SolverStalledError: If the last ``STALL_STEPS`` steps moved the time by less than ``STALL_FRACTION`` of it in all, or if
-            the run crawls: see ``CRAWL_STEPS``.
+        SolverStalledError: If the run stands still, see :func:`_stands_still`, or if it crawls, see ``CRAWL_STEPS``.
     """
-    if len(times) > STALL_STEPS and times[-1] - times[-1 - STALL_STEPS] < STALL_FRACTION * times[-1]:
+    if _stands_still(times):
         # One known cause is a jump in a species' thermo that is over the limit of join_thermo().
         what = 'stands still'
-        why = f'the last {STALL_STEPS} of them moved the time by less than {STALL_FRACTION:g} of it'
+        why = f'the last {STALL_STEPS} of them moved the time by no more than {STALL_FRACTION:g} of it'
     elif end is not None and len(times) > CRAWL_STEPS and temperatures[-1] - temperatures[0] > CRAWL_MIN_RISE \
             and abs(temperatures[-1] - temperatures[-1 - CRAWL_STEPS]) < CRAWL_MAX_CHANGE \
             and (end - times[-1]) * CRAWL_STEPS > CRAWL_MAX_STEPS_LEFT * (times[-1] - times[-1 - CRAWL_STEPS]):

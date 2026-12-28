@@ -698,14 +698,6 @@ def test_standing_ignition_run_ends_with_an_error(tmp_path):
     assert adapter.idt_sa_dict == dict()
 
 
-def test_run_without_sensitivities_is_not_guarded(tmp_path):
-    """The loop without sensitivities has no guard: the stand-in ends it by itself."""
-    adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, H2_MIX))
-    with mock.patch.object(ct, 'ReactorNet', side_effect=StandingNetwork):
-        adapter.simulate()
-    assert adapter.cantera_simulation.steps >= 5000
-
-
 @pytest.mark.parametrize('model, mix, observable, method, T, P, time',
                          [(H2_MODEL, H2_MIX, 'H', 'CanteraConstantTP', 1000, 1, 5),
                           (H2_MODEL, H2_MIX, 'H', 'CanteraConstantHP', 1000, 1, 0.468156),  # It ignites at 0.468152 s.
@@ -1416,6 +1408,179 @@ def test_ignition_time_without_a_stop_says_nothing_of_a_second_try(tmp_path, kin
     assert len(written) == (2 if kind in ('forward', 'brute force') else 0)
     assert all('second_tr' not in path.read_text() for path in written)
     assert _log_lines(logger_owner, 'warning', '') == []
+
+
+# ---------------------------------------------------------------------------
+# A run without sensitivities that stands still
+# ---------------------------------------------------------------------------
+
+class NeverLeavesItsStart(StandingNetwork):
+    """A network whose time stays at the start of the run. It ends the run by itself after 5000 steps too."""
+    def _stands(self):
+        return True
+
+
+@contextmanager
+def _standing_networks(only=None, kind=StandingNetwork):
+    """Each network that is made stands still, or only those with the given places in the order. Yields the networks."""
+    made = list()
+
+    def make(reactors):
+        made.append(kind(reactors) if only is None or len(made) in only else REAL_NETWORK(reactors))
+        return made[-1]
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        yield made
+
+
+def _h2_adapter(tmp_path, method, T=1000):
+    """H2 at 1 bar for 0.5 s. Returns the T3 object, whose logger is a mock, and the adapter."""
+    mix = H2_IGNITION_MIX if method in ('CanteraIDT', 'CanteraRCM') else H2_MIX
+    t3 = _make_t3(tmp_path, H2_MODEL, mix, T=T, time=0.5)
+    t3.logger = mock.MagicMock()
+    return t3, _make_adapter(t3, method=method)
+
+
+@pytest.mark.parametrize('kind', [StandingNetwork, NeverLeavesItsStart])
+@pytest.mark.parametrize('method', IGNITION_METHODS)
+def test_loops_a_run_with_the_energy_on_that_stands_still_twice(tmp_path, method, kind):
+    """Both tries stand still, after 50 steps or from the start: one warning, and one error, which is in the log too."""
+    t3, adapter = _h2_adapter(tmp_path, method)
+    with _standing_networks(kind=kind) as made, pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    assert type(error.value) is cantera_network.SolverStoppedError
+    assert [network.atol for network in made] == [1e-20, 1e-22]
+    assert all(network.steps <= 600 for network in made)
+    message = str(error.value)
+    _assert_names_the_tries(message)
+    assert 'stood still' in message and 'stopped with an error' not in message
+    assert f'stands still at t = {made[1].time:.10g} s' in message and f'after {made[1].steps} solver steps' in message
+    assert _log_lines(t3, 'error', '') == [message]
+    (warning,) = _log_lines(t3, 'warning', '')
+    assert 'stood still' in warning and 'stopped with an error' not in warning
+
+
+def test_loops_a_run_that_stands_still_and_then_stops(tmp_path):
+    """The two tries end in two ways, and the error has both, each with its own tolerance."""
+    _, adapter = _h2_adapter(tmp_path, 'CanteraIDT')
+
+    def make(reactors):
+        made.append(StoppingNetwork(reactors) if made else StandingNetwork(reactors))
+        if len(made) == 2:
+            made[1].limit = 1e-23
+        return made[-1]
+
+    made = list()
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make), pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    message = str(error.value)
+    assert re.search('stood still .* atol = 1e-20.* stopped with an error with atol = 1e-22', message), message
+    assert SOLVER_TEXT in message and 'again' not in message
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantTP', 'CanteraJSR'])
+def test_loops_a_run_at_a_given_temperature_that_stands_still(tmp_path, method):
+    """There is no second try at a given temperature: one error, in the log with the condition, and no results."""
+    t3, adapter = _h2_adapter(tmp_path, method)
+    with _standing_networks() as made, pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    (network,) = made
+    assert network.steps <= 600
+    message = str(error.value)
+    assert f'stands still at t = {network.time:.10g} s, T = 1000.00 K, P = 1 bar' in message
+    assert f'after {network.steps} solver steps' in message
+    (line,) = _log_lines(t3, 'error', '')
+    assert message in line and 'T = 1000 K, P = 1 bar' in line
+    assert _log_lines(t3, 'warning', '') == [] and adapter.all_data == []
+
+
+def test_loops_the_half_life_of_a_run_that_stands_still(tmp_path):
+    """The loop of the half-life has the same end."""
+    _, adapter = _h2_adapter(tmp_path, 'CanteraConstantTP')
+    with _standing_networks() as made, pytest.raises(ct.CanteraError, match='stands still'):
+        adapter.get_t50('H2(1)')
+    assert [network.steps <= 600 for network in made] == [True]
+
+
+def test_loops_the_stirred_reactor_of_a_flux_diagram_that_stands_still():
+    """The stirred reactor of the flux diagrams has a loop of its own, with the same end."""
+    gas = ct.Solution(H2_MODEL)
+    with _standing_networks() as made, pytest.raises(ct.CanteraError, match='stands still .* T = 1000.00 K, P = 1 bar'):
+        run_jsr(gas=gas, times=[0.5], composition=H2_IGNITION_MIX, T=1000, P=1)
+    assert [network.steps <= 600 for network in made] == [True]
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
+def test_loops_the_second_try_of_a_run_that_stood_still(tmp_path, method):
+    """The first try stands still, the second one does not: the time is bit for bit that of a run at 1e-22."""
+    _, at_1e_22, _ = _ignition_time(tmp_path / 'plain', method, atol=1e-22)
+    with _standing_networks(only={0}) as made:
+        t3, time, second_tries = _ignition_time(tmp_path / 'stood', method)
+    assert [network.atol for network in made] == [1e-20, 1e-22] and made[0].steps <= 600
+    assert time == at_1e_22 == pytest.approx(0.37799, rel=1e-3)
+    assert len(second_tries) == 1
+    (warning,) = _log_lines(t3, 'warning', '')
+    _assert_names_the_tries(warning)
+    assert 'stood still' in warning
+
+
+def test_loops_the_run_that_picks_the_radical(tmp_path):
+    """The run that picks the radical gets its second try too, and picks what a run at 1e-22 picks."""
+    _, expected = _run_ignition_adapter(tmp_path / 'plain', 'prescan', atol=1e-22)
+    with _standing_networks(only={0}) as made:
+        adapter, radical = _run_ignition_adapter(tmp_path / 'stood', 'prescan')
+    assert [network.atol for network in made] == [1e-20, 1e-22] and made[0].steps <= 600
+    assert radical == expected is not None and adapter.prescan_second_try_atol == 1e-22
+    (warning,) = _log_lines(adapter, 'warning', '')
+    assert 'stood still' in warning
+
+
+def _volume_history_from(start):
+    """The experimental point with a volume history, on a time axis that begins at ``start`` seconds."""
+    point = _rcm_history_point()
+    point['volume_history']['time'] = {'values': [start + t for t in (0.0, 1e-3, 2e-3, 20e-3)], 'units': 's'}
+    point['ignition_definition'] = {'target': 'temperature', 'type': 'd/dt max'}
+    return point
+
+
+@pytest.mark.parametrize('start', [0.0, -0.05])
+def test_loops_a_volume_history_that_stands_still(start):
+    """Both tries stand still, also on an axis before zero: this point is refused with the reason, the next compared."""
+    adapter = make_experiment_adapter()
+    adapter.logger = mock.MagicMock()
+    points = [_volume_history_from(start), _point()]
+    with _standing_networks(only={0, 1}) as made:
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': points})
+    stood, good = result['points']
+    assert made[0].steps <= 600 and made[1].steps <= 600
+    assert stood['refusal']['reason'] == 'simulation failed' and 'stood still' in stood['refusal']['detail']
+    _assert_names_the_tries(stood['refusal']['detail'], T=1100, P=2)
+    assert good['refusal'] is None and good['idt_sim'] == pytest.approx(2.62e-3, rel=0.01)
+
+
+@pytest.mark.parametrize('start', [-0.05, 0.5])
+def test_loops_the_start_of_the_time_axis_of_a_volume_history(start):
+    """The time axis of a good history can begin anywhere: the same time after the compression, in one try."""
+    found = list()
+    for first in (0.0, start):
+        adapter = make_experiment_adapter()
+        adapter.logger = mock.MagicMock()
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': [_volume_history_from(first)]})
+        (record,) = result['points']
+        assert record['refusal'] is None, record['refusal']
+        assert _log_lines(adapter, 'warning', '') == []
+        found.append(record['idt_sim'])
+    assert found[0] == pytest.approx(found[1], rel=1e-3)
+
+
+def test_loops_a_run_with_sensitivities_that_never_leaves_its_start():
+    """By the guard alone: before its first step a network has no coefficients that an adapter could read."""
+    logger = mock.MagicMock()
+    for steps, stands in ((500, False), (501, True)):
+        with pytest.raises(cantera_network.SolverStalledError, match='at t = 0 s') if stands else nullcontext():
+            cantera_network.check_solver_progress([0.0] * steps, [1000.0] * steps, pressure=1e5, sa_atol=1e-16,
+                                                  logger=logger)
+        assert logger.error.call_count == stands
 
 
 # ---------------------------------------------------------------------------
