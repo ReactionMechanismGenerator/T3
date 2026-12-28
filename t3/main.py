@@ -932,7 +932,9 @@ class T3:
         settings = {key: reaction[key] for key in ('ts_label', 'family', 'multiplicity', 'charge',
                                                    'preserve_param_in_scan') if reaction.get(key) is not None}
         # ARC takes the user's guesses for the transition state by either name.
-        settings['ts_xyz_guess'] = reaction.get('ts_xyz_guess') or reaction.get('xyz')
+        guesses = reaction.get('ts_xyz_guess') or reaction.get('xyz')
+        if guesses:
+            settings['ts_xyz_guess'] = guesses
         return wells[0], wells[1], settings
 
     @staticmethod
@@ -1042,8 +1044,13 @@ class T3:
             if key is None:
                 key = self.add_reaction(reaction=t3_reaction, reasons=reason)
             else:
-                # It was added to the store before T3 was executed, and the species have the labels of the store.
-                self.qm['reactions'].append(reaction)
+                # It was added to the store before T3 was executed. ARC gets it as the store has it, since T3 finds the
+                # result by this label, with what the user gave for ARC in either place. The qm block wins.
+                known = self.reactions[key]
+                self.qm['reactions'].append(self._get_qm_reaction(T3Reaction(
+                    label=known.label, r_species=known.r_species, p_species=known.p_species,
+                    reactant_keys=known.reactant_keys, product_keys=known.product_keys,
+                    **{**self._read_input_reaction(known)[2], **settings})))
             queued_reactions.add(key)
             self.logger.info(f'Reaction {name} of the qm block is computed as {self.reactions[key].qm_label}.')
 
@@ -4576,33 +4583,7 @@ class T3:
 
             self.reactions[rxn_key] = reaction
 
-            # qm_reaction is a separate object handed off to ARC for QM/TS calculations: its
-            # r_species/p_species get qm-labelled copies (e.g., "s0_CHO"), so its label and
-            # reactants/products must be rebuilt in that same qm-labelled namespace too, or ARC's
-            # Scheduler (which rebuilds species by string-matching label/reactants/products against
-            # r_species/p_species) silently fails to match anything and proceeds with atomless TS
-            # species.
-            # get_species_with_qm_label() is deterministic per species key, so applying it to both
-            # the deduplicated r_species/p_species (for qm_reaction.r_species/p_species and
-            # reactants/products) and to the stoichiometry-expanded full_reactants/full_products
-            # (for the label text only) yields the same qm labels either way, keeping the same
-            # stoichiometry encoding (e.g., "s2_OH + s2_OH") that reaction.label uses.
-            qm_r_species = [get_species_with_qm_label(species=spc, key=self.get_species_key(species=spc))
-                           for spc in reaction.r_species]
-            qm_p_species = [get_species_with_qm_label(species=spc, key=self.get_species_key(species=spc))
-                           for spc in reaction.p_species]
-            full_reactants_qm = [get_species_with_qm_label(species=spc, key=self.get_species_key(species=spc))
-                                 for spc in full_reactants]
-            full_products_qm = [get_species_with_qm_label(species=spc, key=self.get_species_key(species=spc))
-                                for spc in full_products]
-
-            qm_reaction = reaction.copy()
-            qm_reaction.r_species = qm_r_species
-            qm_reaction.p_species = qm_p_species
-            qm_reaction.label = ' <=> '.join([' + '.join([spc.label for spc in full_reactants_qm]),
-                                              ' + '.join([spc.label for spc in full_products_qm])])
-            qm_reaction.reactants = [spc.label for spc in qm_reaction.r_species]
-            qm_reaction.products = [spc.label for spc in qm_reaction.p_species]
+            qm_reaction = self._get_qm_reaction(reaction)
 
             # reaction.qm_label must equal qm_reaction.label exactly: process_arc_run() later looks
             # up the T3 reaction by get_reaction_key(label=<ARC's reported label>), which compares
@@ -4618,6 +4599,40 @@ class T3:
             if reason not in self.reactions[rxn_key].reasons:
                 self.reactions[rxn_key].reasons.append(reason)
         return None
+
+    def _get_qm_reaction(self, reaction: T3Reaction) -> ARCReaction:
+        """
+        Get the reaction that ARC computes for a reaction between species of T3's store.
+
+        Args:
+            reaction (T3Reaction): The reaction, with the species of the store and with their keys.
+
+        Returns:
+            ARCReaction: A copy of the reaction, in which each species has the label that ARC knows it by.
+        """
+        # The copy is a separate object handed off to ARC for QM/TS calculations: its
+        # r_species/p_species get qm-labelled copies (e.g., "s0_CHO"), so its label and
+        # reactants/products must be rebuilt in that same qm-labelled namespace too, or ARC's
+        # Scheduler (which rebuilds species by string-matching label/reactants/products against
+        # r_species/p_species) silently fails to match anything and proceeds with atomless TS
+        # species.
+        # get_species_with_qm_label() is deterministic per species key, so applying it to both
+        # the deduplicated r_species/p_species (for r_species/p_species and reactants/products of
+        # the copy) and to the species of reactant_keys/product_keys, which have each species as
+        # often as it takes part (for the label text only), yields the same qm labels either way,
+        # keeping the same stoichiometry encoding (e.g., "s2_OH + s2_OH") that reaction.label uses.
+        def with_qm_labels(species: list[T3Species]) -> list[T3Species]:
+            return [get_species_with_qm_label(species=spc, key=self.get_species_key(species=spc)) for spc in species]
+
+        qm_reaction = reaction.copy()
+        qm_reaction.r_species = with_qm_labels(reaction.r_species)
+        qm_reaction.p_species = with_qm_labels(reaction.p_species)
+        qm_reaction.label = ' <=> '.join(
+            ' + '.join(spc.label for spc in with_qm_labels([self.species[key] for key in keys]))
+            for keys in (reaction.reactant_keys, reaction.product_keys))
+        qm_reaction.reactants = [spc.label for spc in qm_reaction.r_species]
+        qm_reaction.products = [spc.label for spc in qm_reaction.p_species]
+        return qm_reaction
 
     def _select_flux_reactors(self) -> list[int]:
         """Resolve flux_diagram_reactors to 0-based reactor indices (None -> first reactor)."""

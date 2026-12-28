@@ -21,6 +21,7 @@ from arc import scheduler as arc_scheduler
 from arc.common import initialize_job_types, read_yaml_file, save_yaml_file
 from arc.level import Level
 from arc.molecule.molecule import Molecule
+from arc.reaction import ARCReaction
 from arc.species.converter import str_to_xyz
 from arc.species.species import ARCSpecies
 
@@ -6214,3 +6215,100 @@ def test_fresh_label_of_the_user_is_the_one_of_t3_for_another_species(minimal_pr
     assert error is None and asked == [(labels, [])]
     assert {label: status for label, (status, _) in get_states(t3).items()} \
         == {label: T3Status.FAILED if label == failed else T3Status.CONVERGED for label in labels}
+
+
+TWO_SIDES = {'reactants': ['OH', 'CH4'], 'products': ['H2O', 'CH3']}
+TS_SETTINGS = {'ts_xyz_guess': [GUESS_XYZ], 'ts_label': 'TS7', 'family': 'H_Abstraction'}
+
+
+def build_t3_with_a_reaction_in_both_places(project_directory: str, monkeypatch, reaction: dict | ARCReaction,
+                                            species: list[dict] | None = None, added: dict | None = None,
+                                            **arc_run) -> tuple[T3, list]:
+    """
+    Return a T3 object with a reaction in its qm block that was added to it in Python too, and the list of what ARC is
+    asked for.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        reaction (dict | ARCReaction): The reaction of the qm block.
+        species (list[dict]): The species of the qm block, by default those of the reaction.
+        added (dict): What is given for ARC with the reaction that is added in Python.
+        **arc_run: Arguments of ``replace_arc_class()``.
+    """
+    t3, _, _, asked = build_t3_with_input_species(project_directory, monkeypatch, species=species or INPUT_SPECIES)
+    if arc_run:
+        replace_arc_class(t3, monkeypatch, asked=asked, **arc_run)
+    t3.qm['reactions'] = [reaction]
+    t3.add_reaction(make_reaction(REFINED_RXN, **(added or dict())), reasons='added in Python')
+    return t3, asked
+
+
+def read_reaction_for_arc(project_directory: str) -> dict:
+    """Return the only reaction in the input file of the ARC run of iteration 0."""
+    reaction, = read_yaml_file(os.path.join(project_directory, 'iteration_0', 'ARC', 'input.yml'))['reactions']
+    return reaction
+
+
+@pytest.mark.parametrize('form', ['label', 'label that ARC changes', 'two sides', 'other order', 'object with label',
+                                  'object with two sides'])
+def test_fresh_reaction_in_both_places(minimal_project_directory, monkeypatch, form):
+    """However the qm block gives a reaction that is in the store too, ARC gets it once, as the store has it."""
+    other_labels = {'OH': 'OH(4)', 'CH4': 'CH4(1)', 'H2O': 'H2O(5)', 'CH3': 'CH3(3)'}
+    reaction = {'label': {'label': REFINED_RXN},
+                'label that ARC changes': {'label': 'OH(4) + CH4(1) <=> H2O(5) + CH3(3)'},
+                'two sides': dict(TWO_SIDES),
+                'other order': {'label': 'CH4 + OH <=> CH3 + H2O'},
+                'object with label': ARCReaction(label=REFINED_RXN),
+                'object with two sides': ARCReaction(**TWO_SIDES)}[form]
+    species = [{**entry, 'label': other_labels[entry['label']]} for entry in INPUT_SPECIES] \
+        if form == 'label that ARC changes' else INPUT_SPECIES
+    t3, asked = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch, reaction, species)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert warnings_and_errors(log) == []
+    entry = read_reaction_for_arc(minimal_project_directory)
+    assert [spc['label'] for spc in entry['r_species'] + entry['p_species']] == ASKED_SPECIES
+    if not form.startswith('object'):
+        # ARC gives a reaction object without its species the multiplicity 1, and T3 cannot tell that from a wish.
+        assert entry['multiplicity'] == 2
+
+
+def test_fresh_reaction_in_both_places_keeps_the_multiplicity_of_the_user(minimal_project_directory, monkeypatch):
+    """The multiplicity that the qm block gives is not replaced by the one that follows from the species."""
+    t3, _ = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch,
+                                                    {'label': REFINED_RXN, 'multiplicity': 4})
+    error, _ = _execute(t3, monkeypatch)
+    entry = read_reaction_for_arc(minimal_project_directory)
+    assert error is None and (entry['label'], entry['multiplicity']) == (ASKED_RXN, 4)
+
+
+@pytest.mark.parametrize('in_block, added', [
+    pytest.param(TS_SETTINGS, {}, id='in the qm block'),
+    pytest.param({}, TS_SETTINGS, id='in Python'),
+    pytest.param({'ts_label': 'TS7'}, {**TS_SETTINGS, 'ts_label': 'TS8'}, id='in both')])
+def test_fresh_reaction_in_both_places_keeps_what_is_given(minimal_project_directory, monkeypatch, in_block, added):
+    """What the user gave on the transition state reaches ARC from either place, and the qm block wins."""
+    t3, _ = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch,
+                                                    {'label': REFINED_RXN, **in_block}, added=added)
+    error, _ = _execute(t3, monkeypatch)
+    entry = read_reaction_for_arc(minimal_project_directory)
+    assert error is None and entry['label'] == ASKED_RXN
+    assert {key: entry.get(key) for key in TS_SETTINGS} == TS_SETTINGS and entry['family_source'] == 'input'
+
+
+def test_fresh_reaction_in_both_places_without_a_rate(minimal_project_directory, monkeypatch):
+    """If ARC gets no rate for it, the reaction failed, and the end of the log does not say that ARC did not run it."""
+    success = dict()
+
+    def fail_on_the_reaction(step: str):
+        if step == 'execute':
+            success[read_reaction_for_arc(minimal_project_directory)['label']] = False  # ARC uses the label it got.
+
+    t3, _ = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch, {'label': REFINED_RXN},
+                                                    watch=fail_on_the_reaction, reactions=success, rates=None)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None and get_states(t3)[ASKED_RXN][0] == T3Status.FAILED
+    lines = [line for line in end_block(log) if ASKED_RXN in line]
+    assert len(lines) == 1 and 'before T3 ended' not in lines[0]
