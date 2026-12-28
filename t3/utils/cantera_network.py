@@ -97,6 +97,7 @@ def run_with_second_try(run: Callable[[float], Any],
                         atol: float,
                         point: str,
                         logger: logging.Logger | Logger | None,
+                        stops_t3: bool = True,
                         ) -> tuple[Any, float | None]:
     """
     Make a run, and if a step of the solver ends with an error, or the solver stands still (:func:`check_run_moves`),
@@ -109,6 +110,8 @@ def run_with_second_try(run: Callable[[float], Any],
         atol (float): The absolute tolerance of the first try.
         point (str): The condition with T and P, for the log and the error.
         logger (Logger | None): Gets one warning for a second try, and the error if it fails. ``None``: no lines.
+        stops_t3 (bool, optional): Whether T3 stops if the second try fails. If the caller catches the error and goes
+            on, the log gets a warning that says so in place of the error.
 
     Returns:
         tuple[Any, float | None]: What ``run`` returned, and the tolerance of the second try, ``None`` if there was none.
@@ -138,8 +141,10 @@ def run_with_second_try(run: Callable[[float], Any],
         message = (f'The solver {first} at {point}, with atol = {atol:g} and {"again" if second == first else second} '
                    f'with atol = {second_atol:g}. No results are taken from this run. The error of the solver: '
                    f'{" ".join(str(e).replace("*", " ").split())}')
-        if logger is not None:
+        if logger is not None and stops_t3:
             logger.error(message)  # The error stops T3, so its log has to say why.
+        elif logger is not None:
+            logger.warning(f'T3 goes on without this run. {message}')
         raise SolverStoppedError(message) from e
 
 

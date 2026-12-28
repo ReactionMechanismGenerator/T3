@@ -613,13 +613,18 @@ class CanteraIDT(SimulateAdapter):
         """
         max_idt = self._horizon(max_idt)
         if return_time_history:
+            # An experimental point: if its run fails, this point is refused, and T3 goes on with the next one.
             return self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
-                                         apparatus=apparatus, prepend_initial_state=True)
+                                         apparatus=apparatus, prepend_initial_state=True, stops_t3=False)
         idt, detection = self._detect_point(r, t, p, x, phi, infile, save_fig, energy, max_idt, apparatus)
         report_detection(detection, point=f'reactor {r}, T={t} K, P={p} bar, phi={phi}', max_idt=max_idt)
         return idt
 
-    def _run_with_second_try(self, run: Callable[[float], Any], point: str) -> tuple[Any, float | None]:
+    def _run_with_second_try(self,
+                             run: Callable[[float], Any],
+                             point: str,
+                             stops_t3: bool = True,
+                             ) -> tuple[Any, float | None]:
         """
         Make a run at :attr:`atol`, with one second try if the solver stops with an error or stands still:
         :func:`t3.utils.cantera_network.run_with_second_try`.
@@ -627,11 +632,13 @@ class CanteraIDT(SimulateAdapter):
         Args:
             run (Callable): Makes the whole run at the absolute tolerance that it is given.
             point (str): The condition, for the log and the error.
+            stops_t3 (bool): Whether T3 stops if the second try fails. Else the log has a warning in place of the error.
 
         Returns:
             tuple[Any, float | None]: What ``run`` returned, and the tolerance of the second try, ``None`` if there was none.
         """
-        return run_with_second_try(run, self.atol, point, logger=None if self.is_sa_worker else self.logger or py_logger)
+        return run_with_second_try(run, self.atol, point, stops_t3=stops_t3,
+                                   logger=None if self.is_sa_worker else self.logger or py_logger)
 
     def _integrate_point(self,
                          t: float,
@@ -643,6 +650,7 @@ class CanteraIDT(SimulateAdapter):
                          apparatus: str | None = None,
                          prepend_initial_state: bool = False,
                          point: str | None = None,
+                         stops_t3: bool = True,
                          ) -> ct.SolutionArray:
         """
         Integrate one reactor at fixed (T, P, X) to ``max_idt`` and return the trace. If it is that of a second try
@@ -660,6 +668,7 @@ class CanteraIDT(SimulateAdapter):
             prepend_initial_state (bool): Whether to prepend the exact initial state at ``t = 0``, as
                 versioned extrapolated criteria need for their baseline.
             point (str, optional): The working point, for the log and the error of a second try; T and P when omitted.
+            stops_t3 (bool): Whether T3 stops if the second try fails, see :meth:`_run_with_second_try`.
         """
         max_idt = self._horizon(max_idt)
         if not math.isfinite(max_idt):
@@ -684,7 +693,7 @@ class CanteraIDT(SimulateAdapter):
                 check_run_moves(step_times, reactor.T, reactor.thermo.P)
             return time_history
 
-        time_history, second_try_atol = self._run_with_second_try(run, point or f'T={t} K, P={p} bar')
+        time_history, second_try_atol = self._run_with_second_try(run, point or f'T={t} K, P={p} bar', stops_t3)
         time_history.meta = describe_second_try(second_try_atol)
         return time_history
 
@@ -740,6 +749,7 @@ class CanteraIDT(SimulateAdapter):
                         point: str,
                         max_idt: float,
                         fig_name: str | None = None,
+                        stops_t3: bool = True,
                         ) -> tuple[ct.SolutionArray, float | None, Detection]:
         """
         Make one run of a working point, for :meth:`_detect_point`.
@@ -754,13 +764,14 @@ class CanteraIDT(SimulateAdapter):
             point (str): The working point, for the log and the error of a second try.
             max_idt (float): The end of the run, seconds.
             fig_name (str, optional): The file name of the figure; no figure when omitted.
+            stops_t3 (bool): Whether T3 stops if the second try fails, see :meth:`_run_with_second_try`.
 
         Returns:
             tuple[ct.SolutionArray, float | None, Detection]: The trace, the IDT in seconds (``None`` when refused), and
             the detection. That of an ignition has the part of full reaction, but not in a brute-force SA worker.
         """
         time_history = self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
-                                             apparatus=apparatus, point=point)
+                                             apparatus=apparatus, point=point, stops_t3=stops_t3)
         radical = self._select_idt_radical(time_history)
         idt, detection = detect_idt(time_history=time_history,
                                     radical_label=radical,
@@ -852,7 +863,7 @@ class CanteraIDT(SimulateAdapter):
         for i in range(1, MAX_LONGER_RUNS + 1):
             end = first_end * LONGER_RUN_FACTOR ** i
             try:
-                longer_history, longer_idt, longer = run(end)
+                longer_history, longer_idt, longer = run(end, stops_t3=False)
             except SolverStoppedError:
                 (self.logger or py_logger).info(f'This was a longer run, to {end:g} s, of a point that has an ignition '
                                                 f'time already, so T3 goes on.')
@@ -1809,7 +1820,8 @@ class CanteraIDT(SimulateAdapter):
         P = convert_pressure_to_bar(point.initial_pressure.value, point.initial_pressure.units)
         history, second_try_atol = self._run_with_second_try(
             partial(self._integrate_rcm_volume_history, point, composition, reactive, sample_times),
-            f'T={T} K, P={P} bar, with a volume history{"" if reactive else ", in the run without chemistry"}')
+            f'T={T} K, P={P} bar, with a volume history{"" if reactive else ", in the run without chemistry"}',
+            stops_t3=False)  # The point is refused then, and T3 goes on with the next one.
         history.meta = describe_second_try(second_try_atol)
         return history
 

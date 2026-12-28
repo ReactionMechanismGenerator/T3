@@ -23,7 +23,7 @@ from arc.common import read_yaml_file
 from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from t3.main import T3
 from t3.schema import RMGSpecies, T3Sensitivity
-from t3.simulate import cantera_pfr_t_profile
+from t3.simulate import cantera_pfr, cantera_pfr_t_profile
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.cantera_idt import find_idt_index
 from t3.simulate.factory import simulate_factory
@@ -1581,6 +1581,77 @@ def test_loops_a_run_with_sensitivities_that_never_leaves_its_start():
             cantera_network.check_solver_progress([0.0] * steps, [1000.0] * steps, pressure=1e5, sa_atol=1e-16,
                                                   logger=logger)
         assert logger.error.call_count == stands
+
+
+# ---------------------------------------------------------------------------
+# What stays after a run that failed
+# ---------------------------------------------------------------------------
+
+def test_loops_a_longer_run_that_stops_twice_is_no_error_of_t3(tmp_path):
+    """The point has its time, and the next longer run gives a better one: a warning says that T3 goes on, no error."""
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1300, P=10, max_idt=3e-4)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    with _stopping_networks(1e-23, only={1, 2}):
+        adapter.simulate()
+    assert adapter.reactor_idt_dict[0][0][10][1300] == pytest.approx(7.2396e-4, rel=1e-3)
+    assert _log_lines(t3, 'error', '') == []
+    (line,) = _log_lines(t3, 'warning', SOLVER_TEXT)
+    assert 'T3 goes on' in line
+    _assert_names_the_tries(line, T=1300, P=10)
+
+
+@pytest.mark.parametrize('make_point, stopped, T, P', [
+    (_point, {0, 1}, 1200, 10), (_rcm_history_point, {0, 1}, 1100, 2), (_rcm_history_point, {1, 2}, 1100, 2),
+], ids=['plain', 'volume_history', 'volume_history_without_chemistry'])
+def test_loops_an_experiment_that_stops_twice_is_no_error_of_t3(make_point, stopped, T, P):
+    """This point is refused and the next one is compared: a warning says that T3 goes on, and no error."""
+    adapter = make_experiment_adapter()
+    adapter.logger = mock.MagicMock()
+    with _stopping_networks(1e-23, only=stopped):
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': [make_point(), _point()]})
+    assert [entry['refusal'] is None for entry in result['points']] == [False, True]
+    assert _log_lines(adapter, 'error', '') == []
+    (line,) = _log_lines(adapter, 'warning', SOLVER_TEXT)
+    assert 'T3 goes on' in line
+    _assert_names_the_tries(line, T=T, P=P)
+
+
+@pytest.mark.parametrize('method, way', [('CanteraPFRTProfile', None), ('CanteraPFR', 'chain'),
+                                         ('CanteraPFR', 'lagrangian')])
+def test_loops_a_plug_flow_run_that_fails_keeps_no_results(tmp_path, monkeypatch, method, way):
+    """
+    The solver ends the second of three conditions with an error: there are no results, also not of the first one, nor
+    of the run before, which came to its end.
+    """
+    monkeypatch.setattr(cantera_pfr, 'METHOD', way)
+    _, adapter = _h2_adapter(tmp_path, method, T=[1000, 1050, 1100])
+    adapter.simulate()
+    assert len(adapter.all_data) == len(adapter.distance_data) == len(adapter.conditions) == 3
+    made = list()
+
+    class FailsInTheSecondCondition(REAL_NETWORK):
+        def __init__(self, reactors):
+            super().__init__(reactors)
+            made.append(self)
+
+        def advance(self, *args, **kwargs):
+            if len(made) == 2:
+                raise ct.CanteraError(SOLVER_TEXT)
+            return super().advance(*args, **kwargs)
+
+        def advance_to_steady_state(self, *args, **kwargs):
+            if len(made) == 2:
+                raise ct.CanteraError(SOLVER_TEXT)
+            return super().advance_to_steady_state(*args, **kwargs)
+
+    with mock.patch.object(ct, 'ReactorNet', FailsInTheSecondCondition):
+        with pytest.raises(ct.CanteraError, match=SOLVER_TEXT):
+            adapter.simulate()
+    assert len(made) == 2
+    assert adapter.all_data == [] and adapter.distance_data == []
+    assert adapter.get_sa_coefficients()['time'] == []
+    assert method == 'CanteraPFR' or adapter.temperature_data == []
 
 
 # ---------------------------------------------------------------------------
