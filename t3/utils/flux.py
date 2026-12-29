@@ -12,7 +12,7 @@ import pydot
 
 from arc.molecule.draw import MoleculeDrawer
 
-from t3.utils.cantera_network import check_residence_time, load_model, steady_state_samples
+from t3.utils.cantera_network import check_residence_time, check_run_moves, load_model, steady_state_samples
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.libraries import load_rmg_species_dictionary_file
 
@@ -573,6 +573,7 @@ def run_jsr(gas: ct.Solution,
 
     Raises:
         NoSteadyStateError: If the reactor has no steady state after 100 residence times.
+        SolverStandsStillError: If the solver stands still, see :func:`check_run_moves`.
         ValueError: If one of the times is not a finite number above zero, or 100 times it is not finite. No reactor runs then.
     """
     for tau in times:
@@ -581,8 +582,10 @@ def run_jsr(gas: ct.Solution,
     stoichiometry = get_rxn_stoichiometry(gas)
     for tau in times:
         network, reactor = set_jsr(gas=gas, time=tau, composition=composition, T=T, P=P, V=V, a_tol=a_tol, r_tol=r_tol)
+        step_times = list()
         for _ in steady_state_samples(network=network, phase=gas, residence_time=tau):
-            pass
+            step_times.append(network.time)
+            check_run_moves(step_times, gas.T, gas.P)
         rops = {spc.name: dict() for spc in gas.species()}
         cantera_reaction_rops = gas.net_rates_of_progress
         for spc in gas.species():
