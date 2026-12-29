@@ -59,9 +59,16 @@ KNOWN_IDT_AGREES = 0.01
 HEATING_START = 0.01
 HEATING_END = 0.99
 HEATING_MARGIN = 1.05
-# The highest value of an experiment's target is a peak if a species falls again by this part of its rise. Else it has
-# to come within the margin above after the end of the target's own rise, at HEATING_END of it (find_event_fault).
-PEAK_FALL = 0.1
+# The highest value of an experiment's target is a peak if a species falls again by more than this many times the
+# relative tolerance of the solver, as a part of its rise. At a flat end the noise falls by about three times the
+# tolerance; this was measured for the tolerances of the range below. Outside it, the fall has to be more than the
+# fixed part. A highest value that is no such peak has to come within the margin above after the end of the target's
+# own rise, at HEATING_END of it (find_event_fault).
+PEAK_FALL_OVER_RTOL = 1000
+PEAK_FALL_RTOL_RANGE = (1e-9, 1e-6)
+PEAK_FALL_OUTSIDE_RANGE = 0.1
+# A species that rises by less than this many times the absolute tolerance has no time by its highest value.
+MIN_RISE_OVER_ATOL = 1000
 # An ignition whose run got less hot than this part of the rise at full reaction may be the first of two stages, with
 # the end of the run between them. The point then runs again to this many times the end, and each time further by the
 # same factor, at most this many times. The search ends if the ignition time stays within the last number, or moves to
@@ -2011,7 +2018,8 @@ class CanteraIDT(SimulateAdapter):
                     time_history = self._simulate_rcm_volume_history(point, mapped_composition)
                     reference_history = self._simulate_rcm_volume_history(point, mapped_composition, reactive=False,
                                                                           sample_times=time_history.t)
-                    comparison.update({**reference_history.meta, **time_history.meta})  # A slice of a trace has no meta.
+                    run_meta = time_history.meta  # A slice of a trace has none.
+                    comparison.update({**reference_history.meta, **run_meta})
                     post_compression = time_history.t >= point.volume_history.end_of_compression
                     time_history = time_history[post_compression]
                     reference_temperatures = reference_history.T[post_compression]
@@ -2032,7 +2040,8 @@ class CanteraIDT(SimulateAdapter):
                         apparatus=point.apparatus,
                         return_time_history=True,
                     )
-                    comparison.update(time_history.meta)
+                    run_meta = time_history.meta
+                    comparison.update(run_meta)
                     detection_times = time_history.t
                 trace, _ = self._experimental_target_trace(time_history, target)
                 passed_over, stall_was_steepest = _find_stalls(detection_times, trace)
@@ -2098,9 +2107,11 @@ class CanteraIDT(SimulateAdapter):
                 comparisons.append(comparison)
                 continue
 
-            # With a volume history, all of these are of the trace after the compression.
+            # With a volume history, all of these are of the trace after the compression. The absolute tolerance is that
+            # of the run, which is a tighter one if it was a second try.
             fault = find_event_fault(simulated_idt, detection_times, trace, time_history.T,
-                                     point.ignition_definition.type, target)
+                                     point.ignition_definition.type, target,
+                                     rtol=self.rtol, atol=run_meta.get('second_try_atol', self.atol))
             if fault is not None:
                 reason = ExperimentalIDTRefusalReason.event_apart_from_heating.value
                 comparison['refusal'] = {'reason': reason, 'detail': fault}
@@ -2574,13 +2585,18 @@ def find_event_fault(time: float,
                      temperatures: np.ndarray,
                      criterion_type: str,
                      target: str,
+                     rtol: float,
+                     atol: float,
                      ) -> str | None:
     """
     Say why the time that an experiment's criterion gives on a trace is not one of the ignition, or return ``None``.
 
     - ``max``: the highest value has to be a peak and not a sample of a flat end, where the noise of the solver decides
-      which one is the highest. It is a peak if it comes within :data:`HEATING_MARGIN` of the first time at
-      :data:`HEATING_END` of the target's own rise, or if a species falls after it by :data:`PEAK_FALL` of that rise.
+      which one is the highest. It is accepted if it comes within :data:`HEATING_MARGIN` of the first time at
+      :data:`HEATING_END` of the target's own rise, or if a species falls after it by more than
+      :data:`PEAK_FALL_OVER_RTOL` times ``rtol``, as a part of that rise. For an ``rtol`` outside
+      :data:`PEAK_FALL_RTOL_RANGE`, that part is :data:`PEAK_FALL_OUTSIDE_RANGE`. A species whose whole rise is less
+      than :data:`MIN_RISE_OVER_ATOL` times ``atol`` has no time.
     - each criterion on a species: the event has to lie on the temperature rise (:func:`is_on_temperature_rise`). It is
       the time itself, also for ``1/2 max``, whose peak can come long after the heat. For ``d/dt max extrapolated``,
       whose time is a crossing before the rise, it is the steepest sample.
@@ -2592,12 +2608,20 @@ def find_event_fault(time: float,
         temperatures (np.ndarray): The temperature, one value per time.
         criterion_type (str): The criterion, see :func:`compute_source_defined_idt`.
         target (str): The target of the experiment.
+        rtol (float): The relative tolerance of the solver in the run that made the trace.
+        atol (float): The absolute tolerance of the solver in this run.
     """
     criterion_type, target = getattr(criterion_type, 'value', criterion_type), getattr(target, 'value', target)
     is_species = target not in ('pressure', 'temperature')
     if criterion_type == 'max':
         peak = int(np.argmax(values))
-        falls = is_species and values[peak] - np.min(values[peak:]) >= PEAK_FALL * (values[peak] - values[0])
+        rise = values[peak] - values[0]
+        if is_species and rise < MIN_RISE_OVER_ATOL * atol:
+            return (f'The mole fraction of {target} rises by {rise:.3g} only, less than {MIN_RISE_OVER_ATOL} times the '
+                    f'absolute tolerance of the solver, {atol:g}, so its highest value can be noise of the solver.')
+        lowest_rtol, highest_rtol = PEAK_FALL_RTOL_RANGE
+        part = PEAK_FALL_OVER_RTOL * rtol if lowest_rtol <= rtol <= highest_rtol else PEAK_FALL_OUTSIDE_RANGE
+        falls = is_species and values[peak] - np.min(values[peak:]) > part * rise
         if not falls and time > HEATING_MARGIN * _first_time_at_part_of_rise(times, values, HEATING_END):
             return (f'The highest value of the {target}, at {time:.4g} s, is on a flat end of the run, where the noise '
                     f'of the solver sets its time.')

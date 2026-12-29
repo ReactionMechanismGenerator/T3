@@ -7,11 +7,14 @@ t3 tests test_ignition_heating module
 An ignition time that T3 takes from a species lies on the temperature rise of the same run.
 """
 
+import os
+
 import cantera as ct
 import numpy as np
 import pytest
 from arc.common import read_yaml_file
 
+from t3.common import TEST_DATA_BASE_PATH
 from t3.simulate.cantera_idt import (CanteraIDT, compute_source_defined_idt, find_idt_index,
                                      source_defined_idt_is_resolved)
 from tests.test_simulate.test_experimental_idt import _adapter, _compare, _shock_tube_points
@@ -21,6 +24,10 @@ OWN_REASON = 'steepest rise of the species outside the temperature rise'
 EXPERIMENT_REASON = 'target event apart from the heating'
 THIN_H2_MIX = {'H2(1)': 2e-3 / 3, 'O2(2)': 1e-3 / 3, 'Ar': 0.999}
 THIN_CH4_MIX = {'methane(1)': 1e-3 / 3, 'O2(2)': 2e-3 / 3, 'N2': 0.999}
+H2_AIR_MODEL = os.path.join(TEST_DATA_BASE_PATH, 'models', 'H2_singlet_O2.yaml')
+# Temperatures [K] and pressures [bar] at which OH from hydrogen in air falls by under 10 % after its peak.
+HOT_AIR = ([(float(T), 1.0) for T in (1100, 1150, 1200, 1230, 1260, 1290, 1320, 1400, 1600, 1800)]
+           + [(float(T), 2.5) for T in (1230, 1260, 1290, 1320, 1400, 1600, 1800)] + [(1600.0, 10.0), (1800.0, 10.0)])
 
 # ---------------------------------------------------------------------------
 # Made-up traces of 1 s: the ignition is at 1 ms, from 1200 K to 2700 K, and over in 0.1 ms
@@ -159,9 +166,14 @@ def test_belongs_half_of_the_maximum_is_half_of_the_rise(start, rise):
     assert compute_source_defined_idt(TIMES, 5e-3 * STEP, '1/2 max') == pytest.approx(1e-3, rel=1e-3)
 
 
-def _compare_made_up(tmp_path, monkeypatch, traces, target, criterion):
-    """Compare an experiment with one point for each made-up trace, at 1200 K, 1201 K and so on. Returns the result."""
+def _compare_made_up(tmp_path, monkeypatch, traces, target, criterion, **tolerances):
+    """
+    Compare an experiment with one point for each made-up trace, at 1200 K, 1201 K and so on. ``tolerances`` are the
+    ``rtol`` and ``atol`` of the adapter if they are not its own. Returns the result.
+    """
     adapter = _adapter()
+    for name, tolerance in tolerances.items():
+        setattr(adapter, name, tolerance)
     monkeypatch.setattr(adapter, 'simulate_idt_for_a_point', lambda t, **kwargs: traces[round(t - 1200)][0])
     points = _shock_tube_points(criterion, [(1200.0 + i, 10.0) for i in range(len(traces))])
     for point in points:
@@ -268,6 +280,79 @@ def test_loops_a_species_with_a_real_peak_keeps_its_time_after_a_slow_last_rise(
     radicals = 1e-2 / (1 + np.exp(-(TIMES - 0.95e-3) / 2e-6)) * creep * fall
     (point,) = _compare_made_up(tmp_path, monkeypatch, [_trace(radicals)], 'OH', 'max')['points']
     assert point['refusal'] is None and point['idt_sim'] == pytest.approx(1.07e-3, rel=5e-3)
+
+
+def _late_peak_that_falls_by(part):
+    """
+    OH rises by 0.01, is at 99 % of it at 0.96 ms, creeps up to its peak at 1.07 ms, over 5 % later, and falls after it
+    by this part of the rise.
+    """
+    creep = np.where(TIMES > 1.07e-3, 1.0, 0.99 + 0.01 * _bump(1.07e-3, 5e-5))
+    fall = np.where(TIMES > 1.07e-3, 1 - part * (1 - _bump(1.07e-3, 5e-4)), 1.0)
+    return 1e-2 / (1 + np.exp(-(TIMES - 0.95e-3) / 2e-6)) * creep * fall
+
+
+@pytest.mark.parametrize('rtol, part, is_peak', [
+    (1e-9, 2e-6, True), (1e-9, 5e-7, False), (1e-8, 2e-5, True), (1e-8, 5e-6, False), (1e-6, 2e-3, True),
+    (1e-6, 5e-4, False), (5e-10, 0.2, True), (5e-10, 0.05, False), (1e-5, 0.2, True), (1e-5, 0.05, False)])
+def test_peak_falls_by_more_than_the_noise_of_the_solver(tmp_path, monkeypatch, rtol, part, is_peak):
+    """
+    A fall of twice the limit makes a peak, and one of half the limit does not. The limit is 1000 times the relative
+    tolerance from 1e-9 to 1e-6, and 10 % of the rise at the two tolerances outside this range.
+    """
+    history = _trace(_late_peak_that_falls_by(part))
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [history], 'OH', 'max', rtol=rtol, atol=1e-20)['points']
+    if is_peak:
+        assert point['refusal'] is None and point['idt_sim'] == pytest.approx(1.07e-3, rel=5e-3)
+    else:
+        assert point['idt_sim'] is None
+        assert point['refusal']['reason'] == EXPERIMENT_REASON and 'flat end' in point['refusal']['detail']
+
+
+@pytest.mark.parametrize('atol, second_try, has_time', [(1e-2 / 1100, {}, True), (2e-5, {}, False),
+                                                        (2e-5, {'second_try_atol': 2e-7}, True)],
+                         ids=['1100_times', '500_times', '500_times-second_try'])
+def test_peak_of_a_species_that_rises_above_the_absolute_tolerance(tmp_path, monkeypatch, atol, second_try, has_time):
+    """
+    OH rises by 0.01 and falls by 20 % of it. A rise of under 1000 times the absolute tolerance has no time. If the
+    trace is that of a second try, the tolerance of this try counts, 1/100 of the adapter's.
+    """
+    history, label = _trace(_late_peak_that_falls_by(0.2))
+    history.meta = second_try
+    (point,) = _compare_made_up(tmp_path, monkeypatch, [(history, label)], 'OH', 'max', rtol=1e-8, atol=atol)['points']
+    if has_time:
+        assert point['refusal'] is None and point['idt_sim'] == pytest.approx(1.07e-3, rel=5e-3)
+    else:
+        assert point['idt_sim'] is None and point['refusal']['reason'] == EXPERIMENT_REASON
+        assert 'rises by 0.01 only' in point['refusal']['detail']
+        assert 'absolute tolerance of the solver, 2e-05' in point['refusal']['detail']
+
+
+@pytest.mark.parametrize('model, mix, conditions', [
+    (H2_AIR_MODEL, {'H2(1)': ('[H][H]', 0.2959), 'O2(2)': ('[O][O]', 0.1479), 'N2': ('N#N', 0.5562)}, HOT_AIR),
+    (H2_MODEL, {'H2(1)': ('[H][H]', 0.0067), 'O2(2)': ('[O][O]', 0.0033), 'Ar': ('[Ar]', 0.99)}, [(1200.0, 40.0)]),
+], ids=['air', 'argon'])
+def test_peak_of_oh_in_hot_hydrogen_has_a_time(tmp_path, model, mix, conditions):
+    """
+    T3's own runs. OH has a smooth peak, falls by under 10 % and stays there. The time is that of the peak and not of
+    noise, since a relative tolerance of 1e-9 gives the same one as 1e-8.
+    """
+    times = dict()
+    for rtol in (1e-8, 1e-9):
+        t3 = _make_t3(tmp_path / f'{rtol:g}', model, {label: x for label, (_, x) in mix.items()}, max_idt=1.0)
+        t3.rmg['model'].update({'atol': 1e-20, 'rtol': rtol})
+        for species, (smiles, _) in zip(t3.rmg['species'], mix.values()):
+            species['smiles'] = smiles
+        given = _shock_tube_points('max', conditions)
+        for point in given:
+            point['ignition_definition']['target'] = 'OH'
+            point['composition'] = [{'smiles': smiles, 'mole_fraction': x} for smiles, x in mix.values()]
+        points = _compare(_make_adapter(t3, method='CanteraIDT'), tmp_path, given)['points']
+        refused = {condition: point['refusal'] for condition, point in zip(conditions, points) if point['refusal']}
+        assert refused == {}
+        times[rtol] = [point['idt_sim'] for point in points]
+    assert len(times[1e-8]) == len(conditions)
+    assert times[1e-8] == pytest.approx(times[1e-9], rel=1e-2)
 
 
 @pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_radical_dt'])

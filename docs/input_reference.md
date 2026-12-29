@@ -293,9 +293,14 @@ t3:
     # Missing target species are refused; no ground-state or radical proxy is substituted. A target
     # event that has not resolved by the integration horizon is also refused rather than scored from
     # a truncated trace. So is one that is apart from the heating ('target event apart from the
-    # heating'): 'max' on a flat end of the trace, and an event of a species that is not on the
+    # heating'): 'max' on a flat end of the trace, 'max' of a species whose whole rise is less than
+    # 1000 times the absolute tolerance of the solver, and an event of a species that is not on the
     # temperature rise (see idt_criterion), which is the time itself, or the steepest sample for
-    # 'd/dt max extrapolated'. For each compared point without volume_history, SA/idt_comparison.yaml has
+    # 'd/dt max extrapolated'. A highest value is on a flat end if it comes over 5 % later than the
+    # time at which the target reaches 99 % of its rise, unless it is a peak of a species: one after
+    # which the species falls by more than 1000 times rtol of the RMG model block, as a part of its
+    # rise, e.g., by over 0.001 % at the default of 1e-8. If rtol is not from 1e-9 to 1e-6, a peak
+    # needs a fall by over 10 %. For each compared point without volume_history, SA/idt_comparison.yaml has
     # the highest temperature rise of the run and part_of_full_reaction, its part of the rise at full
     # reaction. Under a half, the point has partial_ignition: true, and t3.log a warning: the ignition
     # could be the first of two stages. Its simulated IDT and the mean error stay. See
