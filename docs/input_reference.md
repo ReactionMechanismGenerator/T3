@@ -153,7 +153,12 @@ t3:
                                                # IDT = ignition delay time
                                                # ESR = extinction strain rate
                                                # SL  = laminar flame speed
-    SA_threshold: 0.01  # optional, default: 0.01
+    SA_threshold: 0.01  # optional, default: 0.01. The smallest size of a coefficient by which T3 takes a parameter.
+                        # For an observable x it holds for the reactions alone, by d ln(x) / d ln(k): T3 ranks the
+                        # species by the coefficients of their enthalpies without a threshold (see top_SA_species).
+                        # For the ignition delay it holds for both, whatever the idt_sa_method: for the reactions by
+                        # d ln(IDT) / d ln(k), and for the species by d ln(IDT) / dH, with H in kJ/mol. So at 0.01
+                        # T3 takes a species if 1 kJ/mol in its enthalpy changes the ignition delay by about 1 %.
     pdep_SA_threshold: 0.001  # optional, used to determine wells and reactions to calculate thermo
                               # and rates for from a PES of a sensitive reaction, default: 0.001
                               # Pass None to skip PES SA.
@@ -197,7 +202,16 @@ t3:
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
                                 # 'forward': Cantera built-in forward SA (one simulation per condition,
-                                #   whose cost grows with the number of reactions and species)
+                                #   whose cost grows with the number of reactions and species).
+                                #   Cantera gives the coefficients of the watched quantity (OH, another
+                                #   radical, or the temperature, by idt_criterion) at the ignition. T3
+                                #   turns them into those of the ignition delay, in the units of
+                                #   'brute_force': it divides them by -d ln(quantity) / d ln(time) there.
+                                #   If the size of this slope is under 0.09, the point has its ignition
+                                #   delay but no coefficients, and t3.log has a warning with the point
+                                #   and the slope. This does not mean that the delay is not sensitive.
+                                #   SA/sa_idt_report.yaml has the slope of each point that ignites, as
+                                #   observable_slope.
                                 # 'adjoint': deprecated alias of 'forward', runs the same method and warns
     idt_sa_end_slope: 0.1  # optional, forward IDT SA only, above 0 and below 1, default: 0.1. T3 knows the
                            # ignition time of each point from the run without SA. The run with SA ends when

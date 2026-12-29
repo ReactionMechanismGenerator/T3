@@ -53,6 +53,11 @@ MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
 # steepest rise of this run may be from it.
 KNOWN_IDT_REACHED = 1e-3
 KNOWN_IDT_AGREES = 0.01
+# The smallest size of d ln(observable) / d ln(time) at the ignition by which T3 divides the sensitivities of a forward
+# run, to get those of the ignition delay. A changed parameter does not only move the trace in time, and the rest of its
+# effect on the observable is divided by the slope too: with a smaller one it could be a large part of the result. The
+# bound is just under 0.095, the smallest slope at which the result was compared with a reference calculation.
+MIN_OBSERVABLE_SLOPE = 0.09
 # The temperature rise of a run, on which an ignition time taken from a species has to lie: it starts and ends where the
 # temperature first reaches these parts of its way from the first value to the highest one, and each of the two times
 # has this factor as a margin (is_on_temperature_rise).
@@ -130,6 +135,9 @@ class Detection:
         independent_of_end (bool | None): If the point has longer runs, whether they show that its time does not depend
             on the end of the run, see :meth:`CanteraIDT._run_longer`. It is not a check that the time is that of an
             ignition. ``None`` if there are none.
+        observable_slope (float | None): For an ignition in a forward run with sensitivities, d ln(observable) /
+            d ln(time) there, see :func:`log_slope`. The observable is the one whose sensitivities were read, which need
+            not be ``watched``. ``None`` for any other run.
     """
     index: int | None
     refusal: Refusal | None
@@ -144,12 +152,22 @@ class Detection:
     max_idt: float | None = None
     runs: tuple[dict, ...] = ()
     independent_of_end: bool | None = None
+    observable_slope: float | None = None
 
     def __post_init__(self):
         """Hold the record's one invariant: an index or a refusal, never both and never neither."""
         if (self.index is None) == (self.refusal is None):
             raise ValueError(f'A Detection carries an index or a refusal, exactly one; got index={self.index!r}, '
                              f'refusal={self.refusal!r}.')
+
+    @property
+    def slope_is_unusable(self) -> bool:
+        """
+        Whether there is an :attr:`observable_slope`, but its size is under :data:`MIN_OBSERVABLE_SLOPE` or it is not a
+        finite number. Its sign does not matter: a falling observable shows a shift in time as a rising one does.
+        """
+        return self.observable_slope is not None \
+            and not MIN_OBSERVABLE_SLOPE <= abs(self.observable_slope) < math.inf  # Also true if it is not a number.
 
 
 @dataclass(frozen=True)
@@ -1423,7 +1441,17 @@ class CanteraIDT(SimulateAdapter):
                                  sa_observable: str | None = None,
                                  ) -> tuple[float | None, dict, dict, Detection]:
         """
-        Run a single IDT simulation with Cantera's built-in forward sensitivity analysis.
+        Run a single IDT simulation with Cantera's built-in forward sensitivity analysis, and turn the sensitivities of
+        the observable at the ignition sample into those of the ignition delay.
+
+        At the ignition a changed parameter p mostly moves the whole trace in time. To first order, then::
+
+            d ln(IDT) / d p = -(d ln(observable) / d p) / (d ln(observable) / d ln(time))
+
+        with both taken at the ignition sample. The division is by the slope of the observable whose sensitivities were
+        read, also where another species located the ignition. The conversion is exact only for a pure shift of the
+        trace in time; T3's tests compare it with the delays of changed models. If the observable hardly changes at the
+        ignition (:attr:`Detection.slope_is_unusable`), nothing is divided and the point gets no coefficient.
 
         Args:
             sa_observable: The species or ``'temperature'`` whose sensitivity is
@@ -1449,10 +1477,12 @@ class CanteraIDT(SimulateAdapter):
 
         Returns:
             (idt, kinetics_sa, thermo_sa, detection) where kinetics_sa and thermo_sa are dicts
-            mapping parameter index to SA coefficient at t=IDT, and detection is the
+            mapping parameter index to the coefficient of the ignition delay, in the units of
+            :func:`compute_idt_sa`: d ln(IDT) / d ln(k), and d ln(IDT) / dH with H in kJ/mol. detection is the
             :class:`Detection` of the point's trace. When any guard of :func:`find_idt_index`
             voids the point, returns ``(None, {}, {}, detection)``: no coefficient is reported,
-            neither a real one nor a zero. The caller skips such a point and reports why.
+            neither a real one nor a zero. With an unusable slope, returns ``(idt, {}, {}, detection)``.
+            The caller gives both kinds of points no entry and reports why.
 
         Raises:
             RuntimeError: If Cantera cannot give a coefficient. Parameters count from 0, the reactions first and
@@ -1469,8 +1499,9 @@ class CanteraIDT(SimulateAdapter):
         watchable = self._watchable_species()
         series = 0 if known is None or watches_temperature else watchable.index(known.watched)
         point = f'reactor {r}, T={t} K, P={p} bar, phi={phi}'
-        run = partial(self._integrate_forward_sa, t, p, x, infile, energy, max_idt, self._forward_observable(sa_observable),
-                      watchable, series, known_idt)
+        observable = self._forward_observable(sa_observable)
+        run = partial(self._integrate_forward_sa, t, p, x, infile, energy, max_idt, observable, watchable, series,
+                      known_idt)
         (time_history, rows, ended), second_try_atol = self._run_with_second_try(run, f'{point}, in the run with sensitivities')
         n_reactions, n_species = time_history.n_reactions, time_history.n_species
 
@@ -1489,7 +1520,10 @@ class CanteraIDT(SimulateAdapter):
 
         idt_idx = detection.index
         idt = float(time_history.t[idt_idx])
-        sa_at_idt = rows.row(idt_idx)
+        values = time_history.T if observable == 'temperature' \
+            else time_history.X[:, time_history.species_index(observable)]
+        slope = log_slope(time_history.t, values, idt_idx)
+        detection = replace(detection, observable_slope=slope)
         if ended:
             (self.logger or py_logger).info(f'Forward IDT SA at {point}: ignition at {idt:.6g} s, the run ended at '
                                             f'{time_history.t[-1]:.6g} s, {len(time_history.t) - 1 - idt_idx} steps after the ignition.')
@@ -1497,7 +1531,11 @@ class CanteraIDT(SimulateAdapter):
             (self.logger or py_logger).warning(
                 f'Forward IDT SA at {point}: the steepest rise is at {idt:.6g} s, over {KNOWN_IDT_AGREES:.0%} from the ignition '
                 f'time of the run without sensitivities, {known_idt:.6g} s. The run went to max_idt = {max_idt:g} s.')
+        if detection.slope_is_unusable:
+            return idt, dict(), dict(), detection
 
+        sa_at_idt = rows.row(idt_idx) / -slope
+        sa_at_idt[n_reactions:] *= 1e6  # Cantera's are per J/kmol, T3's per kJ/mol.
         kinetics_sa: dict[int, float] = dict()
         thermo_sa: dict[int, float] = dict()
         for j in range(n_reactions):
@@ -1637,7 +1675,8 @@ class CanteraIDT(SimulateAdapter):
     def _get_sa_coefficients_forward(self) -> dict | None:
         """
         Run forward (Cantera built-in) IDT sensitivity analysis. A single simulation per
-        condition extracts dln[observable]/dln[k_i] at t=IDT.
+        condition gives the sensitivities of the observable at t=IDT, and :meth:`_simulate_idt_forward_sa`
+        turns them into the coefficients of the ignition delay, in the units of the brute-force path.
 
         A working point where no ignition is detected (``_simulate_idt_forward_sa``
         returns ``None``) is skipped with one info log line: it gets no entry under its
@@ -1645,14 +1684,18 @@ class CanteraIDT(SimulateAdapter):
         brute-force path, where :func:`compute_idt_sa` skips a point whose nominal IDT
         is ``None``. Stopping instead would void SA for every other point of the reactor
         because one point (typically a low temperature) did not ignite within the horizon.
+        An igniting point where the observable changes too slowly to say how the ignition moves
+        (:attr:`Detection.slope_is_unusable`) gets no entry either; one warning per reactor names
+        these points and their slopes.
 
         One observable is held per reactor (under ``max_radical_dt``, the prescan's pick at
-        the median point), so every row of the matrix is the same quantity. A point whose
-        own pick differs still locates its ignition by its own pick: its coefficients are
-        d ln[observable]/d ln p at another species' ignition time. Each such point logs
+        the median point). A point whose own pick differs still locates its ignition by its own
+        pick: its coefficients say how the trace of the held observable moves in time at another
+        species' ignition time. Each such point logs
         one info line, and each reactor with any logs one warning carrying their count.
-        The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and
-        each point's ``idt_species``, and the runs of a point that ran to a later end.
+        The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and what its
+        coefficients are, each point's ``idt_species`` and, if it ignited, its ``observable_slope``,
+        and the runs of a point that ran to a later end.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -1703,10 +1746,13 @@ class CanteraIDT(SimulateAdapter):
                 if self.prescan_second_try_atol is not None:
                     prescan_second_try = {'prescan_second_try_atol': self.prescan_second_try_atol}
             observable = self._forward_observable(sa_observable)
-            reactor_report = {'reactor': r, 'observable': observable, 'igniting': 0, 'mismatched': 0,
-                              **prescan_second_try, 'points': list()}
+            reactor_report = {'reactor': r, 'observable': observable,
+                              'coefficients': f'd ln(IDT) / d p, by conversion from {observable} at the ignition '
+                                              f'sample',
+                              'igniting': 0, 'mismatched': 0, **prescan_second_try, 'points': list()}
             report['reactors'].append(reactor_report)
 
+            without_coefficients = list()
             for T, P, X, phi in points:
                 key_phi = phi if phi is not None else 0
                 nominal = self.detections.get((r, key_phi, P, T))
@@ -1731,20 +1777,30 @@ class CanteraIDT(SimulateAdapter):
                                    f'P={P} bar, phi={phi} ({describe_refusal(detection)}{horizon}); point skipped')
                     continue
                 reactor_report['igniting'] += 1
+                reactor_report['points'][-1]['observable_slope'] = detection.observable_slope
                 if detection.watched is not None and detection.watched != observable:
                     reactor_report['mismatched'] += 1
                     py_logger.info(f'Forward SA, reactor {r}, T={T} K, P={P} bar, phi={phi}: ignition located by '
-                                   f'{detection.watched}; coefficients are for {observable} at that time.')
+                                   f'{detection.watched}; how it moves in time is read from {observable} at that time.')
+                if detection.slope_is_unusable:
+                    without_coefficients.append(f'T={T} K, P={P} bar, phi={phi}: {detection.observable_slope:.3g}')
+                    continue
 
                 for token, sa_data in [('kinetics', kin_sa), ('thermo', thermo_sa)]:
                     sa_node = idt_sa_dict[token]['IDT'][r]
                     sa_node.setdefault(key_phi, {}).setdefault(P, {}).setdefault(T, {})
                     sa_node[key_phi][P][T].update(sa_data)
+            if without_coefficients:
+                py_logger.warning(f"Forward SA, reactor {r}: no coefficients at {len(without_coefficients)} of "
+                                  f"{reactor_report['igniting']} igniting points, so T3 cannot tell what these "
+                                  f"ignition delays are sensitive to. {observable} does not show there how the "
+                                  f"ignition moves: d ln({observable}) / d ln(t) has to be a finite number with a size "
+                                  f"of at least {MIN_OBSERVABLE_SLOPE:g}. It is, at {'; '.join(without_coefficients)}.")
             if reactor_report['mismatched']:
                 py_logger.warning(f"Forward SA, reactor {r}: at {reactor_report['mismatched']} of "
                                   f"{reactor_report['igniting']} igniting points the ignition was located by another "
-                                  f"species than the held observable {observable}; their coefficients are "
-                                  f"d ln[{observable}]/d ln p at that species' ignition time (see the info lines"
+                                  f"species than the held observable {observable}; their coefficients say how "
+                                  f"{observable} moves in time at that species' ignition time (see the info lines"
                                   f"{' and SA/sa_idt_report.yaml' if save_yaml else ''}).")
 
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict,
@@ -2454,6 +2510,23 @@ def _counting_gradient(times: np.ndarray, values: np.ndarray) -> np.ndarray:
     with np.errstate(divide='ignore', invalid='ignore'):
         slopes = np.gradient(values, times)
     return np.where(counting_samples(times), slopes, -np.inf)
+
+
+def log_slope(times: np.ndarray, values: np.ndarray, index: int) -> float:
+    """
+    Return d ln(value) / d ln(time) at a sample. It is taken from the tangent there, by the samples on both sides
+    (:func:`_counting_gradient`): the difference over the step to the next sample is off where the slope changes fast.
+
+    Args:
+        times (np.ndarray): The sample times, at least two.
+        values (np.ndarray): The sampled quantity, one value per time.
+        index (int): The sample.
+
+    Returns:
+        float: The slope. It is not a finite number if the value is zero, or if the solver stood still at the sample.
+    """
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return float(_counting_gradient(times, values)[index] * times[index] / np.float64(values[index]))
 
 
 class SteepestRiseRows:
