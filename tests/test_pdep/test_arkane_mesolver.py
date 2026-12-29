@@ -449,6 +449,17 @@ class TestArkaneMESolverAdapterExpectedReactions(object):
                                          expected_reactions={pair})
         assert succeeded is True, adapter.me_success_result.reasons
 
+    @pytest.mark.parametrize('given', [0, set()], ids=['zero', 'empty_set'])
+    def test_net_reactions_given_value_that_is_falsy_is_kept(self, tmp_path, given):
+        """Only a caller that gives nothing gets the count of the network."""
+        adapter = mesolver_factory(me_solver='Arkane',
+                                   network_path=NETWORK4_1,
+                                   output_directory=str(tmp_path / 'out'),
+                                   method='MSC',
+                                   expected_reactions=given,
+                                   )
+        assert adapter.expected_reactions == given
+
     def test_net_reactions_factory_default_counts_by_the_network(self, tmp_path):
         adapter = mesolver_factory(me_solver='Arkane',
                                    network_path=NETWORK4_1,
