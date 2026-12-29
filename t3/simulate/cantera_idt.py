@@ -58,6 +58,8 @@ KNOWN_IDT_AGREES = 0.01
 # effect on the observable is divided by the slope too: with a smaller one it could be a large part of the result. The
 # bound is just under 0.095, the smallest slope at which the result was compared with a reference calculation.
 MIN_OBSERVABLE_SLOPE = 0.09
+# The slopes on each side of the steepest one that give the time of the steepest rise (find_time_of_steepest_rise).
+SLOPES_BESIDE = 2
 # The temperature rise of a run, on which an ignition time taken from a species has to lie: it starts and ends where the
 # temperature first reaches these parts of its way from the first value to the highest one, and each of the two times
 # has this factor as a margin (is_on_temperature_rise).
@@ -107,7 +109,8 @@ class Detection:
     frequency: once per point on the production path, never per perturbation inside a brute-force SA worker.
 
     Attributes:
-        index (int | None): The ignition sample's index in the trace; ``None`` exactly when ``refusal`` is set.
+        index (int | None): The ignition sample's index in the trace; ``None`` exactly when ``refusal`` is set. The
+            steepest rise begins at this sample, and the ignition time is near it, see :func:`_ignition_time`.
         refusal (Refusal | None): The clause that voided the trace, or ``None`` when it ignited.
         horizon_ended (bool): The trace ended while the mixture was still heating: the steepest temperature
             rise falls in the trace's last samples (the late-index rule applied to T) and the final temperature
@@ -1448,7 +1451,8 @@ class CanteraIDT(SimulateAdapter):
 
             d ln(IDT) / d p = -(d ln(observable) / d p) / (d ln(observable) / d ln(time))
 
-        with both taken at the ignition sample. The division is by the slope of the observable whose sensitivities were
+        with both taken at the ignition sample, though the ignition time itself lies between the samples
+        (:func:`_ignition_time`). The division is by the slope of the observable whose sensitivities were
         read, also where another species located the ignition. The conversion is exact only for a pure shift of the
         trace in time; T3's tests compare it with the delays of changed models. If the observable hardly changes at the
         ignition (:attr:`Detection.slope_is_unusable`), nothing is divided and the point gets no coefficient.
@@ -1519,7 +1523,7 @@ class CanteraIDT(SimulateAdapter):
             return None, dict(), dict(), detection
 
         idt_idx = detection.index
-        idt = float(time_history.t[idt_idx])
+        idt = _ignition_time(time_history, detection)
         values = time_history.T if observable == 'temperature' \
             else time_history.X[:, time_history.species_index(observable)]
         slope = log_slope(time_history.t, values, idt_idx)
@@ -2514,6 +2518,50 @@ def _find_stalls(times: np.ndarray, values: np.ndarray) -> tuple[int, bool]:
     return int(np.count_nonzero(stalled)), bool(np.any(slopes[stalled[:-1]] > steepest))
 
 
+def find_time_of_steepest_rise(times: np.ndarray, values: np.ndarray, index: int) -> float:
+    """
+    Return the time of the steepest rise of ``values``, between the samples too.
+
+    The solver chooses other steps in each run, so the time of the steepest sample moves by up to a step from run to
+    run. A brute-force sensitivity divides such a move by the small change of its parameter, and takes it for an effect.
+    So the time is the vertex of a parabola through the slope of the steepest interval and those of up to
+    :data:`SLOPES_BESIDE` intervals on each side. Each slope belongs to the middle of its interval. A slope at which the
+    solver stood still is left out (:func:`t3.utils.cantera_network.slope_counts`). The time never leaves the range of
+    the middles that are used. With under three slopes, or a parabola without a highest point, it is the middle of the
+    steepest interval.
+
+    Args:
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time.
+        index (int): The sample at the start of the steepest interval, see :func:`_steepest_rise_index`.
+    """
+    first = max(index - SLOPES_BESIDE, 0)
+    used = first + np.flatnonzero(counting_samples(times)[:-1][first:index + SLOPES_BESIDE + 1])
+    middle = float(times[index] + times[index + 1]) / 2
+    if len(used) < 3:
+        return middle
+    middles = (times[used] + times[used + 1]) / 2
+    slopes = (values[used + 1] - values[used]) / (times[used + 1] - times[used])
+    scale = middles[-1] - middles[0]
+    curvature, slope, _ = np.polyfit((middles - middle) / scale, slopes / np.max(np.abs(slopes)), 2)
+    if not curvature < 0:  # Also true if it is not a number.
+        return middle
+    return float(np.clip(middle - slope / (2 * curvature) * scale, middles[0], middles[-1]))
+
+
+def _ignition_time(time_history: ct.SolutionArray, detection: Detection) -> float:
+    """
+    Return the ignition time of a trace, seconds: that of the steepest rise of the quantity that the detection watched.
+
+    Args:
+        time_history (ct.SolutionArray): The trace, with a ``t`` extra column.
+        detection (Detection): The detection of an ignition on this trace.
+    """
+    watched = time_history.T if detection.watched is None \
+        else time_history.X[:, time_history.species_index(detection.watched)]
+    return find_time_of_steepest_rise(time_history.t, watched, detection.index)
+
+
 def _counting_gradient(times: np.ndarray, values: np.ndarray) -> np.ndarray:
     """
     Return ``np.gradient`` of ``values`` over ``times``, and minus infinity at each sample at which the solver stood still.
@@ -2950,7 +2998,7 @@ def detect_idt(time_history: ct.SolutionArray,
                fig_name: str | None = None,
                ) -> tuple[float | None, Detection]:
     """
-    Run the shared detection on a trace, convert its index to a time, and optionally plot the trace.
+    Run the shared detection on a trace, find the time of the steepest rise there, and optionally plot the trace.
 
     The detection itself, with all its guards, is :func:`find_idt_index`.
 
@@ -2974,7 +3022,7 @@ def detect_idt(time_history: ct.SolutionArray,
     if detection.index is None:
         return None, detection
     idt_index = detection.index
-    idt = float(times[idt_index])
+    idt = _ignition_time(time_history, detection)
 
     if criterion == 'max_dTdt':
         if figs_path is not None and fig_name is not None:

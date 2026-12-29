@@ -60,8 +60,8 @@ def _counted_networks():
 
 @pytest.mark.parametrize('model, mix, T, end, method, first, part, expected', [
     (HEPTANE_MODEL, HEPTANE_MIX, 800, 1.6e-3, 'CanteraIDT', 9.669e-4, 0.077, 2.2832e-3),
-    (CH4_MODEL, CH4_MIX, 1300, 3e-4, 'CanteraIDT', 1.2745e-4, 0.022, 7.2396e-4),
-    (CH4_MODEL, CH4_MIX, 1300, 3e-4, 'CanteraRCM', 1.2577e-4, 0.019, 9.2507e-4),
+    (CH4_MODEL, CH4_MIX, 1300, 3e-4, 'CanteraIDT', 1.27595e-4, 0.022, 7.2396e-4),
+    (CH4_MODEL, CH4_MIX, 1300, 3e-4, 'CanteraRCM', 1.26654e-4, 0.019, 9.2507e-4),
 ], ids=['heptane', 'methane_constant_volume', 'methane_constant_pressure'])
 def test_first_stage_is_not_given_as_the_ignition(tmp_path, model, mix, T, end, method, first, part, expected):
     """
@@ -90,7 +90,7 @@ def test_first_stage_question_at_a_thin_mixture_that_ignited(tmp_path):
     """
     with _counted_networks() as made:
         t3, adapter, idt = _simulate(tmp_path, CH4_MODEL, THIN_MIX, 2200, 1, 2e-3)
-    assert idt == pytest.approx(4.60e-4, rel=5e-3)
+    assert idt == pytest.approx(4.622e-4, rel=5e-3)
     assert [network.time >= 0.02 for network in made] == [False, True]
     (detection,) = adapter.detections.values()
     assert detection.independent_of_end is True and detection.max_idt is None and len(detection.runs) == 2
@@ -101,7 +101,8 @@ def test_first_stage_question_at_a_thin_mixture_that_ignited(tmp_path):
     (warning,) = _log_lines(t3, 'warning', '')
     assert '0 moved, 1 stayed' in warning
     trace = adapter._integrate_point(t=2200, p=1, x=THIN_MIX, infile=adapter.paths['cantera annotated'], max_idt=2e-3)
-    assert trace.t[detection.index] == idt
+    # In the steepest interval, which begins at this sample, or in the one before or after it.
+    assert trace.t[detection.index - 1] < idt < trace.t[detection.index + 2]
     assert trace.X[detection.index, trace.species_index('methane(1)')] < 0.02 * THIN_MIX['methane(1)']
 
 
@@ -269,7 +270,7 @@ def test_first_stage_equilibrium_that_is_not_known(tmp_path, stand_in):
     """Cantera does not find the equilibrium, or it is as cold as the start: the time of the first run, no record."""
     with _counted_networks() as made, mock.patch.object(ct.Solution, 'equilibrate', **stand_in):
         t3, adapter, idt = _simulate(tmp_path, CH4_MODEL, CH4_MIX, 1300, 10, 3e-4)
-    assert idt == pytest.approx(1.2745e-4, rel=1e-3)
+    assert idt == pytest.approx(1.27595e-4, rel=1e-3)
     assert len(made) == 1
     assert _partial_ignitions(adapter) is None
     assert _log_lines(t3, 'warning', '') == []
