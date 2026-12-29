@@ -713,7 +713,9 @@ together for reference purposes.</p>
 <span class="w">                             </span><span class="c1"># default: None</span>
 <span class="w">    </span><span class="nt">max_rmg_iterations</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">null</span><span class="w">  </span><span class="c1"># optional, maximum number of internal RMG iterations, default: None</span>
 <span class="w">    </span><span class="nt">library_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">T3lib</span><span class="w">  </span><span class="c1"># optional, name of the RMG libraries T3 creates and saves as output,</span>
-<span class="w">                         </span><span class="c1"># default: 'T3lib'</span>
+<span class="w">                         </span><span class="c1"># default: 'T3lib'. If ARC computes the thermo of a species twice, the first</span>
+<span class="w">                         </span><span class="c1"># value stays there, unless ARC marked it as not reliable and the later value</span>
+<span class="w">                         </span><span class="c1"># has no mark: then the later one takes its place.</span>
 <span class="w">    </span><span class="nt">shared_library_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">T3_shared</span><span class="w">  </span><span class="c1"># optional, name of RMG libraries (kinetics and thermo) created</span>
 <span class="w">                                    </span><span class="c1"># inside the respective RMG database paths that several T3</span>
 <span class="w">                                    </span><span class="c1"># concurrent projects may share, default: None. A thermo entry</span>

@@ -1416,6 +1416,16 @@ for all important radicals of a fuel molecule in advance (before RMG generates a
 <p>This pre-QM computation is called the "iteration 0" of T3 and is achieved by specifying <code>species</code>
 and/or <code>reactions</code> in the QM section of the input. The corresponding computations will be executed,
 and the computed thermo-kinetic parameters will be used by RMG in all consecutive T3 iterations.</p>
+<p>T3 computes an entry under a name of its own, e.g., <code>npropyl</code> becomes <code>s0_npropyl</code>; the log gives this name
+for each entry, and it is the one in ARC's folders and in the libraries.
+All reactants and products of a reaction must also be listed under <code>species</code>.
+Entries that differ only in cis and trans, or in another stereochemistry, are one species for T3, as they are
+for RMG, and only the first of them is computed.
+An entry that is added to the QM section after the project has begun is not computed; T3 names such a species
+in a warning.
+A species that takes part in a reaction of a later iteration is computed again there.
+A species with <code>compute_thermo: false</code>, <code>include_in_thermo_lib: false</code> or <code>e0_only: true</code> gets no thermo into T3's
+libraries, and counts as converged when ARC has computed it.</p>
 <p>See the <a href="../examples/#pre-qm-iteration-0">pre-QM example</a> for a working input file.</p>
 <h2 id="the-rmg-core-tolerances">The RMG core tolerances<a class="headerlink" href="#the-rmg-core-tolerances" title="Permanent link">&para;</a></h2>
 <p>RMG uses the <code>toleranceMoveToCore</code> argument to control the size of the generated model

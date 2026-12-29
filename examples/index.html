@@ -1137,7 +1137,8 @@ pressures, and concentrations.</p>
 <p><strong>Features demonstrated:</strong></p>
 <ul>
 <li>QM <code>species</code> block with radicals to compute upfront (n-propyl, i-propyl, propylperoxyl)</li>
-<li><code>seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']</code> on the fuel to auto-generate radical derivatives</li>
+<li><code>seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']</code> on the fuel to add its radical derivatives to
+  the RMG input (iteration 0 computes only the species of the QM block, not these derivatives)</li>
 <li>Pre-computed thermo available to RMG from iteration 1 onward</li>
 <li>CBS-QB3 composite method for iteration 0 species</li>
 </ul>
