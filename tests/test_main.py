@@ -1022,6 +1022,33 @@ def test_refined_thermo_left_out_without_a_known_cause(tmp_path):
     assert_other_species_is_refined(t3)
 
 
+# What T3 says if ARC's output has a thermo of null for a species that converged, and no cause.
+NO_THERMO_NO_CAUSE = "ARC computed no thermo, cause unknown: ARC's log may name it"
+
+
+def test_no_thermo_is_told_to_the_user(tmp_path):
+    """Test that T3 says that ARC computed no thermo if ARC's output shows it, in the warning and in the stored cause"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, converged=True, thermo=None),
+                                             arc_thermo_record(OTHER, converged=True, thermo={'h298_kj_mol': 1.0})],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_left_out(t3, f'({NO_THERMO_NO_CAUSE})')
+    assert t3.species[0].status_cause == NO_THERMO_NO_CAUSE
+    assert_other_species_is_refined(t3)
+
+
+def test_no_thermo_is_told_after_a_mark(tmp_path):
+    """Test that a mark on the thermo stands before the fact that there is none"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, converged=True, thermo=None, **MISMATCH),
+                                             arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    cause = f'the energy and the atom energies are of two methods: gfn2 and cbs-qb3; {NO_THERMO_NO_CAUSE}'
+    assert_left_out(t3, f'({cause})')
+    assert t3.species[0].status_cause == cause
+    assert_other_species_is_refined(t3)
+
+
 def test_refined_thermo_without_a_library_file(tmp_path):
     """Test an ARC run that left every species out and wrote no thermo library"""
     t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER, **UNVERIFIED)],
@@ -4134,6 +4161,17 @@ def test_arc_verdict_species_without_thermo_is_settled(minimal_project_directory
                               f'cause: ARC computed no thermo: {NO_THERMO})']
 
 
+def test_no_thermo_is_not_said_of_a_species_that_failed(minimal_project_directory):
+    """ARC has no thermo for a species whose jobs failed either. The cause is that of the jobs alone."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    t3.species = {0: make_ho2(T3Status.PENDING)}
+    write_arc_run(t3, species={'s0_HO2': False}, errors={'s0_HO2': 'SCF failed'})
+    save_yaml_file(path=os.path.join(t3.paths['ARC'], 'output', 'output.yml'),
+                   content={'species': [arc_thermo_record('s0_HO2', converged=False, thermo=None)]})
+    t3.process_arc_run()
+    assert get_states(t3) == {'s0_HO2': (T3Status.FAILED, 'ARC errors: SCF failed')}
+
+
 @pytest.mark.parametrize('failed_from_the_start', [False, True])
 def test_arc_verdict_failed_species_ends_the_loop(minimal_project_directory, monkeypatch, failed_from_the_start):
     """A failed species starts no ARC run without species, and no further RMG run."""
@@ -4916,6 +4954,28 @@ def test_restart_of_an_older_t3_project_whose_only_species_has_no_thermo(minimal
     assert (rmg_runs, asked) == ([(2, False)], [])
     assert get_states(t3) == {'s0_HO2': (T3Status.SKIPPED, f'ARC computed no thermo: {NO_THERMO}')}
     assert 'could not be taken again' not in log
+
+
+def test_no_thermo_of_any_species_is_no_lost_library(minimal_project_directory, monkeypatch):
+    """ARC has no thermo for any species and names no cause. That it wrote no library fits this: none was lost."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    share_libraries(t3)
+    t3.species = {0: make_ho2(T3Status.PENDING),
+                  1: T3Species(label='H2O2', key=1, qm_label='s1_H2O2', smiles='OO', thermo_method='GAV',
+                               reasons=['(i 1) All core species'], t3_status=T3Status.PENDING)}
+    labels = ['s0_HO2', 's1_H2O2']
+    store_as_an_older_t3(t3, marker=VERSION_2_MARKER, species={label: True for label in labels},
+                         thermo_failures={label: NO_THERMO for label in labels})
+    save_yaml_file(path=os.path.join(t3.paths['ARC'], 'output', 'output.yml'),
+                   content={'species': [arc_thermo_record(label, converged=True, thermo=None) for label in labels]})
+    assert not os.path.exists(t3.paths['ARC thermo lib'])
+
+    t3, rmg_runs, asked = reopen_project(minimal_project_directory)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert 'could not be taken again' not in log
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert get_states(t3) == {label: (T3Status.SKIPPED, NO_THERMO_NO_CAUSE) for label in labels}
 
 
 def test_restart_twice_over_a_marker_of_an_older_t3(minimal_project_directory):
@@ -5824,17 +5884,21 @@ def run_arc_up_to_its_constructor(t3: T3, monkeypatch, **run_arc_kwargs) -> dict
     return got
 
 
-def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory, monkeypatch):
-    """Each species of ARC's restart file reaches ARC as ARC alone reads it, and a reaction is not changed."""
+@pytest.mark.parametrize('source', ['ARC restart', 'ARC input'])
+def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory, monkeypatch, source):
+    """
+    Each species of the file that ARC goes on from reaches ARC as ARC alone reads it, and a reaction is not changed.
+    This is ARC's restart file, or ARC's input file if there is no restart file yet.
+    """
     t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
     os.makedirs(t3.paths['ARC'])
     reaction = {'label': 'CH4 + H <=> CH3 + H2', 'ts_label': 'TS0', 'family': 'H_Abstraction',
                 'family_source': 'determined', 'family_candidates': ['H_Abstraction'], 'n_family_candidates': 1,
                 'family_tie': None}
     species = [spc.as_dict() for spc in make_species_of_a_stopped_arc_run()]
-    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'T3', 'species': species, 'reactions': [reaction]})
-    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])
-    alone = [ARCSpecies(species_dict=entry).as_dict() for entry in read_yaml_file(t3.paths['ARC restart'])['species']]
+    save_yaml_file(path=t3.paths[source], content={'project': 'T3', 'species': species, 'reactions': [reaction]})
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths[source])
+    alone = [ARCSpecies(species_dict=entry).as_dict() for entry in read_yaml_file(t3.paths[source])['species']]
     assert all(entry['final_xyz'] for entry in alone) and alone[0]['e_elect'] == -2.0e5
     assert alone[1]['rotors_dict'][0]['success'] and alone[1]['conformer_energies'] == [0.0, 0.4]
     assert alone[2]['chosen_ts'] == 0 and alone[2]['ts_adapter_failures']
