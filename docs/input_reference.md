@@ -196,6 +196,8 @@ t3:
                               #   if OH is absent from the mechanism)
                               # 'max_dTdt': time of max dT/dt
                               # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt
+                              # The time lies between the samples of the solver too: T3 takes the highest
+                              # point of a parabola through the slopes around the steepest one.
                               # An IDT by a species must lie on the temperature rise of its trace, from
                               # 1 % to 99 % of it, with a margin of 5 % on the times. Else the point is
                               # refused: e.g. in 99.9 % argon OH rises early, with the hydrogen still there.

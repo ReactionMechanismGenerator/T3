@@ -1017,14 +1017,16 @@ def _run_forward_with_a_stall(tmp_path, stall_in=None, after=None):
 def test_stall_after_the_steepest_rise_does_not_end_the_forward_run(tmp_path):
     """
     The solver stands still one sample after the steepest rise, where OH still rises: over that step it does not rise at all, but
-    the slope does not count, so the run goes on to the step at which it ends without the stall.
+    the slope does not count, so the run goes on to the step at which it ends without the stall. The time comes from the
+    other slopes around the steepest one, so it is not bit for bit the same.
     """
     _, (idt, kinetics, thermo, plain), plain_run, _ = _run_forward_with_a_stall(tmp_path / 'plain')
     assert plain_run.steps > plain.index + 3 and plain_run.time < 0.1
     _, stalled, run, _ = _run_forward_with_a_stall(tmp_path / 'stalled', stall_in=1, after=plain.index + 2)
     assert run.stall_after is None  # It did stand still.
     assert (run.steps, run.time) == (plain_run.steps, plain_run.time)
-    assert stalled[:3] == (idt, kinetics, thermo) and stalled[3].index == plain.index
+    assert stalled[1:3] == (kinetics, thermo) and stalled[3].index == plain.index
+    assert stalled[0] == pytest.approx(idt, rel=1.5e-4)
 
 
 @pytest.mark.parametrize('stall_in, passed_over', [(0, (2, 0)), (1, (0, 2))])
