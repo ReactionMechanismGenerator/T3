@@ -11,6 +11,7 @@ from t3.logger import Logger
 from t3.pdep.me_success import check_arkane_me_success
 from t3.pdep.mesolver.adapter import MESolverAdapter
 from t3.pdep.mesolver.factory import register_mesolver_adapter
+from t3.pdep.parser import parse_pdep_network_file
 from t3.runners.rmg_runner import run_arkane_job
 from t3.utils.writer import METHOD_MAP, write_arkane_network_input_file
 
@@ -45,20 +46,20 @@ class ArkaneMESolverAdapter(MESolverAdapter):
                                                  count (int) or a set of
                                                  ``(reactants, products)`` label-tuple pairs
                                                  that must all be present. When ``None`` (the
-                                                 default), completeness of the output is NOT
-                                                 verified: a truncated ``output.py`` whose
-                                                 entries are all finite is still accepted.
-                                                 Deriving this automatically from the network
-                                                 topology is deferred future work (the number
-                                                 of net reactions in a P-dep network is not
-                                                 trivially the number of path reactions).
+                                                 default), the exact count that the network
+                                                 implies is used, see ``PDepNetwork``'s
+                                                 ``expected_net_reaction_count()``. An
+                                                 ``output.py`` that stops after a whole entry
+                                                 then fails the solve.
         timeout (float, optional): The wall-clock deadline, in seconds, forwarded to
                                    ``run_arkane_job``. ``None`` (the default) means no deadline.
 
     Raises:
-        ValueError: If ``method`` is not a key of ``t3.utils.writer.METHOD_MAP``.
+        ValueError: If ``method`` is not a key of ``t3.utils.writer.METHOD_MAP``, or if
+                    ``expected_reactions`` is not given and the network cannot be parsed for it.
 
     Attributes:
+        expected_reactions (int | set): As given, or else the count that the network implies.
         isomer_labels (tuple): The isomer labels of the network, as scraped from the RMG
                                network file while writing the Arkane input file.
         me_success_result (MESuccessResult): The outcome of the most recent ``solve()`` call.
@@ -102,8 +103,12 @@ class ArkaneMESolverAdapter(MESolverAdapter):
         ``input.py``; see the class docstring for the resulting requirement that
         ``output_directory`` be unique per adapter instance.
 
+        If the caller gave no ``expected_reactions``, the count of net reactions is taken here, from
+        the input file just written, since that is the file that Arkane reads.
+
         Raises:
-            ValueError: If ``self.method`` is not a key of ``t3.utils.writer.METHOD_MAP``.
+            ValueError: If ``self.method`` is not a key of ``t3.utils.writer.METHOD_MAP``, or if
+                        ``expected_reactions`` is not given and the network cannot be parsed for it.
         """
         if self.method not in METHOD_MAP:
             raise ValueError(f"The 'method' argument must be one of {list(METHOD_MAP.keys())}, "
@@ -117,6 +122,8 @@ class ArkaneMESolverAdapter(MESolverAdapter):
                                                         sensitivity=False,
                                                         )
         self.isomer_labels = write_result.isomer_labels
+        if self.expected_reactions is None:
+            self.expected_reactions = parse_pdep_network_file(path=input_file_path).expected_net_reaction_count()
 
     def solve(self):
         """
@@ -127,9 +134,9 @@ class ArkaneMESolverAdapter(MESolverAdapter):
         rejected chemically-significant-eigenvalues solve). Bare completion of the subprocess is
         therefore not evidence of success: the actual criterion is
         ``t3.pdep.me_success.check_arkane_me_success``, which parses ``output.py`` and requires
-        every kinetics parameter to be finite. Stderr text fails a solve only if it holds a Python
-        traceback or conda's report that the command failed; other text beside a good solve is logged
-        whole, as a warning.
+        every kinetics parameter to be finite and the entries to meet ``self.expected_reactions``.
+        Stderr text fails a solve only if it holds a Python traceback or conda's report that the command
+        failed; other text beside a good solve is logged whole, as a warning.
 
         Returns:
             bool: Whether the ME solve genuinely succeeded.
