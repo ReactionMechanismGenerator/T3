@@ -669,31 +669,39 @@ class T3:
 
         If ``max_T3_walltime`` runs out in the P-dep SA, the time limit is logged and no further RMG
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
-        If RMG was stopped before it wrote its model, that error is logged, and raised at the end.
+        If RMG was stopped before it wrote its model, that error is logged, and raised at the end. So is any other
+        error that ends the iterations, and its traceback is logged too.
         The species and reaction summaries, those of the IDT points that were refused or ran to a later end, and what
         was not refined, are logged in each of these cases.
 
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
+            Exception: Any other error that ended the iterations.
         """
-        rmg_stop_error = None
+        stop_error = None
         try:
-            self._execute_iterations()
-        except T3WalltimeExceeded:
-            self.logger.log_max_time_reached(max_time=self.t3['options']['max_T3_walltime'])
-        except RMGStoppedWithoutModelError as e:
-            self.logger.error(str(e))
-            rmg_stop_error = e
+            try:
+                self._execute_iterations()
+            except T3WalltimeExceeded:
+                self.logger.log_max_time_reached(max_time=self.t3['options']['max_T3_walltime'])
+            except RMGStoppedWithoutModelError as e:
+                stop_error = e
+                self.logger.error(str(e))
+            except Exception as e:
+                stop_error = e
+                self.logger.error(f'T3 stops on an error. {type(e).__name__}: {e}\n{traceback.format_exc()}')
 
-        self.logger.log_species_summary(species_dict=self.species)
-        self.logger.log_reactions_summary(reactions_dict=self.reactions)
-        self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
-        self.logger.log_idt_partial_ignitions_summary(summaries=self.idt_partial_ignition_summaries)
-        self.logger.log_refinement_outcome(species_dict=self.species, reactions_dict=self.reactions)
-        self.logger.log_footer()
-        delete_root_rmg_log(project_directory=self.project_directory)
-        if rmg_stop_error is not None:
-            raise rmg_stop_error
+            self.logger.log_species_summary(species_dict=self.species)
+            self.logger.log_reactions_summary(reactions_dict=self.reactions)
+            self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
+            self.logger.log_idt_partial_ignitions_summary(summaries=self.idt_partial_ignition_summaries)
+            self.logger.log_refinement_outcome(species_dict=self.species, reactions_dict=self.reactions)
+            self.logger.log_footer()
+            delete_root_rmg_log(project_directory=self.project_directory)
+        finally:
+            # Also if the log or a summary fails after the error: the first error is the one to raise.
+            if stop_error is not None:
+                raise stop_error
 
     def _execute_iterations(self):
         """

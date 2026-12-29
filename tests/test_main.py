@@ -2704,6 +2704,62 @@ def test_a_stop_without_a_model_in_the_final_rmg_run_ends_t3(minimal_project_dir
     assert error.rmg_folder.endswith(os.path.join('iteration_2', 'RMG'))
 
 
+def _build_t3_whose_rmg_step_raises(project_directory: str, error: Exception) -> T3:
+    """Return a T3 object with one pending species, whose RMG step raises the error."""
+    t3, _ = build_t3_for_loop(project_directory)
+    t3.species = {0: make_ho2(T3Status.PENDING)}
+
+    def raise_in_the_rmg_step(restart_rmg):
+        raise error
+
+    t3.run_rmg = raise_in_the_rmg_step
+    return t3
+
+
+@pytest.mark.parametrize('error', [ValueError('the first line\nthe second line'), ct.CanteraError('of the solver'),
+                                   KeyError('a key')], ids=lambda error: type(error).__name__)
+def test_ended_by_an_error_that_the_log_names(minimal_project_directory, monkeypatch, error):
+    """An error of an iteration is in the log with its traceback, before the end block and the footer. T3 raises it."""
+    t3 = _build_t3_whose_rmg_step_raises(minimal_project_directory, error)
+    raised, log = _execute(t3, monkeypatch)
+    assert raised is error
+    parts = [f'\nERROR: T3 stops on an error. {type(error).__name__}: {error}\n', 'Traceback (most recent call last):',
+             'in raise_in_the_rmg_step', 'Not refined (1);', 'T3 execution terminated on']
+    assert [part for part in parts if part not in log] == []
+    places = [log.index(part) for part in parts]
+    assert places == sorted(places)
+    assert log.count('ERROR: ') == 1
+
+
+def test_ended_by_an_error_before_a_summary_fails(minimal_project_directory, monkeypatch):
+    """If a summary fails after an error of an iteration, T3 raises the first error, with the second as its context."""
+    first, second = ValueError('the first'), RuntimeError('of the summary')
+    t3 = _build_t3_whose_rmg_step_raises(minimal_project_directory, first)
+    monkeypatch.setattr(t3.logger, 'log_species_summary', mock.Mock(side_effect=second))
+    raised, log = _execute(t3, monkeypatch)
+    assert raised is first
+    assert '\nERROR: T3 stops on an error. ValueError: the first\n' in log
+    assert raised.__context__ is second
+
+
+def test_ended_by_an_error_that_cannot_be_logged(minimal_project_directory, monkeypatch):
+    """If the log cannot be written, T3 still raises the error of the iteration."""
+    first = ValueError('the first')
+    t3 = _build_t3_whose_rmg_step_raises(minimal_project_directory, first)
+    monkeypatch.setattr(t3.logger, 'error', mock.Mock(side_effect=OSError('no space left on device')))
+    raised, _ = _execute(t3, monkeypatch)
+    assert raised is first
+
+
+def test_ended_by_an_error_of_a_summary_alone(minimal_project_directory, monkeypatch):
+    """If no error came before, T3 raises the error of the summary."""
+    t3, _ = build_t3_for_loop(minimal_project_directory)
+    error = RuntimeError('of the summary')
+    monkeypatch.setattr(t3.logger, 'log_species_summary', mock.Mock(side_effect=error))
+    raised, _ = _execute(t3, monkeypatch)
+    assert raised is error
+
+
 def _build_t3_with_rmg_folders(project_directory: str,
                                folders: dict[int, tuple[str | None, bool]],
                                ) -> tuple[T3, list]:
