@@ -19,6 +19,13 @@ import os
 import pytest
 
 from t3.pdep.explorer.factory import _registered_explorer_adapters
+from tests.test_pdep.test_me_success import (CONDA_RUN_FAILURE,
+                                             CONDA_RUN_FAILURE_REASON,
+                                             QUOTED_TRACEBACK_LINES,
+                                             TOOL_STDERR_LINES,
+                                             TRACEBACK_LINES,
+                                             UNDECODABLE_STDERR,
+                                             RecordingLogger)
 
 # A minimal RMG P-dep network fixture, structurally identical to
 # ``tests/test_pdep/test_explorer_input_file.py::SOURCE_NO_KINETICS`` (same bath gas/species/
@@ -1411,7 +1418,7 @@ class TestArkaneExplorerAdapterFailureSignals:
                   for reason in adapter.reasons), adapter.reasons
 
     def test_real_stderr_content_fails(self, tmp_path, monkeypatch):
-        """Failure signal 2 of 4: real (non-ignorable) stderr content alone must fail the run,
+        """Failure signal 2 of 4: a Python traceback on stderr alone must fail the run,
         even with an otherwise-complete, valid artifact set and a zero exit status."""
         adapter = _build_adapter(tmp_path, monkeypatch)
         monkeypatch.setattr(
@@ -1486,6 +1493,103 @@ class TestArkaneExplorerAdapterFailureSignals:
         assert any('stderr.log' in reason for reason in adapter.reasons)
         assert os.path.isfile(os.path.join(output_directory, 'stderr.log')), \
             'Rule 0 refuses; it must not delete the operator\'s file on the way out.'
+
+
+class TestArkaneExplorerAdapterStderr:
+    """A Python traceback and conda's report of a failed command fail an exploration; other text is told to the user."""
+
+    @staticmethod
+    def _explore(tmp_path, monkeypatch, stderr_lines, output_files=None, arkane_log_lines=None):
+        """Explore with a fake run that exits with 0; return the verdict, the adapter and its logger."""
+        logger = RecordingLogger()
+        adapter = _build_adapter(tmp_path, monkeypatch, logger=logger)
+        monkeypatch.setattr(
+            't3.pdep.explorer.arkane.run_arkane_job',
+            _make_fake_run_arkane_job(
+                success=True,
+                output_files={'output.py': VALID_OUTPUT_PY} if output_files is None else output_files,
+                final_files={'network0_full.py': VALID_NETWORK_PY},
+                arkane_log_lines=arkane_log_lines,
+                stderr_lines=stderr_lines,
+            ))
+        succeeded = adapter.explore()
+        return succeeded, adapter, logger
+
+    @pytest.mark.parametrize('stderr_lines',
+                             [TOOL_STDERR_LINES, QUOTED_TRACEBACK_LINES, ['NetworkError: boom']],
+                             ids=['tools', 'quoted_traceback', 'error_line'])
+    def test_stderr_text_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch, stderr_lines):
+        """The run is good, and one warning holds the folder of the run and the whole text."""
+        succeeded, adapter, logger = self._explore(tmp_path, monkeypatch, stderr_lines)
+        assert succeeded is True, adapter.reasons
+        assert adapter.reasons == tuple()
+        assert len(logger.warnings) == 1, logger.warnings
+        assert '\n'.join(stderr_lines) in logger.warnings[0]
+        assert adapter.output_directory in logger.warnings[0]
+
+    def test_stderr_traceback_fails_a_run_with_all_its_files(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._explore(tmp_path, monkeypatch, TOOL_STDERR_LINES + TRACEBACK_LINES)
+        assert succeeded is False
+        assert len(adapter.reasons) == 1, adapter.reasons
+        assert TRACEBACK_LINES[-1] in adapter.reasons[0]
+        assert logger.warnings == list()
+
+    def test_stderr_line_that_is_ignored_gives_no_warning(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._explore(tmp_path, monkeypatch, TOOL_STDERR_LINES[:1])
+        assert succeeded is True, adapter.reasons
+        assert logger.warnings == list()
+
+    def test_stderr_text_joins_the_reasons_of_another_failure(self, tmp_path, monkeypatch):
+        """An error line in arkane.log fails the run; the text is a second reason and no warning."""
+        succeeded, adapter, logger = self._explore(
+            tmp_path, monkeypatch, TOOL_STDERR_LINES,
+            arkane_log_lines=['Error: Negative rate coefficient generated; rejecting result.'])
+        assert succeeded is False
+        assert len(adapter.reasons) == 2, adapter.reasons
+        assert any('Negative rate coefficient' in reason for reason in adapter.reasons), adapter.reasons
+        assert any('PackageNotInstalledError' in reason for reason in adapter.reasons), adapter.reasons
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [None, TOOL_STDERR_LINES], ids=['empty', 'tools'])
+    @pytest.mark.parametrize('output_files', [{}, {'output.py': 'pdepreaction(reactants=['}],
+                             ids=['no_output', 'broken_output'])
+    def test_stderr_text_does_not_excuse_a_missing_or_unreadable_output(self, tmp_path, monkeypatch,
+                                                                       output_files, stderr_lines):
+        succeeded, _, logger = self._explore(tmp_path, monkeypatch, stderr_lines, output_files=output_files)
+        assert succeeded is False
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [[CONDA_RUN_FAILURE], TOOL_STDERR_LINES + [CONDA_RUN_FAILURE]],
+                             ids=['alone', 'after_tools'])
+    def test_died_run_reported_by_conda_fails_a_run_with_all_its_files(self, tmp_path, monkeypatch, stderr_lines):
+        """The command may have died after it wrote valid files. One reason says so in words, another has the text."""
+        succeeded, adapter, logger = self._explore(tmp_path, monkeypatch, stderr_lines)
+        assert succeeded is False
+        assert len(adapter.reasons) == 2, adapter.reasons
+        assert adapter.reasons[0] == CONDA_RUN_FAILURE_REASON
+        assert CONDA_RUN_FAILURE in adapter.reasons[1]
+        assert logger.warnings == list()
+
+    def test_undecodable_stderr_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch):
+        """Bytes in stderr.log that are no valid text raise no error; the rest of the text is told."""
+        logger = RecordingLogger()
+        adapter = _build_adapter(tmp_path, monkeypatch, logger=logger)
+        write_files = _make_fake_run_arkane_job(success=True,
+                                                output_files={'output.py': VALID_OUTPUT_PY},
+                                                final_files={'network0_full.py': VALID_NETWORK_PY})
+
+        def _fake(input_file, output_directory, **kwargs):
+            job_ran = write_files(input_file, output_directory, **kwargs)
+            with open(os.path.join(output_directory, 'stderr.log'), 'wb') as f:
+                f.write(UNDECODABLE_STDERR)
+            return job_ran
+
+        monkeypatch.setattr('t3.pdep.explorer.arkane.run_arkane_job', _fake)
+        succeeded = adapter.explore()
+        assert succeeded is True, adapter.reasons
+        assert len(logger.warnings) == 1, logger.warnings
+        assert 'Fontconfig error: ' in logger.warnings[0]
+        assert ' No writable cache directories' in logger.warnings[0]
 
 
 class TestArkaneExplorerAdapterGetKTP:

@@ -18,6 +18,7 @@ ever written INTO those directories here -- only read from. All adapter output i
 """
 
 import os
+import shlex
 import shutil
 
 import pytest
@@ -26,6 +27,13 @@ from t3.common import TEST_DATA_BASE_PATH
 from t3.pdep.mesolver.arkane import ArkaneMESolverAdapter
 from t3.pdep.mesolver.factory import _registered_mesolver_adapters, mesolver_factory
 from t3.utils.writer import METHOD_MAP
+from tests.test_pdep.test_me_success import (CONDA_RUN_FAILURE,
+                                             CONDA_RUN_FAILURE_REASON,
+                                             QUOTED_TRACEBACK_LINES,
+                                             TOOL_STDERR_LINES,
+                                             TRACEBACK_LINES,
+                                             UNDECODABLE_STDERR,
+                                             RecordingLogger)
 
 PDEP_ME_DIR = os.path.join(TEST_DATA_BASE_PATH, 'pdep_me')
 SUCCESS_OUTPUT = os.path.join(PDEP_ME_DIR, 'success', 'output.py')
@@ -165,6 +173,155 @@ class TestArkaneMESolverAdapterSolve(object):
         assert adapter.solve() is False
         assert adapter.me_success_result.succeeded is False
         assert adapter.me_success_result.reasons
+
+
+class TestArkaneMESolverAdapterStderr(object):
+    """A Python traceback and conda's report of a failed command fail a solve; other text is told to the user."""
+
+    @staticmethod
+    def _solve(tmp_path, monkeypatch, stderr_lines, fixture_output_path=SUCCESS_OUTPUT):
+        """Solve with a fake run that reports success; return the verdict, the adapter and its logger."""
+        write_output = _fake_run_arkane_job_writing(fixture_output_path)
+
+        def _fake(input_file, output_directory, **kwargs):
+            job_ran = write_output(input_file, output_directory, **kwargs)
+            if stderr_lines:
+                with open(os.path.join(output_directory, 'stderr.log'), 'w') as f:
+                    f.write('\n'.join(stderr_lines) + '\n')
+            return job_ran
+
+        monkeypatch.setattr('t3.pdep.mesolver.arkane.run_arkane_job', _fake)
+        logger = RecordingLogger()
+        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='CSE',
+                                        logger=logger,
+                                        )
+        succeeded = adapter.solve()
+        return succeeded, adapter, logger
+
+    @pytest.mark.parametrize('stderr_lines',
+                             [TOOL_STDERR_LINES, QUOTED_TRACEBACK_LINES, ['NetworkError: boom']],
+                             ids=['tools', 'quoted_traceback', 'error_line'])
+    def test_stderr_text_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch, stderr_lines):
+        """The solve is good, and one warning holds the folder of the run and the whole text."""
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, stderr_lines)
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert adapter.me_success_result.reasons == tuple()
+        assert len(logger.warnings) == 1, logger.warnings
+        assert '\n'.join(stderr_lines) in logger.warnings[0]
+        assert adapter.output_directory in logger.warnings[0]
+
+    def test_stderr_traceback_fails_a_run_with_a_valid_output(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, TOOL_STDERR_LINES + TRACEBACK_LINES)
+        assert succeeded is False
+        assert len(adapter.me_success_result.reasons) == 1, adapter.me_success_result.reasons
+        assert TRACEBACK_LINES[-1] in adapter.me_success_result.reasons[0]
+        assert logger.warnings == list()
+
+    def test_stderr_line_that_is_ignored_gives_no_warning(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, TOOL_STDERR_LINES[:1])
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert logger.warnings == list()
+
+    def test_stderr_text_joins_the_reasons_of_another_failure(self, tmp_path, monkeypatch):
+        """Coefficients that are all None fail the solve; the text is a second reason and no warning."""
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, TOOL_STDERR_LINES,
+                                                 fixture_output_path=SOFT_FAILURE_CSE_OUTPUT)
+        reasons = adapter.me_success_result.reasons
+        assert succeeded is False
+        assert len(reasons) == 2, reasons
+        assert any('non-finite' in reason for reason in reasons), reasons
+        assert any('PackageNotInstalledError' in reason for reason in reasons), reasons
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [None, TOOL_STDERR_LINES], ids=['empty', 'tools'])
+    def test_stderr_text_does_not_excuse_an_unreadable_output(self, tmp_path, monkeypatch, stderr_lines):
+        broken_output_path = str(tmp_path / 'broken_output.py')
+        with open(broken_output_path, 'w') as f:
+            f.write('pdepreaction(reactants=[')
+        succeeded, _, logger = self._solve(tmp_path, monkeypatch, stderr_lines,
+                                           fixture_output_path=broken_output_path)
+        assert succeeded is False
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [[CONDA_RUN_FAILURE], TOOL_STDERR_LINES + [CONDA_RUN_FAILURE]],
+                             ids=['alone', 'after_tools'])
+    def test_died_run_reported_by_conda_fails_a_run_with_a_valid_output(self, tmp_path, monkeypatch, stderr_lines):
+        """The command may have died after it wrote a valid file. One reason says so in words, another has the text."""
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, stderr_lines)
+        reasons = adapter.me_success_result.reasons
+        assert succeeded is False
+        assert len(reasons) == 2, reasons
+        assert reasons[0] == CONDA_RUN_FAILURE_REASON
+        assert CONDA_RUN_FAILURE in reasons[1]
+        assert logger.warnings == list()
+
+    @staticmethod
+    def _solve_with_a_command_that_dies(tmp_path, monkeypatch, stderr_text):
+        """
+        Solve through T3's own runner and ARC's own ``run_arkane()``. Only the command that ARC builds is another
+        one: it writes a valid ``output.py`` and the text, and exits with 137. ARC's redirections are kept.
+        """
+        def _command(py_args, cwd=None, env_vars=None, suffix=''):
+            script = (f'cp {shlex.quote(SUCCESS_OUTPUT)} output.py; '
+                      f'printf %s {shlex.quote(stderr_text)} >&2; '
+                      f'exit 137')
+            return '\n'.join(['set -euo pipefail',
+                              f'cd {shlex.quote(cwd)}',
+                              f'bash -c {shlex.quote(script)}{suffix}'])
+
+        monkeypatch.setattr('arc.statmech.arkane.rmg_env_command', _command)
+        logger = RecordingLogger()
+        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='CSE',
+                                        logger=logger,
+                                        )
+        succeeded = adapter.solve()
+        return succeeded, adapter, logger
+
+    def test_died_run_through_the_real_runner_fails_if_conda_reports_it(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._solve_with_a_command_that_dies(tmp_path, monkeypatch, CONDA_RUN_FAILURE)
+        reasons = adapter.me_success_result.reasons
+        assert succeeded is False
+        assert len(reasons) == 2, reasons
+        assert reasons[0] == CONDA_RUN_FAILURE_REASON
+        assert CONDA_RUN_FAILURE in reasons[1]
+        assert logger.warnings == list()
+
+    def test_died_run_that_nothing_reports_still_passes(self, tmp_path, monkeypatch):
+        """
+        A known limit, not a wish: ARC does not pass on the exit status, so T3 does not know that this command died.
+        Turn the first assertion around once T3 gets the exit status.
+        """
+        succeeded, adapter, logger = self._solve_with_a_command_that_dies(tmp_path, monkeypatch, '')
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert os.path.getsize(os.path.join(adapter.output_directory, 'stderr.log')) == 0
+        assert logger.warnings == list()
+
+    def test_undecodable_stderr_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch):
+        """Bytes in stderr.log that are no valid text raise no error; the rest of the text is told."""
+        write_output = _fake_run_arkane_job_writing(SUCCESS_OUTPUT)
+
+        def _fake(input_file, output_directory, **kwargs):
+            job_ran = write_output(input_file, output_directory, **kwargs)
+            with open(os.path.join(output_directory, 'stderr.log'), 'wb') as f:
+                f.write(UNDECODABLE_STDERR)
+            return job_ran
+
+        monkeypatch.setattr('t3.pdep.mesolver.arkane.run_arkane_job', _fake)
+        logger = RecordingLogger()
+        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='CSE',
+                                        logger=logger,
+                                        )
+        succeeded = adapter.solve()
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert len(logger.warnings) == 1, logger.warnings
+        assert 'Fontconfig error: ' in logger.warnings[0]
+        assert ' No writable cache directories' in logger.warnings[0]
 
 
 class TestArkaneMESolverAdapterExpectedReactions(object):
