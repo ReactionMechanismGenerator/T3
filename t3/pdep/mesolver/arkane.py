@@ -127,7 +127,8 @@ class ArkaneMESolverAdapter(MESolverAdapter):
         rejected chemically-significant-eigenvalues solve). Bare completion of the subprocess is
         therefore not evidence of success: the actual criterion is
         ``t3.pdep.me_success.check_arkane_me_success``, which parses ``output.py`` and requires
-        every kinetics parameter to be finite.
+        every kinetics parameter to be finite. Stderr text fails a solve only if it holds a Python
+        traceback; other text beside a good solve is logged whole, as a warning.
 
         Returns:
             bool: Whether the ME solve genuinely succeeded.
@@ -139,7 +140,7 @@ class ArkaneMESolverAdapter(MESolverAdapter):
         # Delete any stderr.log left behind by a previous (failed) run in this directory before
         # invoking Arkane, mirroring run_arkane_job's delete-then-require handling of the
         # artifact itself: a stale stderr.log read after a clean re-run would otherwise fail a
-        # perfectly good solve.
+        # perfectly good solve (a traceback) or be told as a warning about it (any other text).
         if os.path.isfile(stderr_path):
             os.remove(stderr_path)
 
@@ -166,9 +167,13 @@ class ArkaneMESolverAdapter(MESolverAdapter):
                                                          expected_reactions=self.expected_reactions,
                                                          )
 
-        if not self.me_success_result.succeeded and self.logger is not None:
-            for reason in self.me_success_result.reasons:
-                self.logger.error(reason)
+        if self.logger is not None:
+            if not self.me_success_result.succeeded:
+                for reason in self.me_success_result.reasons:
+                    self.logger.error(reason)
+            for text in self.me_success_result.warnings:
+                self.logger.warning(f'The Arkane run in {self.output_directory} succeeded, and wrote this to '
+                                    f'stderr:\n{text}')
 
         return self.me_success_result.succeeded
 

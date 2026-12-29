@@ -35,15 +35,20 @@ IGNORABLE_STDERR_PHRASES = (
 # ``LinAlgWarning`` this way on a run that otherwise succeeds and writes a valid, count-consistent
 # ``output.py``. A warning is non-fatal BY CONSTRUCTION (the warnings module never raises), so it is
 # not evidence a run failed -- and the real failure signals remain untouched: a non-zero exit, a
-# missing required artifact, a fatal ``Error:``/``Critical:`` log marker, and the payload checks. A
-# traceback line (``Traceback (most recent call last):``, ``ValueError: ...``) does NOT match this
-# pattern and still fails the run, so this filters noise without deleting the guard.
+# missing required artifact, a fatal ``Error:``/``Critical:`` log marker, a traceback, and the payload
+# checks. The lines of a traceback (``Traceback (most recent call last):``, ``ValueError: ...``) do NOT
+# match this pattern, so they are kept and stand in the reasons of the run that they fail.
 _WARNING_LINE_RE = re.compile(r':\d+:\s+\w*Warning:\s')
+
+# The first line of the report that Python prints about an error that nobody caught.
+_TRACEBACK_HEADER = 'Traceback (most recent call last):'
 
 
 def real_stderr_lines(stderr_text: str) -> list:
     """
-    Return the stderr lines that are genuine failure evidence, dropping ignorable noise.
+    Return the stderr lines that are worth telling the user, dropping ignorable noise.
+
+    These lines alone do not fail a run, see :func:`has_traceback`.
 
     Drops blank lines, every ``IGNORABLE_STDERR_PHRASES`` line, and Python ``warnings``-module
     output -- both the ``file:line: SomeWarning: message`` line and the single indented source-echo
@@ -80,6 +85,23 @@ def real_stderr_lines(stderr_text: str) -> list:
     return real
 
 
+def has_traceback(stderr_text: str) -> bool:
+    """
+    Tell whether a stderr text holds a Python traceback, the one kind of text there that fails a run.
+
+    Any other text does not: tools that Arkane calls, e.g., conda and fontconfig, write messages with
+    the word "error" beside a good run, and a list of such messages breaks with their next release.
+
+    Args:
+        stderr_text (str): The raw stderr content.
+
+    Returns:
+        bool: Whether a line starts with the header of a traceback. An indented header does not count:
+              another program quotes it, e.g., conda in its own error report.
+    """
+    return any(line.startswith(_TRACEBACK_HEADER) for line in stderr_text.splitlines())
+
+
 @dataclass(frozen=True)
 class MESuccessResult:
     """
@@ -91,10 +113,13 @@ class MESuccessResult:
             Empty when ``succeeded`` is True.
         reactions (tuple): The parsed ``PDepArkaneReaction`` entries (from
             ``t3.pdep.parser``), empty if none could be parsed.
+        warnings (tuple): What the user should read about a job that succeeded: its whole stderr
+            text, if that holds more than ignorable noise. Empty when ``succeeded`` is False.
     """
     succeeded: bool
     reasons: tuple
     reactions: tuple
+    warnings: tuple = tuple()
 
 
 def check_arkane_me_success(output_path: str,
@@ -134,15 +159,18 @@ def check_arkane_me_success(output_path: str,
 
     The subprocess exit status and stderr, if the caller has them, are additional evidence that
     gets folded into ``reasons`` -- never a substitute for the payload checks above, since the
-    soft-failure case above has both a zero exit code and empty stderr. They are, however, still
-    sufficient on their own to FAIL the job: Arkane can write a complete result for one network
-    and then die later in the run, so a well-formed payload does not vouch for the run as a whole.
+    soft-failure case above has both a zero exit code and empty stderr. A non-zero exit status or a
+    Python traceback on stderr is, however, still sufficient on its own to FAIL the job: Arkane can
+    write a complete result for one network and then die later in the run, so a well-formed payload
+    does not vouch for the run as a whole. Any other stderr text fails nothing. It stands in
+    ``reasons`` if the job fails for another cause, and in ``warnings`` if the job succeeded.
 
     Args:
         output_path (str): Path to the Arkane pdep job's ``output.py`` file.
         exit_code (int, optional): The Arkane subprocess's exit status, if available.
         stderr (str, optional): The Arkane subprocess's stderr text, if available. Benign lines
-            (see ``IGNORABLE_STDERR_PHRASES``) are filtered out before being folded into reasons.
+            (see ``IGNORABLE_STDERR_PHRASES``) are filtered out before being folded into reasons;
+            a text of such lines alone gives no warning either.
         expected_reactions (int or set, optional): If an ``int``, the exact number of
             ``pdepreaction(...)`` entries expected. If a ``set``, a set of
             ``(reactants, products)`` tuples (each itself a tuple of species labels) that must
@@ -155,12 +183,14 @@ def check_arkane_me_success(output_path: str,
     """
     reasons = []
 
-    if exit_code is not None and exit_code != 0:
+    exited_badly = exit_code is not None and exit_code != 0
+    if exited_badly:
         reasons.append(f'Arkane exited with a non-zero status ({exit_code}).')
-    if stderr:
-        real_errors = real_stderr_lines(stderr)
-        if real_errors:
-            reasons.append('Arkane reported stderr output: ' + ' | '.join(real_errors))
+    # Collected up front so that each early return below, i.e., each failure, tells the text too. If
+    # nothing fails, the end of this function decides whether the text is a failure or a warning.
+    stderr_lines = real_stderr_lines(stderr) if stderr else []
+    if stderr_lines:
+        reasons.append('Arkane reported stderr output: ' + ' | '.join(stderr_lines))
 
     # Check 1: existence.
     if not os.path.isfile(output_path):
@@ -269,7 +299,12 @@ def check_arkane_me_success(output_path: str,
         if poor:
             return MESuccessResult(succeeded=False, reasons=tuple(reasons), reactions=reactions)
 
-    # Any process-level evidence collected up front (a non-zero exit status, real stderr output)
+    # The payload is good. Stderr text without a traceback does not fail such a job, unless its exit
+    # status does; the whole text goes to the user as a warning.
+    if stderr_lines and not exited_badly and not has_traceback(stderr):
+        return MESuccessResult(succeeded=True, reasons=tuple(), reactions=reactions, warnings=(stderr,))
+
+    # The process-level evidence that is left (a non-zero exit status, a traceback on stderr)
     # still fails the job even though the payload itself looks well-formed: Arkane can write a
     # complete result for one network and then die, so a well-formed payload does not vouch for
     # the run as a whole. Returning ``succeeded=True`` here while holding such a reason would

@@ -26,6 +26,10 @@ from t3.common import TEST_DATA_BASE_PATH
 from t3.pdep.mesolver.arkane import ArkaneMESolverAdapter
 from t3.pdep.mesolver.factory import _registered_mesolver_adapters, mesolver_factory
 from t3.utils.writer import METHOD_MAP
+from tests.test_pdep.test_me_success import (QUOTED_TRACEBACK_LINES,
+                                             TOOL_STDERR_LINES,
+                                             TRACEBACK_LINES,
+                                             RecordingLogger)
 
 PDEP_ME_DIR = os.path.join(TEST_DATA_BASE_PATH, 'pdep_me')
 SUCCESS_OUTPUT = os.path.join(PDEP_ME_DIR, 'success', 'output.py')
@@ -165,6 +169,77 @@ class TestArkaneMESolverAdapterSolve(object):
         assert adapter.solve() is False
         assert adapter.me_success_result.succeeded is False
         assert adapter.me_success_result.reasons
+
+
+class TestArkaneMESolverAdapterStderr(object):
+    """Text on stderr fails a solve in one case alone, a Python traceback; other text is told to the user."""
+
+    @staticmethod
+    def _solve(tmp_path, monkeypatch, stderr_lines, fixture_output_path=SUCCESS_OUTPUT):
+        """Solve with a fake run that reports success; return the verdict, the adapter and its logger."""
+        write_output = _fake_run_arkane_job_writing(fixture_output_path)
+
+        def _fake(input_file, output_directory, **kwargs):
+            job_ran = write_output(input_file, output_directory, **kwargs)
+            if stderr_lines:
+                with open(os.path.join(output_directory, 'stderr.log'), 'w') as f:
+                    f.write('\n'.join(stderr_lines) + '\n')
+            return job_ran
+
+        monkeypatch.setattr('t3.pdep.mesolver.arkane.run_arkane_job', _fake)
+        logger = RecordingLogger()
+        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='CSE',
+                                        logger=logger,
+                                        )
+        succeeded = adapter.solve()
+        return succeeded, adapter, logger
+
+    @pytest.mark.parametrize('stderr_lines',
+                             [TOOL_STDERR_LINES, QUOTED_TRACEBACK_LINES, ['NetworkError: boom']],
+                             ids=['tools', 'quoted_traceback', 'error_line'])
+    def test_stderr_text_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch, stderr_lines):
+        """The solve is good, and one warning holds the folder of the run and the whole text."""
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, stderr_lines)
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert adapter.me_success_result.reasons == tuple()
+        assert len(logger.warnings) == 1, logger.warnings
+        assert '\n'.join(stderr_lines) in logger.warnings[0]
+        assert adapter.output_directory in logger.warnings[0]
+
+    def test_stderr_traceback_fails_a_run_with_a_valid_output(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, TOOL_STDERR_LINES + TRACEBACK_LINES)
+        assert succeeded is False
+        assert len(adapter.me_success_result.reasons) == 1, adapter.me_success_result.reasons
+        assert TRACEBACK_LINES[-1] in adapter.me_success_result.reasons[0]
+        assert logger.warnings == list()
+
+    def test_stderr_line_that_is_ignored_gives_no_warning(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, TOOL_STDERR_LINES[:1])
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert logger.warnings == list()
+
+    def test_stderr_text_joins_the_reasons_of_another_failure(self, tmp_path, monkeypatch):
+        """Coefficients that are all None fail the solve; the text is a second reason and no warning."""
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, TOOL_STDERR_LINES,
+                                                 fixture_output_path=SOFT_FAILURE_CSE_OUTPUT)
+        reasons = adapter.me_success_result.reasons
+        assert succeeded is False
+        assert len(reasons) == 2, reasons
+        assert any('non-finite' in reason for reason in reasons), reasons
+        assert any('PackageNotInstalledError' in reason for reason in reasons), reasons
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [None, TOOL_STDERR_LINES], ids=['empty', 'tools'])
+    def test_stderr_text_does_not_excuse_an_unreadable_output(self, tmp_path, monkeypatch, stderr_lines):
+        broken_output_path = str(tmp_path / 'broken_output.py')
+        with open(broken_output_path, 'w') as f:
+            f.write('pdepreaction(reactants=[')
+        succeeded, _, logger = self._solve(tmp_path, monkeypatch, stderr_lines,
+                                           fixture_output_path=broken_output_path)
+        assert succeeded is False
+        assert logger.warnings == list()
 
 
 class TestArkaneMESolverAdapterExpectedReactions(object):
