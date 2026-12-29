@@ -64,7 +64,9 @@ class NoSteadyStateError(RuntimeError):
 class SolverStalledError(RuntimeError):
     """
     In a run with sensitivities, the solver goes on taking steps, but the time does not move, or so little that the run
-    would not come to its end. Such a run has no second try.
+    would not come to its end. A closed reactor with the energy on has a second try at a looser tolerance of the
+    coefficients, see :meth:`t3.simulate.cantera_base.CanteraBase.simulate`; the error then says that this one failed
+    too.
     """
 
 
@@ -187,6 +189,7 @@ def check_solver_progress(times: list[float],
                           sa_atol: float,
                           end: float | None = None,
                           logger: Logger | None = None,
+                          runs_again: bool = False,
                           ) -> None:
     """
     End a run with sensitivities that stands still, or that crawls after its ignition. Call it after each solver step.
@@ -198,7 +201,8 @@ def check_solver_progress(times: list[float],
         sa_atol (float): The absolute tolerance of the sensitivity coefficients.
         end (float, optional): The end of the run in seconds, for a run with the energy on. ``None`` for a given temperature,
             which has no ignition to crawl after.
-        logger (Logger, optional): T3's logger. The error stops T3, so its log has to say why.
+        logger (Logger, optional): T3's logger. The error ends the simulation, so the log has to say why.
+        runs_again (bool, optional): Whether the caller makes this run once more. The log gets no error line here then.
 
     Raises:
         SolverStalledError: If the run stands still, see :func:`_stands_still`, or if it crawls, see ``CRAWL_STEPS``.
@@ -218,7 +222,8 @@ def check_solver_progress(times: list[float],
     message = (f'The simulation with sensitivity analysis {what} at t = {times[-1]:.10g} s, T = {temperatures[-1]:.2f} K, '
                f'P = {pressure / 1e5:.4g} bar, with sensitivity atol = {sa_atol:g}, after {len(times)} solver steps: {why}. '
                f'No sensitivity coefficients are taken from this run. A looser atol in the sensitivity block may let it pass.')
-    (logger or py_logger).error(message)
+    if not runs_again:
+        (logger or py_logger).error(message)
     raise SolverStalledError(message)
 
 

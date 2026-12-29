@@ -108,13 +108,38 @@ t3:
                 # so tight that the run may crawl: under 1e-16 for a closed reactor at a given temperature,
                 # under 1e-12 for the stirred reactor, and under 1e-9 with the energy on. A run with the
                 # energy on that crawls after its ignition, with over a million solver steps left, ends with
-                # an error; T3 does not end a slow run at a given temperature.
+                # an error, for 'CanteraConstantHP' and 'CanteraConstantUV' after a second try (see
+                # atol_second_try_factor); T3 does not end a slow run at a given temperature.
     rtol: 1e-4  # optional, default: 1e-4
+    atol_second_try_factor: 100  # optional, above 1, default: 100. Only for 'CanteraConstantHP' and
+                                 # 'CanteraConstantUV': if the solver crawls after an ignition, or stands
+                                 # still, T3 makes this run once more from its start, with the atol above
+                                 # times this factor. All later conditions of the same simulation run at
+                                 # this looser value too, and t3.log gets one warning with both values.
+                                 # There is one second try and no third value. The next simulation, e.g. of
+                                 # the next iteration, begins at the atol above again.
+                                 # At a given temperature there is no second try: the default is tight there
+                                 # because a looser value can change the ranking. 'CanteraIDT' and
+                                 # 'CanteraRCM' have none either.
+                                 # The metadata of SA/sa_coefficients.yml say under looser_run which values
+                                 # were used, from which condition on, at how many conditions, and whether
+                                 # the coefficients were checked (see check_coefficients).
+                                 # If the second try fails too, or if a run at a given temperature stands
+                                 # still, T3 has no coefficients of the observables in this iteration. With
+                                 # 'IDT' among the global_observables T3 goes on and picks by the ignition
+                                 # times alone: t3.log has an error with the reason and names the iteration
+                                 # again at its end, and the file has no_coefficients with the reason, and
+                                 # no coefficients. Without 'IDT' there is nothing else to pick by, and T3
+                                 # ends with the error.
     check_coefficients: true  # optional, default: true. After the simulation, compare the coefficients of
                               # the species and reactions that T3 takes with finite differences: the same
                               # reactor without SA, with each parameter changed up and down. t3.log gets one
                               # line with the number of mismatches and the time it took, and a warning if
-                              # there are any. The choice does not change.
+                              # there are any. After a first try the choice does not change. After a second
+                              # try (see atol_second_try_factor) this check decides: with a mismatch T3 does
+                              # not use the coefficients, as if the second try had failed. If it is turned
+                              # off, or cannot be made, T3 uses them, and t3.log has a warning that they are
+                              # looser and not checked.
                               # At a given temperature, a rate coefficient changes by 1 % and an enthalpy
                               # by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes
                               # are smaller, since 1 % moves an ignition by more than its width, and all
@@ -234,8 +259,9 @@ t3:
                                    # steps in a row that move the time by no more than 1e-9 of it), T3 makes
                                    # this run once more at 1/100 of its absolute tolerance, with a warning
                                    # in t3.log, and second_tries in the file lists the point with the
-                                   # tolerance used. A run with sensitivities that stands still has no
-                                   # second try: it ends T3 with an error.
+                                   # tolerance used. A run of 'CanteraIDT' or 'CanteraRCM' with
+                                   # sensitivities that stands still has no second try: it ends T3 with an
+                                   # error.
                                    # partial_ignitions in the file lists each point that ran again to a
                                    # later end (see max_idt): the end, the IDT and the part of full
                                    # reaction of each of its runs, whether the IDT moved, and

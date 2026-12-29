@@ -460,7 +460,7 @@ def sa_dict_to_yaml(sa_dict: dict,
     return result
 
 
-def sa_dict_from_yaml(raw: dict) -> dict:
+def sa_dict_from_yaml(raw: dict) -> dict | None:
     """
     Convert a YAML-loaded SA dictionary back into the in-memory format
     expected by T3 (with numpy arrays for coefficient data).
@@ -473,8 +473,11 @@ def sa_dict_from_yaml(raw: dict) -> dict:
                     ``sa_coefficients.yml`` file.
 
     Returns:
-        dict: An SA dictionary with per-condition lists.
+        dict | None: An SA dictionary with per-condition lists. ``None`` if the
+                     metadata have ``no_coefficients``: the simulation gave none.
     """
+    if 'no_coefficients' in raw.get('metadata', dict()):
+        return None
     sa_dict: dict[str, list] = {'time': [], 'kinetics': [], 'thermo': []}
 
     if 'conditions' in raw:

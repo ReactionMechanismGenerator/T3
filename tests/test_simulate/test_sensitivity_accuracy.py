@@ -656,13 +656,17 @@ def test_standing_run_ends_with_an_error(tmp_path):
 
 
 def test_crawling_run_ends_with_an_error(tmp_path):
-    """The base loop ends a run with the energy on that crawls after its ignition, and gives no coefficients then."""
+    """
+    The base loop ends a run with the energy on that crawls after its ignition, in a second try at a looser tolerance
+    too, and gives no coefficients then.
+    """
     adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, H2_MIX, ['H']), ['H'], method='CanteraConstantHP')
-    with mock.patch.object(ct, 'ReactorNet', side_effect=CrawlingNetwork):
+    with mock.patch.object(ct, 'ReactorNet', side_effect=CrawlingNetwork) as made:
         with pytest.raises(cantera_network.SolverStalledError) as error:
             adapter.simulate()
+    assert made.call_count == 2
     network = adapter.cantera_simulation
-    _assert_facts(str(error.value), network, f'{network.reactor.T:.2f} K', 1, adapter.sa_atol)
+    _assert_facts(str(error.value), network, f'{network.reactor.T:.2f} K', 1, 100 * adapter.sa_atol)
     # The last steps before the crawl can move the temperature by less than 1 K already.
     assert network.stands_since + 4990 <= network.steps <= network.stands_since + 5000
     assert 'more steps' in str(error.value)
@@ -718,6 +722,107 @@ def test_moving_ignition_run_is_not_ended(tmp_path):
     t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1200, P=10, idt_sa_method='forward', save_sa_yaml=False, max_idt=0.01)
     adapter = _make_adapter(t3, method='CanteraIDT')
     assert len(adapter.get_sa_coefficients()['kinetics']['IDT'][0][0][10][1200]) == 10
+
+
+# ---------------------------------------------------------------------------
+# A second try after a crawl
+# ---------------------------------------------------------------------------
+
+def _crawl_adapter(tmp_path, model=H2_MODEL, mix=H2_MIX, method='CanteraConstantUV', **kwargs):
+    """An adapter with sensitivities of H and OH. Returns the T3 object, whose logger is a mock, and the adapter."""
+    t3 = _make_t3(tmp_path, model, mix, ['H', 'OH'], **kwargs)
+    t3.logger = mock.MagicMock()
+    return t3, _make_adapter(t3, ['H', 'OH'], method=method)
+
+
+def test_crawl_gets_a_second_try_at_a_looser_tolerance(tmp_path, networks):
+    """
+    Hydrogen in air at 950, 1200 and 1300 K. The model is among the test data because the solver crawls on it at the
+    default tolerance. At 950 K nothing ignites in this time. At 1200 K the solver crawls after the ignition, so this
+    condition runs again, 100 times looser, and 1300 K begins there. One warning, no error, coefficients for all three.
+    """
+    t3, adapter = _crawl_adapter(tmp_path, os.path.join(TEST_DATA_BASE_PATH, 'models', 'H2_singlet_O2.yaml'),
+                                 {'H2(1)': 0.2958, 'O2(2)': 0.1479, 'N2': 0.5563}, T=[950, 1200, 1300], P=2, time=0.05)
+    adapter.simulate()
+    assert [network.atol_sensitivity for network in networks] == [1e-6, 1e-6, 1e-4, 1e-4]
+    sa_dict = adapter.get_sa_coefficients()
+    assert [times[-1] for times in sa_dict['time']] == [0.05] * 3
+    for section in ('kinetics', 'thermo'):
+        assert [sorted(condition) for condition in sa_dict[section]] == [['H(4)', 'OH(3)']] * 3
+        assert all(np.isfinite(values).all() for condition in sa_dict[section] for values in condition['H(4)'].values())
+    assert _log_lines(t3, 'error', '') == []
+    (warning,) = _log_lines(t3, 'warning', '')
+    assert 'atol = 1e-06' in warning and 'atol = 0.0001' in warning and 'T = 1200 K, P = 2 bar' in warning
+    assert 'all later conditions' in warning
+    assert adapter.sa_second_try == {'atol': 1e-4, 'first_atol': 1e-6, 'from_condition': 'T = 1200 K, P = 2 bar',
+                                     'conditions': '2 of 3'}
+
+
+def test_crawl_in_both_tries_is_an_error(tmp_path):
+    """Two runs and no third one: the error, which is the one error line of the log, has the looser tolerance."""
+    t3, adapter = _crawl_adapter(tmp_path)
+    with _standing_networks(kind=CrawlingNetwork) as made, pytest.raises(cantera_network.SolverStalledError) as error:
+        adapter.simulate()
+    assert [network.atol_sensitivity for network in made] == [1e-6, 1e-4]
+    message = str(error.value)
+    assert 'crawls after the ignition' in message and 'atol = 0.0001' in message and 'atol = 1e-06' not in message
+    assert _log_lines(t3, 'error', '') == [message]
+    assert len(_log_lines(t3, 'warning', '')) == 1
+    assert adapter.get_sa_coefficients() == {'kinetics': [], 'thermo': [], 'time': []}
+
+
+def test_crawl_and_then_a_solver_that_stops_is_the_same_error(tmp_path):
+    """The run crawls, and at the looser tolerance the solver stops with an error twice: this try has failed too."""
+    _, adapter = _crawl_adapter(tmp_path)
+    made = list()
+
+    def make(reactors):
+        made.append(StoppingNetwork(reactors) if made else CrawlingNetwork(reactors))
+        if len(made) > 1:
+            made[-1].limit = 1e-23
+        return made[-1]
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        with pytest.raises(cantera_network.SolverStalledError) as error:
+            adapter.simulate()
+    tolerances = [(network.atol, network.atol_sensitivity) for network in made]
+    assert tolerances == [(1e-20, 1e-6), (1e-20, 1e-4), (1e-22, 1e-4)]
+    assert SOLVER_TEXT in str(error.value) and 'sensitivity atol = 0.0001' in str(error.value)
+    assert adapter.all_data == []
+
+
+def test_crawl_leaves_nothing_looser_for_the_next_simulation(tmp_path):
+    """The same adapter simulates again, and nothing crawls: the first tolerance again, and no second try on record."""
+    _, adapter = _crawl_adapter(tmp_path)
+    with _standing_networks(only={0}, kind=CrawlingNetwork) as made:
+        adapter.simulate()
+        assert [network.atol_sensitivity for network in made] == [1e-6, 1e-4]
+        assert adapter.sa_second_try['conditions'] == '1 of 1'
+        adapter.simulate()
+    assert [network.atol_sensitivity for network in made] == [1e-6, 1e-4, 1e-6]
+    assert adapter.sa_second_try is None
+
+
+def test_crawl_second_try_has_the_factor_of_the_user(tmp_path):
+    """A factor of 10 gives 1e-5. The input takes no factor that is not above 1, or that is not finite."""
+    _, adapter = _crawl_adapter(tmp_path, atol_second_try_factor=10)
+    with _standing_networks(only={0}, kind=CrawlingNetwork) as made:
+        adapter.simulate()
+    assert [network.atol_sensitivity for network in made] == [1e-6, 1e-5]
+    assert T3Sensitivity().atol_second_try_factor == 100
+    for factor in (1, float('inf')):
+        with pytest.raises(ValueError, match='atol_second_try_factor'):
+            T3Sensitivity(atol_second_try_factor=factor)
+
+
+def test_crawl_has_no_second_try_at_a_given_temperature(tmp_path):
+    """A run at a given temperature that stands still: the error after one run, which is in the log, and no warning."""
+    t3, adapter = _crawl_adapter(tmp_path, method='CanteraConstantTP')
+    with _standing_networks() as made, pytest.raises(cantera_network.SolverStalledError) as error:
+        adapter.simulate()
+    assert [network.atol_sensitivity for network in made] == [1e-14]
+    assert _log_lines(t3, 'error', '') == [str(error.value)]
+    assert _log_lines(t3, 'warning', '') == []
 
 
 # ---------------------------------------------------------------------------
@@ -1386,7 +1491,10 @@ def test_ignition_time_of_an_unknown_species_has_no_second_try(tmp_path, network
 
 @pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
 def test_ignition_time_of_a_standing_run_has_no_second_try(tmp_path, method):
-    """A run with sensitivities that stands still ends with the error that says so, and does not run again."""
+    """
+    A run with sensitivities that stands still ends with the error that says so. The ignition adapter does not run it
+    again; the plain reactor does once, at a looser tolerance of the coefficients.
+    """
     is_ignition = method == 'CanteraIDT'
     t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX if is_ignition else H2_MIX, [] if is_ignition else ['H'], idt_sa_method='forward')
     t3.logger = mock.MagicMock()
@@ -1396,7 +1504,7 @@ def test_ignition_time_of_a_standing_run_has_no_second_try(tmp_path, method):
     with mock.patch.object(ct, 'ReactorNet', side_effect=lambda reactors: made.append(StandingNetwork(reactors)) or made[-1]):
         with pytest.raises(cantera_network.SolverStalledError):
             adapter.get_sa_coefficients() if is_ignition else adapter.simulate()
-    assert len(made) == 1 and _log_lines(t3, 'warning', '') == []
+    assert len(made) == (1 if is_ignition else 2) and len(_log_lines(t3, 'warning', '')) == len(made) - 1
 
 
 @pytest.mark.parametrize('kind', ['CanteraConstantUV', 'CanteraConstantHP', 'forward', 'brute force', 'volume history',
@@ -1538,7 +1646,9 @@ def test_loops_the_run_that_picks_the_radical(tmp_path):
     with _standing_networks(only={0}) as made:
         adapter, radical = _run_ignition_adapter(tmp_path / 'stood', 'prescan')
     assert [network.atol for network in made] == [1e-20, 1e-22] and made[0].steps <= 600
-    assert radical == expected is not None and adapter.prescan_second_try_atol == 1e-22
+    assert expected is not None
+    assert radical == expected
+    assert adapter.prescan_second_try_atol == 1e-22
     (warning,) = _log_lines(adapter, 'warning', '')
     assert 'stood still' in warning
 
