@@ -330,6 +330,7 @@ class Logger(object):
                                ):
         """
         Log which of the species and reactions that T3 asked for were not refined, and why, at any verbosity.
+        Also name each species that ARC got again, for a reaction of a later iteration than the one of the species.
 
         Args:
             species_dict (Dict[int, T3Species]): The T3 species dictionary.
@@ -348,6 +349,16 @@ class Logger(object):
                      f'that T3 asked for were refined.']
         else:
             lines = ['T3 asked for no species and no reaction.']
+        given_again = dict()
+        for reaction in reactions_dict.values():
+            for key in (reaction.reactant_keys or list()) + (reaction.product_keys or list()):
+                if key in species_dict and species_dict[key].created_at_iteration < reaction.created_at_iteration:
+                    given_again.setdefault(key, set()).add(reaction.created_at_iteration)
+        if given_again:
+            lines.append(f'Given to ARC again, for a reaction of a later iteration ({len(given_again)}):')
+            for key, iterations in sorted(given_again.items()):
+                lines.append(f'{species_dict[key].qm_label} (iteration{"s" if len(iterations) > 1 else ""} '
+                             f'{", ".join(str(iteration) for iteration in sorted(iterations))})')
         self.log('\n\n' + '\n'.join(lines), level='always')
 
     def log_unconverged_species_and_reactions(self,

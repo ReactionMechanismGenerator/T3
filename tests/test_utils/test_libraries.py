@@ -959,3 +959,55 @@ def test_not_shared_from_a_library_that_cannot_be_parsed(tmp_path, caplog):
     _publish('thermo', str(src), str(shared), not_shared={'HO2'})
     assert not shared.exists()
     assert 'Not copying' in caplog.text
+
+
+def _make_thermo_entry(index: int, label: str, smiles: str | None, H298: float) -> rmg_shim.Entry:
+    """Return a thermo library entry; without a SMILES it has no structure."""
+    return rmg_shim.Entry(index=index, label=label, thermo=_create_mock_shim_thermo_data(H298, 50.0),
+                          molecule=Molecule(smiles=smiles).to_adjacency_list() if smiles else None)
+
+
+def _append_second_result(tmp_path, old_label: str, source_entries: list[rmg_shim.Entry]) -> tuple:
+    """
+    Append the thermo of ARC to a project's own library and to a shared one. Both have the entries of three species, and
+    the methanol entry of the own one, in the middle, makes room for the entry 's0_CH4O' of ARC.
+
+    Returns:
+        tuple: The index, the label and H298 of each entry of the own library, and whether each library file changed.
+    """
+    src, own, shared = (tmp_path / f'{name}.py' for name in ('src', 'own', 'shared'))
+    for path in (own, shared):
+        _write_thermo_lib_file(str(path), 'lib', [_make_thermo_entry(2, 's1_C2H6', 'CC', -5.0),
+                                                  _make_thermo_entry(4, old_label, 'CO', -11.0),
+                                                  _make_thermo_entry(7, 's2_H2O', 'O', -57.0)])
+    _write_thermo_lib_file(str(src), 'arc', source_entries)
+    before = own.read_bytes(), shared.read_bytes()
+    append_to_rmg_libraries(library_name='own', shared_library_name='shared', logger=logger,
+                            paths={'ARC thermo lib': str(src), 'T3 thermo lib': str(own), 'shared T3 thermo lib': str(shared)},
+                            replaced={'s0_CH4O': old_label})
+    entries = rmg_shim.parse_rmg_library(own.read_text()).entries
+    return [(entry.index, entry.label, entry.thermo.H298[0]) for entry in entries], \
+        own.read_bytes() != before[0], shared.read_bytes() != before[1]
+
+
+@pytest.mark.parametrize('old_label', ['s0_CH4O', 's7_CH4O'], ids=['same label', 'other label'])
+def test_second_result_takes_the_index_and_the_place_of_the_old_entry(tmp_path, caplog, old_label):
+    """The entry that makes room is replaced where it stands. The rest of the own library and the shared one stay."""
+    caplog.set_level(logging.INFO)
+    entries, _, shared_changed = _append_second_result(tmp_path, old_label, source_entries=[
+        _make_thermo_entry(1, 's1_C2H6', 'CC', -6.0), _make_thermo_entry(3, 's0_CH4O', 'CO', -22.0)])
+    assert entries == [(2, 's1_C2H6', -5.0), (4, 's0_CH4O', -22.0), (7, 's2_H2O', -57.0)]
+    assert not shared_changed
+    assert caplog.text.count('takes the place of the value of an earlier iteration') == 1
+
+
+@pytest.mark.parametrize('beside', [False, True], ids=['alone', 'beside a new species'])
+def test_second_result_without_a_structure_leaves_the_old_entry(tmp_path, caplog, beside):
+    """An entry that is refused takes no place, also if the entry of another species gets in."""
+    caplog.set_level(logging.INFO)
+    entries, own_changed, _ = _append_second_result(tmp_path, 's0_CH4O', source_entries=[
+        _make_thermo_entry(1, 's0_CH4O', None, -22.0), *([_make_thermo_entry(2, 's3_CH4', 'C', -17.0)] if beside else [])])
+    assert entries == [(2, 's1_C2H6', -5.0), (4, 's0_CH4O', -11.0), (7, 's2_H2O', -57.0),
+                       *([(8, 's3_CH4', -17.0)] if beside else [])]
+    assert own_changed is beside
+    assert 'earlier iteration' not in caplog.text

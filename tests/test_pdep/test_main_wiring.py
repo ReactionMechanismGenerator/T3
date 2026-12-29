@@ -59,7 +59,8 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               )
 from arc.common import read_yaml_file, save_yaml_file
 
-from tests.common import run_minimal
+from tests.common import pass_as_arcs_scheduler, run_minimal
+from tests.test_main import run_arc_up_to_its_constructor
 from tests.test_pdep._wiring_helpers import (CONDITION,
                                              FIXTURE_ITERATION_1,
                                              NETWORK_NAME,
@@ -817,6 +818,35 @@ class TestQueuePdepTransitionStates(object):
         assert second[0].status == JOIN_STATUS_ALREADY_PRESENT
         assert second[0].expected_artifact_path is None
         assert second[0].t3_reaction_key == first[0].t3_reaction_key
+
+    @pytest.mark.parametrize('status', list(T3Status))
+    def test_old_partner_is_a_well_of_the_network(self, tmp_path, monkeypatch, status):
+        """Test that ARC gets the well that two path reactions share again, for the one of a later iteration.
+
+        ``TS1`` (``CH2(S)(53) + C3rad(4) <=> C4rad(5)``) is queued in iteration 1 and ``TS2``
+        (``H(34) + C4ene(26) <=> C4rad(5)``) in iteration 2. ``C4rad(5)`` is the only product of the second one,
+        so without it ARC would go on with a reaction without products.
+        """
+        t3 = _build_t3(tmp_path)
+        kwargs = dict(network=parse_pdep_network_file(_network_path(t3)),
+                      structures=_sa_dict_with_ts1_structures(t3)['structures'],
+                      network_name=NETWORK_NAME)
+        first, = t3.queue_pdep_transition_states(selection=_selection(['TS1']), **kwargs)
+        assert first.status == JOIN_STATUS_QUEUED
+        assert [species.qm_label for species in t3.species.values()] == ['s0_CH2', 's1_C3H7', 's2_C4H9']
+        for species in t3.species.values():
+            species.t3_status = status
+        t3.iteration = 2
+        t3.set_paths()
+        t3.qm['species'], t3.qm['reactions'], t3.pdep_ts_join_records = list(), list(), list()
+
+        second, = t3.queue_pdep_transition_states(selection=_selection(['TS2']), **kwargs)
+        assert second.status == JOIN_STATUS_QUEUED
+        got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+        assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s3_H', 's4_C4H8'], ['s2_C4H9'])]
+        assert got['reactions'][0].ts_label == second.arc_ts_label
+        assert [species.label for species in got['species']] == ['s3_H', 's4_C4H8', 's2_C4H9']
+        assert [species.t3_status for species in t3.species.values()] == [status] * 3 + [T3Status.PENDING] * 2
 
     def test_offering_the_same_network_twice_in_one_iteration_is_idempotent(self, tmp_path, monkeypatch):
         """Test the common path: several sensitive PDep reactions belong to the same network.
@@ -1865,7 +1895,7 @@ class TestProcessArcRunFinalizationWiring(object):
         must NOT invoke append_to_rmg_libraries again -- doing so would append the same converged
         results to the RMG libraries a second time."""
         t3 = _build_t3(tmp_path)
-        t3.species = {0: T3Species(label='dummy', smiles='[OH]')}
+        t3.species = {0: T3Species(label='dummy', qm_label='dummy', smiles='[OH]')}
         _write_arc_info(t3, species=[{'label': 'dummy', 'success': True}])
         calls = []
         monkeypatch.setattr(t3_main, 'append_to_rmg_libraries', lambda **kwargs: calls.append(1))

@@ -56,7 +56,9 @@ t3:
                              # default: None
     max_rmg_iterations: null  # optional, maximum number of internal RMG iterations, default: None
     library_name: T3lib  # optional, name of the RMG libraries T3 creates and saves as output,
-                         # default: 'T3lib'
+                         # default: 'T3lib'. If ARC computes the thermo of a species twice, the first
+                         # value stays there, unless ARC marked it as not reliable and the later value
+                         # has no mark: then the later one takes its place.
     shared_library_name: T3_shared  # optional, name of RMG libraries (kinetics and thermo) created
                                     # inside the respective RMG database paths that several T3
                                     # concurrent projects may share, default: None. A thermo entry
