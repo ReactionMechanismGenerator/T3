@@ -32,6 +32,7 @@ from tests.test_pdep.test_me_success import (CONDA_RUN_FAILURE,
                                              QUOTED_TRACEBACK_LINES,
                                              TOOL_STDERR_LINES,
                                              TRACEBACK_LINES,
+                                             UNDECODABLE_STDERR,
                                              RecordingLogger)
 
 PDEP_ME_DIR = os.path.join(TEST_DATA_BASE_PATH, 'pdep_me')
@@ -298,6 +299,29 @@ class TestArkaneMESolverAdapterStderr(object):
         assert succeeded is True, adapter.me_success_result.reasons
         assert os.path.getsize(os.path.join(adapter.output_directory, 'stderr.log')) == 0
         assert logger.warnings == list()
+
+    def test_undecodable_stderr_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch):
+        """Bytes in stderr.log that are no valid text raise no error; the rest of the text is told."""
+        write_output = _fake_run_arkane_job_writing(SUCCESS_OUTPUT)
+
+        def _fake(input_file, output_directory, **kwargs):
+            job_ran = write_output(input_file, output_directory, **kwargs)
+            with open(os.path.join(output_directory, 'stderr.log'), 'wb') as f:
+                f.write(UNDECODABLE_STDERR)
+            return job_ran
+
+        monkeypatch.setattr('t3.pdep.mesolver.arkane.run_arkane_job', _fake)
+        logger = RecordingLogger()
+        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='CSE',
+                                        logger=logger,
+                                        )
+        succeeded = adapter.solve()
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert len(logger.warnings) == 1, logger.warnings
+        assert 'Fontconfig error: ' in logger.warnings[0]
+        assert ' No writable cache directories' in logger.warnings[0]
 
 
 class TestArkaneMESolverAdapterExpectedReactions(object):

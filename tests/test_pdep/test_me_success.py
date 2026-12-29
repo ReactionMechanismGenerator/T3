@@ -57,6 +57,8 @@ QUOTED_TRACEBACK_LINES = ['# >>>>>>>>>>>>>>>>>>>>>> ERROR REPORT <<<<<<<<<<<<<<<
 CONDA_RUN_FAILURE = ('ERROR conda.cli.main_run:execute(172): `conda run python -m arkane input.py` failed. '
                      '(See above for error)')
 CONDA_RUN_FAILURE_REASON = 'The command that ran Arkane ended with a non-zero status (reported by conda).'
+# A line of a tool with two bytes that are no valid text.
+UNDECODABLE_STDERR = b'Fontconfig error: \xff\xfe No writable cache directories\n'
 
 
 class RecordingLogger:

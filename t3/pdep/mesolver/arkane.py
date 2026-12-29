@@ -155,7 +155,7 @@ class ArkaneMESolverAdapter(MESolverAdapter):
 
         stderr_text = None
         if os.path.isfile(stderr_path):
-            with open(stderr_path, 'r') as f:
+            with open(stderr_path, 'r', errors='replace') as f:
                 stderr_text = f.read()
 
         # ``run_arkane_job`` reports a truthy/falsy ArkaneJobResult rather than a raw exit status,

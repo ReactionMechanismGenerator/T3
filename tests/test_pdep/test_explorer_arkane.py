@@ -24,6 +24,7 @@ from tests.test_pdep.test_me_success import (CONDA_RUN_FAILURE,
                                              QUOTED_TRACEBACK_LINES,
                                              TOOL_STDERR_LINES,
                                              TRACEBACK_LINES,
+                                             UNDECODABLE_STDERR,
                                              RecordingLogger)
 
 # A minimal RMG P-dep network fixture, structurally identical to
@@ -1568,6 +1569,27 @@ class TestArkaneExplorerAdapterStderr:
         assert adapter.reasons[0] == CONDA_RUN_FAILURE_REASON
         assert CONDA_RUN_FAILURE in adapter.reasons[1]
         assert logger.warnings == list()
+
+    def test_undecodable_stderr_beside_a_good_run_is_a_warning(self, tmp_path, monkeypatch):
+        """Bytes in stderr.log that are no valid text raise no error; the rest of the text is told."""
+        logger = RecordingLogger()
+        adapter = _build_adapter(tmp_path, monkeypatch, logger=logger)
+        write_files = _make_fake_run_arkane_job(success=True,
+                                                output_files={'output.py': VALID_OUTPUT_PY},
+                                                final_files={'network0_full.py': VALID_NETWORK_PY})
+
+        def _fake(input_file, output_directory, **kwargs):
+            job_ran = write_files(input_file, output_directory, **kwargs)
+            with open(os.path.join(output_directory, 'stderr.log'), 'wb') as f:
+                f.write(UNDECODABLE_STDERR)
+            return job_ran
+
+        monkeypatch.setattr('t3.pdep.explorer.arkane.run_arkane_job', _fake)
+        succeeded = adapter.explore()
+        assert succeeded is True, adapter.reasons
+        assert len(logger.warnings) == 1, logger.warnings
+        assert 'Fontconfig error: ' in logger.warnings[0]
+        assert ' No writable cache directories' in logger.warnings[0]
 
 
 class TestArkaneExplorerAdapterGetKTP:

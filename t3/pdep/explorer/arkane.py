@@ -444,7 +444,7 @@ class ArkaneExplorerAdapter(PESExplorerAdapter):
         # signals, so it is judged after them, below.
         stderr_text = ''
         if os.path.isfile(stderr_path):
-            with open(stderr_path, 'r') as f:
+            with open(stderr_path, 'r', errors='replace') as f:
                 stderr_text = f.read()
         stderr_lines = real_stderr_lines(stderr_text)
         if has_conda_run_failure(stderr_text):
