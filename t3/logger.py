@@ -283,6 +283,18 @@ class Logger(object):
             self.log(f'{key}: {reaction.qm_label} '
                      f'(status: {reaction.t3_status})')
 
+    def log_missing_sa_summary(self,
+                               summaries: dict[int, str],
+                               ):
+        """
+        Log which iterations picked without the sensitivity coefficients of the observables, at any verbosity. Log
+        nothing if there are none.
+
+        Args:
+            summaries (Dict[int, str]): One line of text per T3 iteration that lacks them.
+        """
+        self._log_iteration_lines('Picks Without Sensitivity Coefficients', summaries)
+
     def log_idt_refusals_summary(self,
                                  summaries: dict[int, str],
                                  ):

@@ -3,7 +3,9 @@ The choice of the most sensitive parameters, and a check of their coefficients t
 
 The solver's sensitivity coefficients can be wrong with no error and no warning, while its mole fractions are right.
 The check runs the same reactor without sensitivities, with one chosen parameter changed up and down, and compares the
-central finite difference with the coefficient. It reports; it never changes the choice.
+central finite difference with the coefficient. It reports the number of mismatches and changes nothing itself. After a
+first try T3 takes the coefficients all the same; after a second try at a looser tolerance, a mismatch means that it
+takes none.
 
 With the energy on, two things differ. A change of a rate by 1 % moves an ignition by more than its own width, so the step is
 the smaller, the larger the coefficients are. And all coefficients in the front of an ignition share one factor, how far the
@@ -287,7 +289,7 @@ def check_sa_coefficients(adapter: SimulateAdapter,
                           sa_dict: dict,
                           sensitivity: dict,
                           logger: Logger,
-                          ) -> None:
+                          ) -> int | None:
     """
     Check the coefficients of the chosen parameters and log the result: one line, and one warning if there is a mismatch.
     ``sa_dict`` is not changed. The adapter's reactor is built anew, its results stay.
@@ -297,11 +299,14 @@ def check_sa_coefficients(adapter: SimulateAdapter,
         sa_dict (dict): The SA dictionary.
         sensitivity (dict): The ``sensitivity`` block of the T3 input.
         logger (Logger): T3's logger.
+
+    Returns:
+        int | None: The number of mismatches, ``None`` if no coefficient was checked.
     """
     name = type(adapter).__name__
     if not adapter.supports_sa_check:
         logger.info(f'The sensitivity coefficients of {name} are not checked against finite differences.')
-        return
+        return None
     start = time.perf_counter()
     checks, not_checked = compare_with_finite_differences(adapter, sa_dict, sensitivity)
     mismatches = find_mismatches(checks, sensitivity['SA_threshold'])
@@ -320,3 +325,4 @@ def check_sa_coefficients(adapter: SimulateAdapter,
                        f'{worst.observable} to {label}, at {worst.time:.4g} s: the coefficient is {worst.coefficient:.4g}, '
                        f'the finite difference is {worst.finite_difference:.4g}{scaled}. A tighter sensitivity atol may '
                        f'repair it.')
+    return len(mismatches) if checks else None

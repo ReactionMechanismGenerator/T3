@@ -10,6 +10,7 @@ import os
 import shutil
 import re
 import subprocess
+from types import SimpleNamespace
 from unittest import mock
 
 import cantera as ct
@@ -37,6 +38,7 @@ from tests.test_pdep._wiring_helpers import (NETWORK_NAME,
                                              candidate_sa_path,
                                              network_path,
                                              )
+from tests.test_simulate.test_sensitivity_accuracy import CrawlingNetwork, StandingNetwork
 import t3.main as t3_main
 from t3.main import (T3,
                      RMGRunStatus,
@@ -47,8 +49,10 @@ from t3.main import (T3,
                      get_reaction_by_index,
                      get_species_label_by_structure)
 from t3.runners import rmg_runner as rmg_runner_module
+from t3.simulate import sa_check
 from t3.simulate.factory import simulate_factory
 from t3.utils.arc_status import NOTHING_RECORDED
+from t3.utils.cantera_network import SolverStalledError
 from t3.utils.rmg_shim import (Arrhenius,
                                Entry,
                                Library,
@@ -4248,6 +4252,190 @@ def test_first_stage_line_at_the_end_of_the_run(minimal_project_directory, monke
         log = f.read()
     assert re.findall(r'Iteration (\d+): (.*)', log) == [('2', 'three points ran longer')]
     assert log.index('three points ran longer') < log.index('Total T3 execution time:')
+
+
+def _execute_with_sa(project_directory: str,
+                     monkeypatch,
+                     bad_runs: int,
+                     network: type = CrawlingNetwork,
+                     mismatches: int = 0,
+                     idt: bool = True,
+                     **sensitivity,
+                     ) -> SimpleNamespace:
+    """
+    Execute two iterations of T3 with its own simulations and with stand-ins for RMG and ARC. The model of both
+    iterations is that of the stand-in for RMG, H is the observable, and the mixture ignites. ARC computes nothing, so
+    what is picked in iteration 1 can be picked in iteration 2 again.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        bad_runs (int): How many runs of the simulation for the observables have the bad ``network`` in iteration 2.
+        network (type, optional): The class of the bad network.
+        mismatches (int, optional): How many coefficients of iteration 2 the check calls a mismatch.
+        idt (bool, optional): Whether ignition times are asked for too.
+        **sensitivity: Further keys of the ``sensitivity`` block.
+
+    Returns:
+        SimpleNamespace: The T3 object, the ``error`` that left ``execute()``, the ``log``, and per iteration the
+        ``networks`` of the simulation for the observables, the ``sa_dict`` at the picks, the ``idt`` adapter, and the
+        ``paths``.
+    """
+    t3, _ = build_t3_for_loop(project_directory, max_iterations=2)
+    t3.rmg['model']['core_tolerance'] = [0.1, 0.01]
+    t3.rmg['reactors'][0]['termination_time'] = [0.5, 's']  # It ignites at 0.189 s.
+    for species in t3.rmg['species']:
+        species['SA_observable'] = species['label'] == 'H'
+    t3.t3['sensitivity'].update({'adapter': 'CanteraConstantUV', 'global_observables': ['IDT'] if idt else None,
+                                 'max_sa_workers': 1, 'idt_sa_top_rop_reactions': 2, 'idt_sa_top_rop_species': 1,
+                                 **sensitivity})
+    run = SimpleNamespace(t3=t3, error=None, networks=dict(), sa_dict=dict(), idt=dict(), paths=dict())
+    t3.run_arc = lambda arc_kwargs: arc_kwargs.update({'species': list(), 'reactions': list()})
+    t3.process_arc_run = lambda: None
+    real_network, real_find_mismatches = ct.ReactorNet, sa_check.find_mismatches
+    real_picks = t3.determine_species_and_reactions_to_calculate
+
+    def make_adapter(**kwargs):
+        run.paths[t3.iteration] = kwargs['paths']
+        adapter = simulate_factory(**kwargs)
+        if kwargs['simulate_method'] == 'CanteraIDT':
+            run.idt[t3.iteration] = adapter
+            return adapter
+        real_simulate, made = adapter.simulate, list()
+        run.networks[t3.iteration] = made
+
+        def make_network(reactors):
+            is_bad = t3.iteration == 2 and len(made) < bad_runs
+            made.append((network if is_bad else real_network)(reactors))
+            return made[-1]
+
+        def simulate():
+            with mock.patch.object(ct, 'ReactorNet', side_effect=make_network):
+                real_simulate()
+
+        adapter.simulate = simulate
+        return adapter
+
+    def pick():
+        run.sa_dict[t3.iteration] = t3.sa_dict
+        return real_picks()
+
+    monkeypatch.setattr(t3_main, 'simulate_factory', make_adapter)
+    monkeypatch.setattr(sa_check, 'find_mismatches', lambda checks, threshold: checks[:mismatches]
+                        if mismatches and t3.iteration == 2 else real_find_mismatches(checks, threshold))
+    t3.determine_species_and_reactions_to_calculate = pick
+    try:
+        t3.execute()
+    except Exception as e:
+        run.error = e
+    with open(os.path.join(project_directory, 't3.log')) as f:
+        run.log = f.read()
+    return run
+
+
+def _reasons_of_the_observable(t3: T3) -> list[str]:
+    """The reasons of T3's species and reactions that come from the coefficients of H."""
+    return [reason for entry in list(t3.species.values()) + list(t3.reactions.values()) for reason in entry.reasons
+            if ' for H(3)' in reason]
+
+
+def _sa_file(run: SimpleNamespace, iteration: int) -> dict:
+    """The content of the file with the coefficients of an iteration."""
+    return read_yaml_file(run.paths[iteration]['SA coefficients'])
+
+
+def _assert_goes_on_without_sa(run: SimpleNamespace, reason: str) -> None:
+    """
+    T3 came to its normal end. Iteration 1 has coefficients and picks from them; iteration 2 has none, says so with the
+    ``reason`` in its file and in the log, and has its ignition time and the sensitivities of that.
+    """
+    assert run.error is None
+    assert run.sa_dict[1]['kinetics'] and run.sa_dict[2] is None
+    reasons = _reasons_of_the_observable(run.t3)
+    assert reasons and all(reason_of_pick.startswith('(i 1) ') for reason_of_pick in reasons)
+    assert sorted(_sa_file(run, 1)) == ['conditions', 'metadata']
+    content = _sa_file(run, 2)
+    assert list(content) == ['metadata'] and content['metadata']['iteration'] == 2
+    assert reason in content['metadata']['no_coefficients']
+    idt = run.idt[2]
+    assert idt.reactor_idt_dict[0][0][1.0][1000.0] == pytest.approx(0.189, rel=1e-2)
+    assert idt.idt_sa_dict['kinetics']['IDT'][0][0][1.0][1000.0]
+    assert os.path.isfile(run.paths[2]['SA IDT dict'])
+    errors = [line for line in run.log.splitlines() if line.startswith('ERROR: T3 goes on without ')]
+    assert len(errors) == 1 and 'of H in iteration 2' in errors[0] and reason in errors[0]
+    assert "T3's sa_dict was None" not in run.log
+    end = run.log[run.log.index('Reactions Summary:'):]
+    assert len(re.findall(r'Iteration 2: .*sensitivity coefficients of H', end)) == 1 and 'Iteration 1:' not in end
+    # What a later reader gets from this file is "none" too, also if it has other coefficients at hand.
+    run.t3.paths, run.t3.sa_dict = run.paths[2], run.sa_dict[1]
+    run.t3.load_sa_coefficients()
+    assert run.t3.sa_dict is None
+
+
+def test_without_sa_t3_goes_on_after_two_crawls(minimal_project_directory, monkeypatch):
+    """The simulation for the observables crawls in both tries, and ignition times are asked for: T3 goes on."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=2)
+    _assert_goes_on_without_sa(run, reason='crawls after the ignition')
+    assert [network.atol_sensitivity for network in run.networks[2]] == [1e-6, 1e-4]
+
+
+def test_without_sa_as_the_only_source_of_picks_t3_ends(minimal_project_directory, monkeypatch):
+    """The same without ignition times: nothing else could pick, so the error ends T3, after the second try."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=2, idt=False)
+    assert isinstance(run.error, SolverStalledError) and 'crawls after the ignition' in str(run.error)
+    assert [network.atol_sensitivity for network in run.networks[2]] == [1e-6, 1e-4]
+    assert list(run.sa_dict) == [1]
+    assert f'ERROR: T3 stops on an error. SolverStalledError: {run.error}' in run.log
+
+
+@pytest.mark.parametrize('idt', [True, False], ids=['ignition too', 'only source'])
+def test_without_sa_that_the_check_refuses_after_a_second_try(minimal_project_directory, monkeypatch, idt):
+    """The second try comes to its end, but two of its coefficients are a mismatch: as if it had crawled too."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=1, mismatches=2, idt=idt)
+    assert [network.atol_sensitivity for network in run.networks[2]][:2] == [1e-6, 1e-4]
+    if idt:
+        _assert_goes_on_without_sa(run, reason='2 mismatches')
+        assert _sa_file(run, 2)['metadata']['looser_run']['checked'] is True
+    else:
+        assert isinstance(run.error, SolverStalledError) and '2 mismatches' in str(run.error)
+        assert list(run.sa_dict) == [1]
+
+
+def test_without_sa_check_the_looser_coefficients_are_used(minimal_project_directory, monkeypatch):
+    """The second try comes to its end, and the user wants no check: T3 picks from it; the log and the record say so."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=1, idt=False, check_coefficients=False)
+    assert run.error is None
+    assert run.sa_dict[2]['kinetics']
+    assert any(reason.startswith('(i 2) ') for reason in _reasons_of_the_observable(run.t3))
+    assert 'looser_run' not in _sa_file(run, 1)['metadata']
+    content = _sa_file(run, 2)
+    assert content['conditions']
+    assert content['metadata']['looser_run'] == {'atol': 1e-4, 'first_atol': 1e-6, 'conditions': '1 of 1',
+                                                 'from_condition': 'T = 1000 K, P = 1 bar', 'checked': False}
+    warnings = [line for line in run.log.splitlines() if 'looser and not checked' in line]
+    assert len(warnings) == 1 and warnings[0].startswith('WARNING: ')
+    assert 'ERROR' not in run.log
+
+
+def test_without_sa_second_try_a_mismatch_only_warns(minimal_project_directory, monkeypatch):
+    """A mismatch after a first try: one warning, T3 picks from the coefficients, and the record has no second try."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=0, mismatches=2, idt=False)
+    assert run.error is None
+    assert run.sa_dict[2]['kinetics']
+    assert any(reason.startswith('(i 2) ') for reason in _reasons_of_the_observable(run.t3))
+    content = _sa_file(run, 2)
+    assert content['conditions'] and sorted(content['metadata']) == ['adapter', 'iteration', 'observables']
+    warnings = [line for line in run.log.splitlines() if line.startswith('WARNING') and 'finite differences' in line]
+    assert len(warnings) == 1 and warnings[0].startswith('WARNING: 2 of ')
+    assert 'ERROR' not in run.log
+
+
+def test_without_sa_t3_goes_on_at_a_given_temperature(minimal_project_directory, monkeypatch):
+    """At a given temperature a run that stands still has no second try. T3 goes on without its coefficients too."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=1, network=StandingNetwork,
+                           adapter='CanteraConstantTP')
+    _assert_goes_on_without_sa(run, reason='no second try at a given temperature')
+    assert [network.atol_sensitivity for network in run.networks[2]] == [1e-14]
 
 
 def test_arc_verdict_causes_survive_a_restart(minimal_project_directory, monkeypatch):

@@ -130,6 +130,7 @@ from t3.schema import InputBase, T3Options
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import _registered_simulate_adapters, simulate_factory
 from t3.simulate.sa_check import check_sa_coefficients, get_top_sa_parameters
+from t3.utils.cantera_network import SolverStalledError
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.arc_status import (NOTHING_RECORDED,
                                  read_arc_failure_causes,
@@ -478,7 +479,10 @@ class T3:
         rmg_species (List[T3Species]): Entries are RMG species objects in the model core for a certain T3 iteration.
         rmg_reactions (List[T3Reaction]): Entries are RMG reaction objects in the model core for a certain T3 iteration.
         sa_observables (list): Entries are RMG species labels for the SA observables.
-        sa_dict (dict): Dictionary with keys of `kinetics`, `thermo`, and `time`.
+        sa_dict (dict): Dictionary with keys of `kinetics`, `thermo`, and `time`. ``None`` if the simulation of the
+                        present iteration gave no coefficients.
+        missing_sa_summaries (Dict[int, str]): What the picks lack, keyed by T3 iteration. An iteration has an entry if
+                                               T3 went on without the coefficients of the observables.
         idt_refusal_summaries (Dict[int, str]): What was logged on the IDT working points without a detected ignition,
                                                 keyed by T3 iteration. An iteration without such points has no entry.
         idt_partial_ignition_summaries (Dict[int, str]): The same for the IDT working points that ran to a later end.
@@ -499,6 +503,7 @@ class T3:
         qm = qm or {}
         self.sa_dict = None
         self.sa_dict_idt = None
+        self.missing_sa_summaries = dict()
         self.idt_refusal_summaries = dict()
         self.idt_partial_ignition_summaries = dict()
         self.named_pending_labels = set()
@@ -684,8 +689,9 @@ class T3:
         run follows. The other steps are not cut: the limit is checked at the end of each iteration.
         If RMG was stopped before it wrote its model, that error is logged, and raised at the end. So is any other
         error that ends the iterations, and its traceback is logged too.
-        The species and reaction summaries, those of the IDT points that were refused or ran to a later end, and what
-        was not refined, are logged in each of these cases.
+        The species and reaction summaries, those of the iterations without the sensitivity coefficients of the
+        observables and of the IDT points that were refused or ran to a later end, and what was not refined, are logged
+        in each of these cases.
 
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
@@ -706,6 +712,7 @@ class T3:
 
             self.logger.log_species_summary(species_dict=self.species)
             self.logger.log_reactions_summary(reactions_dict=self.reactions)
+            self.logger.log_missing_sa_summary(summaries=self.missing_sa_summaries)
             self.logger.log_idt_refusals_summary(summaries=self.idt_refusal_summaries)
             self.logger.log_idt_partial_ignitions_summary(summaries=self.idt_partial_ignition_summaries)
             self.logger.log_refinement_outcome(species_dict=self.species, reactions_dict=self.reactions)
@@ -786,13 +793,8 @@ class T3:
                                                         sa_rtol=self.t3['sensitivity']['rtol'],
                                                         global_observables=None,
                                                         )
-                    simulate_adapter.simulate()
-                    self.sa_dict = simulate_adapter.get_sa_coefficients()
-                    if self.sa_dict is not None:
-                        self.dump_sa_coefficients()
-                        self.check_sa_coefficients(simulate_adapter)
-                if self.t3['sensitivity']['global_observables'] is not None \
-                        and any(go.lower() == 'idt' for go in self.t3['sensitivity']['global_observables']):
+                    self._simulate_observables(simulate_adapter)
+                if self._ignition_times_are_asked_for():
                     idt_simulate_adapter = simulate_factory(simulate_method='CanteraIDT',
                                                             t3=self.t3,
                                                             rmg=self.rmg,
@@ -3015,9 +3017,9 @@ class T3:
             if input_species['observable'] or input_species['SA_observable']:
                 sa_observables_exist = True
                 break
-        idt_sa_enabled = self.t3['sensitivity'] is not None \
-            and self.t3['sensitivity']['global_observables'] is not None \
-            and any(go.lower() == 'idt' for go in self.t3['sensitivity']['global_observables'])
+        # If T3 goes on without the coefficients of the observables, there is nothing to pick by, and the log says why.
+        sa_observables_exist = sa_observables_exist and self.iteration not in self.missing_sa_summaries
+        idt_sa_enabled = self._ignition_times_are_asked_for()
 
         if self.t3['options']['collision_violators_thermo'] or self.t3['options']['collision_violators_rates']:
             coll_vio_spc_keys, coll_vio_rxn_keys = self.determine_species_and_reactions_based_on_collision_violators()
@@ -3080,22 +3082,84 @@ class T3:
             self.logger.log_reactions_to_calculate(reaction_keys, self.reactions)
         return additional_calcs_required
 
-    def check_sa_coefficients(self, simulate_adapter: SimulateAdapter) -> None:
+    def _ignition_times_are_asked_for(self) -> bool:
+        """Whether the ignition delay time is among the global observables, so that T3 can pick by its sensitivities."""
+        if self.t3['sensitivity'] is None:
+            return False
+        return any(go.lower() == 'idt' for go in self.t3['sensitivity']['global_observables'] or list())
+
+    def _simulate_observables(self, simulate_adapter: SimulateAdapter) -> None:
+        """
+        Run the simulation that gives the sensitivity coefficients of the observables, check them, and save them.
+
+        The simulation fails if its solver crawls or stands still, with the energy on in a second try too, or if the
+        check finds a mismatch among the coefficients of a second try. T3 then goes on without coefficients if ignition
+        times are asked for: these do not depend on this simulation. ``self.sa_dict`` is ``None`` then, not that of an
+        earlier iteration, and the file of the iteration has the reason. If this simulation is the only source of picks,
+        T3 would end as if nothing were left to compute, so the error ends it.
+
+        Args:
+            simulate_adapter (SimulateAdapter): The adapter of the simulation.
+
+        Raises:
+            SolverStalledError: If the simulation failed and no ignition times are asked for.
+        """
+        error, second_try = None, None
+        try:
+            simulate_adapter.simulate()
+        except SolverStalledError as e:
+            error = e
+            reason = str(e) if simulate_adapter.energy_on else f'There is no second try at a given temperature. {e}'
+        else:
+            self.sa_dict = simulate_adapter.get_sa_coefficients()
+            if self.sa_dict is None:
+                return
+            if simulate_adapter.sa_second_try is None:
+                self.dump_sa_coefficients()
+                self.check_sa_coefficients(simulate_adapter)
+                return
+            mismatches = self.check_sa_coefficients(simulate_adapter)
+            second_try = {**simulate_adapter.sa_second_try, 'checked': mismatches is not None}
+            tolerances = f'sensitivity atol = {second_try["atol"]:g} in place of {second_try["first_atol"]:g}'
+            if mismatches:
+                reason = f'The coefficients of the second try, with {tolerances}, differ from their finite ' \
+                         f'differences: {mismatches} mismatches.'
+                error = SolverStalledError(reason)
+            elif mismatches is None:
+                self.logger.warning(f'The sensitivity coefficients of iteration {self.iteration} are looser and not '
+                                    f'checked, from {second_try["from_condition"]} on: {tolerances}.')
+        if error is None:
+            self.dump_sa_coefficients(second_try=second_try)
+            return
+        self.sa_dict = None
+        if not self._ignition_times_are_asked_for():
+            raise error
+        observables = ', '.join(self.sa_observables)
+        self.missing_sa_summaries[self.iteration] = f'the picks lack the sensitivity coefficients of {observables}'
+        self.logger.error(f'T3 goes on without the sensitivity coefficients of {observables} in iteration '
+                          f'{self.iteration}, and picks nothing by them. {reason}')
+        self.dump_sa_coefficients(second_try=second_try, no_coefficients=reason)
+
+    def check_sa_coefficients(self, simulate_adapter: SimulateAdapter) -> int | None:
         """
         Compare the coefficients of the parameters that T3 takes from ``self.sa_dict`` with finite differences, and log the
         result, see :func:`t3.simulate.sa_check.check_sa_coefficients`. A check that fails does not end the run.
 
         Args:
             simulate_adapter (SimulateAdapter): The adapter that gave the coefficients.
+
+        Returns:
+            int | None: The number of mismatches, ``None`` if nothing was checked.
         """
         if not self.t3['sensitivity']['check_coefficients']:
-            return
+            return None
         try:
-            check_sa_coefficients(simulate_adapter, self.sa_dict, self.t3['sensitivity'], self.logger)
+            return check_sa_coefficients(simulate_adapter, self.sa_dict, self.t3['sensitivity'], self.logger)
         except Exception as e:
             self.logger.warning(f'The sensitivity coefficients could not be checked against finite differences: '
                                 f'{e.__class__.__name__}: {e}')
             self.logger.debug(traceback.format_exc())
+            return None
 
     def _warn_about_pending_entries(self) -> None:
         """
@@ -4833,7 +4897,10 @@ class T3:
             self.logger.warning(f'Flux-diagram generation failed: {e.__class__.__name__}: {e}')
             self.logger.debug(traceback.format_exc())
 
-    def dump_sa_coefficients(self):
+    def dump_sa_coefficients(self,
+                             second_try: dict | None = None,
+                             no_coefficients: str | None = None,
+                             ):
         """
         Save the SA coefficients dictionary to a YAML file for user evaluation
         and future restart support. The file is adapter-agnostic and stores both
@@ -4841,16 +4908,27 @@ class T3:
 
         Metadata is written first so it appears at the top of the file,
         followed by the SA data (time, kinetics, thermo).
+
+        Args:
+            second_try (dict, optional): The tolerances of a second try, for the metadata.
+            no_coefficients (str, optional): Why T3 has no coefficients. The file then has the metadata alone.
         """
-        if self.sa_dict is None:
+        if self.sa_dict is None and no_coefficients is None:
             return
         sa_path = self.paths['SA coefficients']
         os.makedirs(os.path.dirname(sa_path), exist_ok=True)
         metadata = {
             'adapter': self.t3['sensitivity']['adapter'],
             'iteration': self.iteration,
-            'observables': list({obs for cond in self.sa_dict.get('kinetics', []) for obs in cond}),
+            'observables': list(self.sa_observables) if no_coefficients is not None
+            else list({obs for cond in self.sa_dict.get('kinetics', []) for obs in cond}),
         }
+        if second_try is not None:
+            metadata['looser_run'] = second_try
+        if no_coefficients is not None:
+            metadata['no_coefficients'] = no_coefficients
+            save_yaml_file_ordered(path=sa_path, content={'metadata': metadata})
+            return
         content = sa_dict_to_yaml(self.sa_dict, metadata=metadata)
         save_yaml_file_ordered(path=sa_path, content=content, top_keys=['metadata'])
         self.logger.info(f'SA coefficients saved to {sa_path}')
@@ -4858,7 +4936,8 @@ class T3:
     def load_sa_coefficients(self):
         """
         Load SA coefficients from the YAML file written by ``dump_sa_coefficients``.
-        Intended for restart support.
+        Intended for restart support. If the file says that the iteration has no coefficients, ``self.sa_dict`` is
+        ``None``.
         """
         sa_path = self.paths['SA coefficients']
         if not os.path.isfile(sa_path):
@@ -4866,7 +4945,8 @@ class T3:
         raw = read_yaml_file(path=sa_path)
         if raw is not None:
             self.sa_dict = sa_dict_from_yaml(raw)
-            self.logger.info(f'SA coefficients loaded from {sa_path}')
+            self.logger.info(f'SA coefficients loaded from {sa_path}' if self.sa_dict is not None
+                             else f'There are no SA coefficients in {sa_path}: {raw["metadata"]["no_coefficients"]}')
 
     def dump_species_and_reactions(self):
         """

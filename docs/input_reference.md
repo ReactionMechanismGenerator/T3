@@ -121,11 +121,25 @@ t3:
                                  # At a given temperature there is no second try: the default is tight there
                                  # because a looser value can change the ranking. 'CanteraIDT' and
                                  # 'CanteraRCM' have none either.
+                                 # The metadata of SA/sa_coefficients.yml say under looser_run which values
+                                 # were used, from which condition on, at how many conditions, and whether
+                                 # the coefficients were checked (see check_coefficients).
+                                 # If the second try fails too, or if a run at a given temperature stands
+                                 # still, T3 has no coefficients of the observables in this iteration. With
+                                 # 'IDT' among the global_observables T3 goes on and picks by the ignition
+                                 # times alone: t3.log has an error with the reason and names the iteration
+                                 # again at its end, and the file has no_coefficients with the reason, and
+                                 # no coefficients. Without 'IDT' there is nothing else to pick by, and T3
+                                 # ends with the error.
     check_coefficients: true  # optional, default: true. After the simulation, compare the coefficients of
                               # the species and reactions that T3 takes with finite differences: the same
                               # reactor without SA, with each parameter changed up and down. t3.log gets one
                               # line with the number of mismatches and the time it took, and a warning if
-                              # there are any. The choice does not change.
+                              # there are any. After a first try the choice does not change. After a second
+                              # try (see atol_second_try_factor) this check decides: with a mismatch T3 does
+                              # not use the coefficients, as if the second try had failed. If it is turned
+                              # off, or cannot be made, T3 uses them, and t3.log has a warning that they are
+                              # looser and not checked.
                               # At a given temperature, a rate coefficient changes by 1 % and an enthalpy
                               # by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes
                               # are smaller, since 1 % moves an ignition by more than its width, and all
