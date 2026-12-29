@@ -210,6 +210,7 @@ t3:
                                 #   If the size of this slope is under 0.09, the point has its ignition
                                 #   delay but no coefficients, and t3.log has a warning with the point
                                 #   and the slope. This does not mean that the delay is not sensitive.
+                                #   If no point that ignites has coefficients, T3 stops with an error.
                                 #   SA/sa_idt_report.yaml has the slope of each point that ignites, as
                                 #   observable_slope.
                                 # 'adjoint': deprecated alias of 'forward', runs the same method and warns

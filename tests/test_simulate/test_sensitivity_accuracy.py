@@ -1207,24 +1207,78 @@ def test_delay_coefficients_by_a_slow_temperature_rise(tmp_path):
     assert point['observable_slope'] == pytest.approx(0.12, abs=0.005)
 
 
+def _slopes(*slopes):
+    """Give these slopes to the igniting points, in the order of their runs. ``None`` leaves a point its real slope."""
+    return mock.patch.object(cantera_idt, 'log_slope', wraps=cantera_idt.log_slope,
+                             side_effect=[mock.DEFAULT if slope is None else slope for slope in slopes])
+
+
+def _t3_log_lines(tmp_path, level):
+    """The lines of t3.log that begin a message of the level, 'WARNING' or 'ERROR', for a T3 made in ``tmp_path``."""
+    lines = (tmp_path / 'project' / 't3.log').read_text().splitlines()
+    return [line for line in lines if line.startswith(f'{level}: ')]
+
+
 @pytest.mark.parametrize('slope', [0.05, -0.05, 0.0, float('nan'), float('inf'), float('-inf')])
-def test_delay_coefficients_need_a_slope(tmp_path, caplog, slope):
+def test_delay_coefficients_need_a_slope(tmp_path, slope):
     """
-    The observable hardly changes at the ignition, or its slope is not a finite number: the point has its ignition time
-    and no entry among the coefficients, not an entry without values. One warning names the point, the observable and
-    the slope.
+    At the first of three points the observable hardly changes at the ignition, or its slope is not a finite number: the
+    point has its ignition time and no entry among the coefficients, not an entry without values. One warning in t3.log
+    names the point, the observable and the slope. The two other points have their coefficients.
     """
-    with mock.patch.object(cantera_idt, 'log_slope', return_value=slope), \
-            caplog.at_level('INFO', logger='t3.simulate.cantera_idt'):
-        adapter, reactor = _run_delay_sa(tmp_path, 'forward', H2_MODEL, H2_IGNITION_MIX, 1000, 1)
-    nothing = {'thermo': {'IDT': {0: {}}}, 'kinetics': {'IDT': {0: {}}}}
-    assert adapter.idt_sa_dict == read_yaml_file(adapter.paths['SA IDT dict']) == nothing
-    (point,) = reactor['points']
+    with _slopes(slope, None, None):
+        adapter, reactor = _run_delay_sa(tmp_path, 'forward', H2_MODEL, H2_IGNITION_MIX, [1000, 1050, 1100], 1)
+    for coefficients in (adapter.idt_sa_dict, read_yaml_file(adapter.paths['SA IDT dict'])):
+        for kind in ('thermo', 'kinetics'):
+            by_temperature = coefficients[kind]['IDT'][0][0][1]
+            assert set(by_temperature) == {1050, 1100} and all(by_temperature.values())
+    point = reactor['points'][0]
     assert point['idt'] == pytest.approx(0.378, rel=0.01) and point['refusal'] is None
     assert point['observable_slope'] == pytest.approx(slope, nan_ok=True)
-    (warning,) = [record.getMessage() for record in caplog.records if record.levelname == 'WARNING']
-    assert 'at 1 of 1 igniting points' in warning and 'OH(4)' in warning
+    (warning,) = [line for line in _t3_log_lines(tmp_path / 'forward', 'WARNING') if 'no coefficients' in line]
+    assert 'at 1 of 3 igniting points' in warning and 'OH(4)' in warning
     assert f'T=1000.0 K, P=1.0 bar, phi=None: {slope:.3g}' in warning
+    assert _t3_log_lines(tmp_path / 'forward', 'ERROR') == []
+
+
+@pytest.mark.parametrize('temperatures, igniting', [([1000], [1000]), ([800, 1000, 1050], [1000, 1050])])
+def test_delay_without_any_coefficient_ends_t3(tmp_path, temperatures, igniting):
+    """
+    No igniting point has a usable slope: an error ends T3, and is in t3.log with the number of these points. The report
+    with their slopes is written before. The point at 800 K does not ignite within ``max_idt``, and does not count.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=temperatures, idt_sa_method='forward', max_idt=0.5)
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    with _slopes(*[0.05 for _ in igniting]), pytest.raises(RuntimeError) as error:
+        adapter.get_sa_coefficients()
+    message = str(error.value)
+    assert f'any of the {len(igniting)} igniting points' in message
+    assert 'does not mean that nothing is sensitive' in message
+    assert 'idt_sa_method: brute_force' in message and 'idt_criterion' in message
+    assert _t3_log_lines(tmp_path, 'ERROR') == [f'ERROR: {message}']
+    (reactor,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    assert [point['T'] for point in reactor['points']] == temperatures
+    assert {point['T']: point['observable_slope'] for point in reactor['points'] if point['refusal'] is None} \
+        == {T: 0.05 for T in igniting}
+
+
+@pytest.mark.parametrize('slopes', [(0.05, None), (None, 0.05)])
+def test_delay_without_coefficients_in_one_reactor_is_no_error(tmp_path, slopes):
+    """Of two reactors, one has no coefficients and the other has: T3 goes on with those, and t3.log has a warning."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method='forward')
+    t3.rmg['reactors'].append({**t3.rmg['reactors'][0], 'T': 1050})
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    with _slopes(*slopes):
+        coefficients = adapter.get_sa_coefficients()
+    without, having = slopes.index(0.05), slopes.index(None)
+    for kind in ('thermo', 'kinetics'):
+        assert coefficients[kind]['IDT'][without] == {}
+        assert coefficients[kind]['IDT'][having][0][1][(1000, 1050)[having]]
+    (warning,) = [line for line in _t3_log_lines(tmp_path, 'WARNING') if 'no coefficients' in line]
+    assert f'reactor {without}: no coefficients at 1 of 1 igniting points' in warning
+    assert _t3_log_lines(tmp_path, 'ERROR') == []
 
 
 def test_delay_slope_of_an_observable():

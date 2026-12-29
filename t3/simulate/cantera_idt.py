@@ -1696,6 +1696,10 @@ class CanteraIDT(SimulateAdapter):
         The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and what its
         coefficients are, each point's ``idt_species`` and, if it ignited, its ``observable_slope``,
         and the runs of a point that ran to a later end.
+
+        Raises:
+            RuntimeError: If there are igniting points, and none of them in any reactor has coefficients. The files in
+                ``SA/`` are written before.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -1791,11 +1795,12 @@ class CanteraIDT(SimulateAdapter):
                     sa_node.setdefault(key_phi, {}).setdefault(P, {}).setdefault(T, {})
                     sa_node[key_phi][P][T].update(sa_data)
             if without_coefficients:
-                py_logger.warning(f"Forward SA, reactor {r}: no coefficients at {len(without_coefficients)} of "
-                                  f"{reactor_report['igniting']} igniting points, so T3 cannot tell what these "
-                                  f"ignition delays are sensitive to. {observable} does not show there how the "
-                                  f"ignition moves: d ln({observable}) / d ln(t) has to be a finite number with a size "
-                                  f"of at least {MIN_OBSERVABLE_SLOPE:g}. It is, at {'; '.join(without_coefficients)}.")
+                (self.logger or py_logger).warning(
+                    f"Forward SA, reactor {r}: no coefficients at {len(without_coefficients)} of "
+                    f"{reactor_report['igniting']} igniting points, so T3 cannot tell what these ignition delays are "
+                    f"sensitive to. {observable} does not show there how the ignition moves: d ln({observable}) / "
+                    f"d ln(t) has to be a finite number with a size of at least {MIN_OBSERVABLE_SLOPE:g}. It is, at "
+                    f"{'; '.join(without_coefficients)}.")
             if reactor_report['mismatched']:
                 py_logger.warning(f"Forward SA, reactor {r}: at {reactor_report['mismatched']} of "
                                   f"{reactor_report['igniting']} igniting points the ignition was located by another "
@@ -1811,6 +1816,16 @@ class CanteraIDT(SimulateAdapter):
             save_yaml_file(path=self.paths['SA IDT dict'], content=idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT report'], content=report)
+        n_igniting = sum(reactor_report['igniting'] for reactor_report in report['reactors'])
+        if n_igniting and not any(idt_sa_dict['kinetics']['IDT'].values()):
+            listed = f" Their slopes are listed in {self.paths['SA IDT report']}." if save_yaml else ''
+            message = (f'The forward IDT SA gave no coefficients at any of the {n_igniting} igniting points, so T3 '
+                       f'cannot pick what to calculate by the ignition delay. This does not mean that nothing is '
+                       f'sensitive.{listed} Use sensitivity.idt_sa_method: brute_force, or another '
+                       f'sensitivity.idt_criterion.')
+            # The error stops T3, so t3.log has to say why before it is raised.
+            (self.logger or py_logger).error(message)
+            raise RuntimeError(message)
         return self.idt_sa_dict
 
     def _map_experimental_composition(self, composition) -> tuple[dict | None, str | None]:
