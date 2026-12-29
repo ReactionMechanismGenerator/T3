@@ -456,6 +456,9 @@ class T3Sensitivity(BaseModel):
     # choice stays. After a second try, see atol_second_try_factor, T3 does not use them if there is a mismatch.
     check_coefficients: bool = True
     global_observables: list[Annotated[str, Field(min_length=2, max_length=3)]] | None = None
+    # The smallest size of a coefficient by which T3 takes a parameter. For an observable x it is d ln(x) / d ln(k), and
+    # for reactions alone: the species are ranked by enthalpy without a threshold. For the ignition delay, by either
+    # idt_sa_method, it is d ln(IDT) / d ln(k) for reactions and d ln(IDT) / dH for species, with H in kJ/mol.
     SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] = 0.01
     max_sa_workers: Annotated[int, Field(ge=1)] = 24
     pdep_SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] | None = 0.001

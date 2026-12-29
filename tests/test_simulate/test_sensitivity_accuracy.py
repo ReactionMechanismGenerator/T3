@@ -13,6 +13,7 @@ import re
 import shutil
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest import mock
 
 import cantera as ct
@@ -23,7 +24,7 @@ from arc.common import read_yaml_file
 from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from t3.main import T3
 from t3.schema import RMGSpecies, T3Sensitivity
-from t3.simulate import cantera_pfr, cantera_pfr_t_profile
+from t3.simulate import cantera_idt, cantera_pfr, cantera_pfr_t_profile
 from t3.simulate.cantera_base import Refusal, find_steepest_heating
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.cantera_idt import find_idt_index
@@ -1089,6 +1090,226 @@ def test_forward_report_of_a_refused_point_beside_points_that_ignite(tmp_path, o
     assert [point['T'] for point in ignited] == [1000.0, 1050.0]
     assert ignited[0]['idt'] == pytest.approx(0.37799, rel=1e-3)
     assert [OF_ANOTHER_RUN & point.keys() for point in ignited] == [set(), set()]
+
+
+# ---------------------------------------------------------------------------
+# The coefficients of a forward ignition run are those of the ignition delay
+# ---------------------------------------------------------------------------
+
+def _run_delay_sa(tmp_path, method, model, mix, T, P, **sensitivity):
+    """Run T3's IDT SA of one reactor. Returns the adapter and, for a forward run, the reactor in its report."""
+    t3 = _make_t3(tmp_path / method, model, mix, T=T, P=P, idt_sa_method=method, max_sa_workers=1, **sensitivity)
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.get_sa_coefficients()
+    return adapter, read_yaml_file(adapter.paths['SA IDT report']).get('reactors', [None])[0]
+
+
+def _delay_coefficients(adapter, T, P):
+    """All coefficients of one point, by their kind and then by the species or the reaction, counted from 0."""
+    coefficients = read_yaml_file(adapter.paths['SA IDT dict'])
+    return {kind: coefficients[kind]['IDT'][0][0][P][T] for kind in ('thermo', 'kinetics')}
+
+
+def _over_threshold(coefficients):
+    """The parameters of one kind that T3 takes at the default ``SA_threshold``, the largest coefficient first."""
+    threshold = T3Sensitivity().SA_threshold
+    over = [i for i, value in coefficients.items() if abs(value) >= threshold]
+    return sorted(over, key=lambda i: -abs(coefficients[i]))
+
+
+def _assert_delay_moves_so(coefficients, adapter, work_dir, T, P):
+    """
+    Compare the ten largest coefficients by rate and the three largest by enthalpy with the ignition delays that T3's
+    own ``worker()`` gives with this one parameter changed up and down: each within 2 %, and the five largest reactions
+    in the same order.
+    """
+    work_dir.mkdir()
+    delta_h, delta_k = cantera_idt.DELTA_H, cantera_idt.DELTA_K
+
+    def delay(kind, index, sign):
+        result = cantera_idt.worker((kind, index), adapter.paths['cantera annotated'], str(work_dir), adapter.t3,
+                                    adapter.paths, adapter.rmg, adapter.logger, max_idt=adapter.max_idt,
+                                    delta_h=sign * delta_h, delta_k=sign * delta_k, atol=adapter.atol,
+                                    rtol=adapter.rtol, points={(0, 0, float(P), float(T))})
+        return result.idt[0][0][P][T]
+
+    changes = {'kinetics': np.log((1 + delta_k) / (1 - delta_k)), 'thermo': 2 * delta_h}
+    ratios = dict()
+    for kind, number in (('kinetics', 10), ('thermo', 3)):
+        largest = sorted(coefficients[kind], key=lambda i: -abs(coefficients[kind][i]))[:number]
+        assert len(largest) == number
+        expected = {i: np.log(delay(kind, i, 1) / delay(kind, i, -1)) / changes[kind] for i in largest}
+        assert sorted(largest, key=lambda i: -abs(expected[i]))[:5] == largest[:5]
+        ratios.update({(kind, i): float(coefficients[kind][i] / expected[i]) for i in largest})
+    assert {key: ratio for key, ratio in ratios.items() if not abs(ratio - 1) < 0.02} == dict()
+
+
+@pytest.mark.parametrize('T, P, criterion', [(1000, 1, 'max_dOHdt'), (1300, 10, 'max_dOHdt'), (1000, 1, 'max_dTdt')])
+def test_delay_coefficients_are_those_of_brute_force(tmp_path, T, P, criterion):
+    """
+    Hydrogen, all parameters: the same ones are over the threshold by both methods, each within 10 % and with its sign.
+    Most of the difference is from brute_force, which changes a rate by +5 % only.
+    """
+    found, expected = [_delay_coefficients(_run_delay_sa(tmp_path, method, H2_MODEL, H2_IGNITION_MIX, T, P,
+                                                         idt_criterion=criterion)[0], T, P)
+                       for method in ('forward', 'brute_force')]
+    for kind in ('thermo', 'kinetics'):
+        over = _over_threshold(expected[kind])
+        assert len(over) >= 3
+        assert set(_over_threshold(found[kind])) == set(over)
+        assert {i: found[kind][i] for i in over} == pytest.approx({i: expected[kind][i] for i in over}, rel=0.1)
+
+
+@pytest.mark.parametrize('T, P, criterion', [(1000, 10, 'max_dOHdt'), (1300, 10, 'max_dOHdt'), (1600, 10, 'max_dOHdt'),
+                                             (1900, 1, 'max_dOHdt'), (1600, 10, 'max_dTdt')])
+def test_delay_moves_as_the_largest_coefficients_say(tmp_path, T, P, criterion):
+    """Methane: the largest coefficients agree with the delays of changed models."""
+    adapter, _ = _run_delay_sa(tmp_path, 'forward', CH4_MODEL, CH4_MIX, T, P, idt_criterion=criterion)
+    _assert_delay_moves_so(_delay_coefficients(adapter, T, P), adapter, tmp_path / 'work', T, P)
+
+
+def test_delay_coefficients_of_both_methods_give_the_same_choice(tmp_path):
+    """
+    Hydrogen at 1000 K: T3 takes the same species and reactions from the coefficients of both methods. The model has no
+    species dictionary, so numbered stand-ins take the place of its species and reactions, and each may be refined.
+    """
+    chosen = dict()
+    for method in ('forward', 'brute_force'):
+        t3 = _make_t3(tmp_path / method, H2_MODEL, H2_IGNITION_MIX, idt_sa_method=method, max_sa_workers=1)
+        adapter = _make_adapter(t3, method='CanteraIDT')
+        adapter.simulate()
+        t3.sa_dict_idt = adapter.get_sa_coefficients()
+        t3.rmg_species = [SimpleNamespace(index=i) for i in range(adapter.num_ct_species)]
+        t3.rmg_reactions = [SimpleNamespace(index=i, r_species=[], p_species=[])
+                            for i in range(adapter.num_ct_reactions)]
+        with mock.patch.object(t3, 'species_requires_refinement', return_value=True), \
+                mock.patch.object(t3, 'reaction_requires_refinement', return_value=True), \
+                mock.patch.object(t3, 'add_species', side_effect=lambda species, reasons: species.index), \
+                mock.patch.object(t3, 'add_reaction', side_effect=lambda reaction, reasons: reaction.index):
+            chosen[method] = [set(keys) for keys in t3.determine_params_based_on_sa_idt()]
+    assert all(chosen['brute_force'])
+    assert chosen['forward'] == chosen['brute_force']
+
+
+def test_delay_coefficients_by_a_slow_temperature_rise(tmp_path):
+    """
+    Methane in 97 % N2 at 2200 K, by the temperature: d ln(T) / d ln(t) is 0.12 only. A reference calculation, with
+    tight tolerances, short steps and each rate changed up and down, has 22 reactions over the threshold.
+    """
+    mix = {'methane(1)': 0.01, 'O2(2)': 0.02, 'N2': 0.97}
+    adapter, reactor = _run_delay_sa(tmp_path, 'forward', CH4_MODEL, mix, 2200, 2, idt_criterion='max_dTdt')
+    kinetics = _delay_coefficients(adapter, 2200, 2)['kinetics']
+    over = _over_threshold(kinetics)
+    assert 20 <= len(over) <= 24
+    assert over[0] == 42 and -0.40 <= kinetics[42] <= -0.35
+    (point,) = reactor['points']
+    assert point['observable_slope'] == pytest.approx(0.12, abs=0.005)
+
+
+def _slopes(*slopes):
+    """Give these slopes to the igniting points, in the order of their runs. ``None`` leaves a point its real slope."""
+    return mock.patch.object(cantera_idt, 'log_slope', wraps=cantera_idt.log_slope,
+                             side_effect=[mock.DEFAULT if slope is None else slope for slope in slopes])
+
+
+def _t3_log_lines(tmp_path, level):
+    """The lines of t3.log that begin a message of the level, 'WARNING' or 'ERROR', for a T3 made in ``tmp_path``."""
+    lines = (tmp_path / 'project' / 't3.log').read_text().splitlines()
+    return [line for line in lines if line.startswith(f'{level}: ')]
+
+
+@pytest.mark.parametrize('slope', [0.05, -0.05, 0.0, float('nan'), float('inf'), float('-inf')])
+def test_delay_coefficients_need_a_slope(tmp_path, slope):
+    """
+    At the first of three points the observable hardly changes at the ignition, or its slope is not a finite number: the
+    point has its ignition time and no entry among the coefficients, not an entry without values. One warning in t3.log
+    names the point, the observable and the slope. The two other points have their coefficients.
+    """
+    with _slopes(slope, None, None):
+        adapter, reactor = _run_delay_sa(tmp_path, 'forward', H2_MODEL, H2_IGNITION_MIX, [1000, 1050, 1100], 1)
+    for coefficients in (adapter.idt_sa_dict, read_yaml_file(adapter.paths['SA IDT dict'])):
+        for kind in ('thermo', 'kinetics'):
+            by_temperature = coefficients[kind]['IDT'][0][0][1]
+            assert set(by_temperature) == {1050, 1100} and all(by_temperature.values())
+    point = reactor['points'][0]
+    assert point['idt'] == pytest.approx(0.378, rel=0.01) and point['refusal'] is None
+    assert point['observable_slope'] == pytest.approx(slope, nan_ok=True)
+    (warning,) = [line for line in _t3_log_lines(tmp_path / 'forward', 'WARNING') if 'no coefficients' in line]
+    assert 'at 1 of 3 igniting points' in warning and 'OH(4)' in warning
+    assert f'T=1000.0 K, P=1.0 bar, phi=None: {slope:.3g}' in warning
+    assert _t3_log_lines(tmp_path / 'forward', 'ERROR') == []
+
+
+@pytest.mark.parametrize('temperatures, igniting', [([1000], [1000]), ([800, 1000, 1050], [1000, 1050])])
+def test_delay_without_any_coefficient_ends_t3(tmp_path, temperatures, igniting):
+    """
+    No igniting point has a usable slope: an error ends T3, and is in t3.log with the number of these points. The report
+    with their slopes is written before. The point at 800 K does not ignite within ``max_idt``, and does not count.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=temperatures, idt_sa_method='forward', max_idt=0.5)
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    with _slopes(*[0.05 for _ in igniting]), pytest.raises(RuntimeError) as error:
+        adapter.get_sa_coefficients()
+    message = str(error.value)
+    assert f'any of the {len(igniting)} igniting points' in message
+    assert 'does not mean that nothing is sensitive' in message
+    assert 'idt_sa_method: brute_force' in message and 'idt_criterion' in message
+    assert _t3_log_lines(tmp_path, 'ERROR') == [f'ERROR: {message}']
+    (reactor,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    assert [point['T'] for point in reactor['points']] == temperatures
+    assert {point['T']: point['observable_slope'] for point in reactor['points'] if point['refusal'] is None} \
+        == {T: 0.05 for T in igniting}
+
+
+@pytest.mark.parametrize('slopes', [(0.05, None), (None, 0.05)])
+def test_delay_without_coefficients_in_one_reactor_is_no_error(tmp_path, slopes):
+    """Of two reactors, one has no coefficients and the other has: T3 goes on with those, and t3.log has a warning."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, idt_sa_method='forward')
+    t3.rmg['reactors'].append({**t3.rmg['reactors'][0], 'T': 1050})
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    with _slopes(*slopes):
+        coefficients = adapter.get_sa_coefficients()
+    without, having = slopes.index(0.05), slopes.index(None)
+    for kind in ('thermo', 'kinetics'):
+        assert coefficients[kind]['IDT'][without] == {}
+        assert coefficients[kind]['IDT'][having][0][1][(1000, 1050)[having]]
+    (warning,) = [line for line in _t3_log_lines(tmp_path, 'WARNING') if 'no coefficients' in line]
+    assert f'reactor {without}: no coefficients at 1 of 1 igniting points' in warning
+    assert _t3_log_lines(tmp_path, 'ERROR') == []
+
+
+def test_delay_slope_of_an_observable():
+    """d ln(x) / d ln(t) by the tangent at a sample; no finite number for a zero value and beside a step of no time."""
+    log_slope = cantera_idt.log_slope
+    times = np.linspace(1, 2, 100001)
+    assert log_slope(times, times ** 3, 50000) == pytest.approx(3, rel=1e-4)
+    assert log_slope(times, times ** -2, 50000) == pytest.approx(-2, rel=1e-4)
+    times = np.linspace(1, 2, 101)  # A fall of 5 % in each step: the difference over one step would be 2.5 % off.
+    assert log_slope(times, np.exp(-5 * times), 50) == pytest.approx(-7.5, rel=1e-3)
+    values = np.array([1.0, 2.0, 2.5, 3.0])
+    assert not np.isfinite(log_slope(np.array([1.0, 1.2, 1.4, 1.6]), 0 * values, 1))
+    assert not np.isfinite(log_slope(np.array([1.0, 1.2, 1.4, 1.6]), values - 2, 1))
+    assert not np.isfinite(log_slope(np.array([1.0, 1.5, 1.5, 2.0]), values, 1))
+    assert not np.isfinite(log_slope(np.array([1.0, 1.0, 1.5, 2.0]), values, 1))
+
+
+@pytest.mark.parametrize('T', [830, 1000])
+def test_delay_moves_as_a_falling_observable_says(tmp_path, T):
+    """
+    Methane under ``max_radical_dt``: the median, 809.5 K, does not ignite, so CH3OO is held. At ``T`` the ignition is
+    located by OH, and CH3OO falls there. The slope is that of CH3OO, and the coefficients are those of the delay all
+    the same.
+    """
+    adapter, reactor = _run_delay_sa(tmp_path, 'forward', CH4_MODEL, CH4_MIX, [790, 809.5, T], 10,
+                                     idt_criterion='max_radical_dt')
+    (point,) = [point for point in reactor['points'] if point['refusal'] is None]
+    assert (point['T'], reactor['observable'], point['idt_species']) == (T, 'CH3OO(26)', 'OH(6)')
+    _assert_delay_moves_so(_delay_coefficients(adapter, T, 10), adapter, tmp_path / 'work', T, 10)
+    assert point['observable_slope'] < -1e5
+    assert reactor['coefficients'] == 'd ln(IDT) / d p, by conversion from CH3OO(26) at the ignition sample'
 
 
 # ---------------------------------------------------------------------------

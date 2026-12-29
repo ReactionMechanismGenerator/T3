@@ -59,11 +59,24 @@ from arc.common import read_yaml_file
 raw = read_yaml_file('iteration_0/SA/sa_coefficients.yml')
 sa_dict = sa_dict_from_yaml(raw)
 
-# Access kinetics SA for the first condition
-kinetics = sa_dict['kinetics'][0]
-for observable, reactions in kinetics.items():
-    print(f'{observable}: {len(reactions)} sensitive reactions')
+if sa_dict is None:
+    print(f"No coefficients: {raw['metadata']['no_coefficients']}")
+else:
+    # Access kinetics SA for the first condition
+    kinetics = sa_dict['kinetics'][0]
+    for observable, reactions in kinetics.items():
+        print(f'{observable}: {len(reactions)} sensitive reactions')
 ```
+
+The `metadata` of the file name the adapter, the iteration and the observables. Two more entries are there only if
+something went wrong in the simulation:
+
+- `looser_run`: The solver crawled or stood still, and from one condition on the simulation is a second try with a
+  looser absolute tolerance (see `atol_second_try_factor` in the input reference). The entry has the first tolerance and
+  the one used, the first condition that used it, the number of such conditions, and whether the coefficients were
+  checked.
+- `no_coefficients`: The reason why this iteration has no coefficients of the observables, e.g., the second try failed
+  too. The file then has no `conditions`, and `sa_dict_from_yaml()` returns `None`.
 
 ### T3 libraries
 

@@ -1799,8 +1799,9 @@ def test_steepest_rise_rows_keeps_the_row_that_the_detection_selects():
 @pytest.mark.parametrize('criterion, n_series', [('max_dTdt', 1), ('max_dOHdt', 1), ('max_radical_dt', None)])
 def test_forward_sa_reports_the_row_of_the_ignition_sample(criterion, n_series):
     """
-    On a real point, 1600 K, the coefficients reported are those read at the detection's own sample, and each series'
-    kept index is the steepest rise of the stored trace. A recorder keeps every row, which the product does not.
+    On a real point, 1600 K, the coefficients reported are those read at the detection's own sample, divided by minus
+    the slope of the observable there, the enthalpies per kJ/mol; and each series' kept index is the steepest rise of
+    the stored trace. A recorder keeps every row, which the product does not.
     """
     adapter = _ch4_phi1_adapter(criterion, [1600.0])
     adapter.simulate()
@@ -1824,8 +1825,9 @@ def test_forward_sa_reports_the_row_of_the_ignition_sample(criterion, n_series):
         returned, _ = _run_forward_sa_with_spy(adapter)
     (_, kinetics_sa, thermo_sa, detection), = returned.values()
     (rows,), (trace,) = recorded, traces
-    row = rows.every_row[detection.index]
     n_reactions = adapter.num_ct_reactions
+    row = rows.every_row[detection.index] / -detection.observable_slope
+    row[n_reactions:] *= 1e6
     assert kinetics_sa == {i: v for i, v in enumerate(row[:n_reactions]) if abs(v) > 1e-20}
     assert thermo_sa == {i: v for i, v in enumerate(row[n_reactions:]) if abs(v) > 1e-20}
     assert len(kinetics_sa) > 0 and len(thermo_sa) > 0
@@ -2414,7 +2416,7 @@ def test_forward_sa_reports_a_point_read_at_another_species_ignition(caplog):
     """
     NH3, 1500 K, 1 bar, phi in {0.5, 1.0}, ``max_radical_dt``: the median point (phi = 1.0) prescans OH(27), which
     the forward SA path holds as the reactor's observable. At phi = 0.5 the point's own pick is NO(14), which
-    outpeaks OH in the lean mixture, so that row is d ln[OH(27)]/d ln p read at NO(14)'s ignition time. Both points
+    outpeaks OH in the lean mixture, so that row says how OH(27) moves in time at NO(14)'s ignition time. Both points
     ignite (counted first); the row is kept, one info line names the point, one warning per reactor carries the
     count, and the run report records the observable and each point's ``idt_species``. The sensitivity extraction
     is skipped (see ``_detection_only_forward_point``); the prescan, detection and reporting are real.
