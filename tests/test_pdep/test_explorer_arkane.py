@@ -19,7 +19,9 @@ import os
 import pytest
 
 from t3.pdep.explorer.factory import _registered_explorer_adapters
-from tests.test_pdep.test_me_success import (QUOTED_TRACEBACK_LINES,
+from tests.test_pdep.test_me_success import (CONDA_RUN_FAILURE,
+                                             CONDA_RUN_FAILURE_REASON,
+                                             QUOTED_TRACEBACK_LINES,
                                              TOOL_STDERR_LINES,
                                              TRACEBACK_LINES,
                                              RecordingLogger)
@@ -1493,7 +1495,7 @@ class TestArkaneExplorerAdapterFailureSignals:
 
 
 class TestArkaneExplorerAdapterStderr:
-    """Text on stderr fails an exploration in one case alone, a Python traceback; other text is told to the user."""
+    """A Python traceback and conda's report of a failed command fail an exploration; other text is told to the user."""
 
     @staticmethod
     def _explore(tmp_path, monkeypatch, stderr_lines, output_files=None, arkane_log_lines=None):
@@ -1554,6 +1556,17 @@ class TestArkaneExplorerAdapterStderr:
                                                                        output_files, stderr_lines):
         succeeded, _, logger = self._explore(tmp_path, monkeypatch, stderr_lines, output_files=output_files)
         assert succeeded is False
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [[CONDA_RUN_FAILURE], TOOL_STDERR_LINES + [CONDA_RUN_FAILURE]],
+                             ids=['alone', 'after_tools'])
+    def test_died_run_reported_by_conda_fails_a_run_with_all_its_files(self, tmp_path, monkeypatch, stderr_lines):
+        """The command may have died after it wrote valid files. One reason says so in words, another has the text."""
+        succeeded, adapter, logger = self._explore(tmp_path, monkeypatch, stderr_lines)
+        assert succeeded is False
+        assert len(adapter.reasons) == 2, adapter.reasons
+        assert adapter.reasons[0] == CONDA_RUN_FAILURE_REASON
+        assert CONDA_RUN_FAILURE in adapter.reasons[1]
         assert logger.warnings == list()
 
 

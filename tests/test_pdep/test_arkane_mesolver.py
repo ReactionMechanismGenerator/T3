@@ -18,6 +18,7 @@ ever written INTO those directories here -- only read from. All adapter output i
 """
 
 import os
+import shlex
 import shutil
 
 import pytest
@@ -26,7 +27,9 @@ from t3.common import TEST_DATA_BASE_PATH
 from t3.pdep.mesolver.arkane import ArkaneMESolverAdapter
 from t3.pdep.mesolver.factory import _registered_mesolver_adapters, mesolver_factory
 from t3.utils.writer import METHOD_MAP
-from tests.test_pdep.test_me_success import (QUOTED_TRACEBACK_LINES,
+from tests.test_pdep.test_me_success import (CONDA_RUN_FAILURE,
+                                             CONDA_RUN_FAILURE_REASON,
+                                             QUOTED_TRACEBACK_LINES,
                                              TOOL_STDERR_LINES,
                                              TRACEBACK_LINES,
                                              RecordingLogger)
@@ -172,7 +175,7 @@ class TestArkaneMESolverAdapterSolve(object):
 
 
 class TestArkaneMESolverAdapterStderr(object):
-    """Text on stderr fails a solve in one case alone, a Python traceback; other text is told to the user."""
+    """A Python traceback and conda's report of a failed command fail a solve; other text is told to the user."""
 
     @staticmethod
     def _solve(tmp_path, monkeypatch, stderr_lines, fixture_output_path=SUCCESS_OUTPUT):
@@ -239,6 +242,61 @@ class TestArkaneMESolverAdapterStderr(object):
         succeeded, _, logger = self._solve(tmp_path, monkeypatch, stderr_lines,
                                            fixture_output_path=broken_output_path)
         assert succeeded is False
+        assert logger.warnings == list()
+
+    @pytest.mark.parametrize('stderr_lines', [[CONDA_RUN_FAILURE], TOOL_STDERR_LINES + [CONDA_RUN_FAILURE]],
+                             ids=['alone', 'after_tools'])
+    def test_died_run_reported_by_conda_fails_a_run_with_a_valid_output(self, tmp_path, monkeypatch, stderr_lines):
+        """The command may have died after it wrote a valid file. One reason says so in words, another has the text."""
+        succeeded, adapter, logger = self._solve(tmp_path, monkeypatch, stderr_lines)
+        reasons = adapter.me_success_result.reasons
+        assert succeeded is False
+        assert len(reasons) == 2, reasons
+        assert reasons[0] == CONDA_RUN_FAILURE_REASON
+        assert CONDA_RUN_FAILURE in reasons[1]
+        assert logger.warnings == list()
+
+    @staticmethod
+    def _solve_with_a_command_that_dies(tmp_path, monkeypatch, stderr_text):
+        """
+        Solve through T3's own runner and ARC's own ``run_arkane()``. Only the command that ARC builds is another
+        one: it writes a valid ``output.py`` and the text, and exits with 137. ARC's redirections are kept.
+        """
+        def _command(py_args, cwd=None, env_vars=None, suffix=''):
+            script = (f'cp {shlex.quote(SUCCESS_OUTPUT)} output.py; '
+                      f'printf %s {shlex.quote(stderr_text)} >&2; '
+                      f'exit 137')
+            return '\n'.join(['set -euo pipefail',
+                              f'cd {shlex.quote(cwd)}',
+                              f'bash -c {shlex.quote(script)}{suffix}'])
+
+        monkeypatch.setattr('arc.statmech.arkane.rmg_env_command', _command)
+        logger = RecordingLogger()
+        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='CSE',
+                                        logger=logger,
+                                        )
+        succeeded = adapter.solve()
+        return succeeded, adapter, logger
+
+    def test_died_run_through_the_real_runner_fails_if_conda_reports_it(self, tmp_path, monkeypatch):
+        succeeded, adapter, logger = self._solve_with_a_command_that_dies(tmp_path, monkeypatch, CONDA_RUN_FAILURE)
+        reasons = adapter.me_success_result.reasons
+        assert succeeded is False
+        assert len(reasons) == 2, reasons
+        assert reasons[0] == CONDA_RUN_FAILURE_REASON
+        assert CONDA_RUN_FAILURE in reasons[1]
+        assert logger.warnings == list()
+
+    def test_died_run_that_nothing_reports_still_passes(self, tmp_path, monkeypatch):
+        """
+        A known limit, not a wish: ARC does not pass on the exit status, so T3 does not know that this command died.
+        Turn the first assertion around once T3 gets the exit status.
+        """
+        succeeded, adapter, logger = self._solve_with_a_command_that_dies(tmp_path, monkeypatch, '')
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert os.path.getsize(os.path.join(adapter.output_directory, 'stderr.log')) == 0
         assert logger.warnings == list()
 
 

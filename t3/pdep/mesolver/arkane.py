@@ -128,7 +128,8 @@ class ArkaneMESolverAdapter(MESolverAdapter):
         therefore not evidence of success: the actual criterion is
         ``t3.pdep.me_success.check_arkane_me_success``, which parses ``output.py`` and requires
         every kinetics parameter to be finite. Stderr text fails a solve only if it holds a Python
-        traceback; other text beside a good solve is logged whole, as a warning.
+        traceback or conda's report that the command failed; other text beside a good solve is logged
+        whole, as a warning.
 
         Returns:
             bool: Whether the ME solve genuinely succeeded.
@@ -140,7 +141,8 @@ class ArkaneMESolverAdapter(MESolverAdapter):
         # Delete any stderr.log left behind by a previous (failed) run in this directory before
         # invoking Arkane, mirroring run_arkane_job's delete-then-require handling of the
         # artifact itself: a stale stderr.log read after a clean re-run would otherwise fail a
-        # perfectly good solve (a traceback) or be told as a warning about it (any other text).
+        # perfectly good solve (a traceback, conda's report of a failed command) or be told as a warning
+        # about it (any other text).
         if os.path.isfile(stderr_path):
             os.remove(stderr_path)
 

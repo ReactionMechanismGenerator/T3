@@ -35,20 +35,30 @@ IGNORABLE_STDERR_PHRASES = (
 # ``LinAlgWarning`` this way on a run that otherwise succeeds and writes a valid, count-consistent
 # ``output.py``. A warning is non-fatal BY CONSTRUCTION (the warnings module never raises), so it is
 # not evidence a run failed -- and the real failure signals remain untouched: a non-zero exit, a
-# missing required artifact, a fatal ``Error:``/``Critical:`` log marker, a traceback, and the payload
-# checks. The lines of a traceback (``Traceback (most recent call last):``, ``ValueError: ...``) do NOT
-# match this pattern, so they are kept and stand in the reasons of the run that they fail.
+# missing required artifact, a fatal ``Error:``/``Critical:`` log marker, a traceback, conda's report of
+# a failed command, and the payload checks. The lines of a traceback (``Traceback (most recent call
+# last):``, ``ValueError: ...``) and that report do NOT match this pattern, so they are kept and stand in
+# the reasons of the run that they fail.
 _WARNING_LINE_RE = re.compile(r':\d+:\s+\w*Warning:\s')
 
 # The first line of the report that Python prints about an error that nobody caught.
 _TRACEBACK_HEADER = 'Traceback (most recent call last):'
+
+# The line that ``conda run`` writes to stderr if its command ended with a non-zero status, e.g.,
+# "ERROR conda.cli.main_run:execute(172): `conda run python -m arkane input.py` failed. (See above for error)".
+# The number is a line of conda's own code and changes with its releases.
+_CONDA_RUN_FAILURE_RE = re.compile(r'ERROR conda\.cli\.main_run:execute\(\d+\): `conda run .*` failed\.')
+
+# The reason for a run with such a line, in the explorer and in the ME solver.
+CONDA_RUN_FAILURE_REASON = 'The command that ran Arkane ended with a non-zero status (reported by conda).'
 
 
 def real_stderr_lines(stderr_text: str) -> list:
     """
     Return the stderr lines that are worth telling the user, dropping ignorable noise.
 
-    These lines alone do not fail a run, see :func:`has_traceback`.
+    That there are such lines does not fail a run. Two kinds of text do, see :func:`has_traceback` and
+    :func:`has_conda_run_failure`.
 
     Drops blank lines, every ``IGNORABLE_STDERR_PHRASES`` line, and Python ``warnings``-module
     output -- both the ``file:line: SomeWarning: message`` line and the single indented source-echo
@@ -87,10 +97,11 @@ def real_stderr_lines(stderr_text: str) -> list:
 
 def has_traceback(stderr_text: str) -> bool:
     """
-    Tell whether a stderr text holds a Python traceback, the one kind of text there that fails a run.
+    Tell whether a stderr text holds a Python traceback, which fails a run.
 
-    Any other text does not: tools that Arkane calls, e.g., conda and fontconfig, write messages with
-    the word "error" beside a good run, and a list of such messages breaks with their next release.
+    The only other text there that does is the one that :func:`has_conda_run_failure` finds. Tools that
+    Arkane calls, e.g., conda and fontconfig, write messages with the word "error" beside a good run,
+    and a list of such messages breaks with their next release.
 
     Args:
         stderr_text (str): The raw stderr content.
@@ -100,6 +111,23 @@ def has_traceback(stderr_text: str) -> bool:
               another program quotes it, e.g., conda in its own error report.
     """
     return any(line.startswith(_TRACEBACK_HEADER) for line in stderr_text.splitlines())
+
+
+def has_conda_run_failure(stderr_text: str) -> bool:
+    """
+    Tell whether a stderr text holds the report of ``conda run`` that its command ended with a non-zero status.
+
+    T3 does not get the exit status of Arkane, and a run that died may have written valid files before.
+    This catches such a run only if ``conda run`` itself started it: ``mamba run`` writes no such line, and
+    there is none either if RMG's Python was started directly.
+
+    Args:
+        stderr_text (str): The raw stderr content.
+
+    Returns:
+        bool: Whether a line starts with that report. An indented one does not count, as in :func:`has_traceback`.
+    """
+    return any(_CONDA_RUN_FAILURE_RE.match(line) for line in stderr_text.splitlines())
 
 
 @dataclass(frozen=True)
@@ -159,11 +187,12 @@ def check_arkane_me_success(output_path: str,
 
     The subprocess exit status and stderr, if the caller has them, are additional evidence that
     gets folded into ``reasons`` -- never a substitute for the payload checks above, since the
-    soft-failure case above has both a zero exit code and empty stderr. A non-zero exit status or a
-    Python traceback on stderr is, however, still sufficient on its own to FAIL the job: Arkane can
-    write a complete result for one network and then die later in the run, so a well-formed payload
-    does not vouch for the run as a whole. Any other stderr text fails nothing. It stands in
-    ``reasons`` if the job fails for another cause, and in ``warnings`` if the job succeeded.
+    soft-failure case above has both a zero exit code and empty stderr. A non-zero exit status, a
+    Python traceback on stderr, or conda's report there that the command failed is, however, still
+    sufficient on its own to FAIL the job: Arkane can write a complete result for one network and then
+    die later in the run, so a well-formed payload does not vouch for the run as a whole. Any other
+    stderr text fails nothing. It stands in ``reasons`` if the job fails for another cause, and in
+    ``warnings`` if the job succeeded.
 
     Args:
         output_path (str): Path to the Arkane pdep job's ``output.py`` file.
@@ -186,6 +215,9 @@ def check_arkane_me_success(output_path: str,
     exited_badly = exit_code is not None and exit_code != 0
     if exited_badly:
         reasons.append(f'Arkane exited with a non-zero status ({exit_code}).')
+    if stderr and has_conda_run_failure(stderr):
+        exited_badly = True
+        reasons.append(CONDA_RUN_FAILURE_REASON)
     # Collected up front so that each early return below, i.e., each failure, tells the text too. If
     # nothing fails, the end of this function decides whether the text is a failure or a warning.
     stderr_lines = real_stderr_lines(stderr) if stderr else []
@@ -300,13 +332,13 @@ def check_arkane_me_success(output_path: str,
             return MESuccessResult(succeeded=False, reasons=tuple(reasons), reactions=reactions)
 
     # The payload is good. Stderr text without a traceback does not fail such a job, unless its exit
-    # status does; the whole text goes to the user as a warning.
+    # status does, as the caller or conda reports it; the whole text goes to the user as a warning.
     if stderr_lines and not exited_badly and not has_traceback(stderr):
         return MESuccessResult(succeeded=True, reasons=tuple(), reactions=reactions, warnings=(stderr,))
 
-    # The process-level evidence that is left (a non-zero exit status, a traceback on stderr)
-    # still fails the job even though the payload itself looks well-formed: Arkane can write a
-    # complete result for one network and then die, so a well-formed payload does not vouch for
-    # the run as a whole. Returning ``succeeded=True`` here while holding such a reason would
-    # discard the only record that anything went wrong.
+    # The process-level evidence that is left (a non-zero exit status, from the caller or from conda's
+    # report, or a traceback on stderr) still fails the job even though the payload itself looks
+    # well-formed: Arkane can write a complete result for one network and then die, so a well-formed
+    # payload does not vouch for the run as a whole. Returning ``succeeded=True`` here while holding
+    # such a reason would discard the only record that anything went wrong.
     return MESuccessResult(succeeded=not reasons, reasons=tuple(reasons), reactions=reactions)

@@ -53,6 +53,10 @@ QUOTED_TRACEBACK_LINES = ['# >>>>>>>>>>>>>>>>>>>>>> ERROR REPORT <<<<<<<<<<<<<<<
                           '    Traceback (most recent call last):',
                           '      File "conda/exception_handler.py", line 18, in __call__',
                           '    KeyError: 1']
+# What ``conda run`` (26.11.0) writes if its command ends with a non-zero status, and the reason that T3 gives for it.
+CONDA_RUN_FAILURE = ('ERROR conda.cli.main_run:execute(172): `conda run python -m arkane input.py` failed. '
+                     '(See above for error)')
+CONDA_RUN_FAILURE_REASON = 'The command that ran Arkane ended with a non-zero status (reported by conda).'
 
 
 class RecordingLogger:
@@ -281,6 +285,21 @@ def test_stderr_traceback_is_known_by_its_first_line():
     assert has_traceback('\n'.join(TOOL_STDERR_LINES + TRACEBACK_LINES)) is True
     assert has_traceback('\n'.join(QUOTED_TRACEBACK_LINES)) is False
     assert has_traceback('') is False
+
+
+def test_died_run_is_known_by_the_line_of_conda():
+    """The number is a line of conda's own code and may be another one. The word "failed" alone does not count."""
+    from t3.pdep.me_success import has_conda_run_failure
+    assert has_conda_run_failure('\n'.join(TOOL_STDERR_LINES + [CONDA_RUN_FAILURE, 'one more line'])) is True
+    assert has_conda_run_failure(CONDA_RUN_FAILURE.replace('172', '49')) is True
+    for text in ('',
+                 '    ' + CONDA_RUN_FAILURE,
+                 '\n'.join(TOOL_STDERR_LINES),
+                 '\n'.join(QUOTED_TRACEBACK_LINES),
+                 'Fontconfig error: failed to write the cache',
+                 'ERROR conda.core.link:_execute(945): An error occurred while a package was linked, it failed.',
+                 '`conda run python -m arkane input.py` failed. (See above for error)'):
+        assert has_conda_run_failure(text) is False, text
 
 
 def test_empty_reactants_and_products_are_rejected(tmp_path):
