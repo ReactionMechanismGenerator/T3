@@ -557,10 +557,12 @@ class CanteraIDT(SimulateAdapter):
                             mode: str,
                             ) -> list[tuple]:
         """
-        Expand T / P / φ into the list of working points to simulate.
+        Expand T / P / φ into the list of working points to simulate. Without equivalence ratios, the mixture is
+        that of the input amounts, keyed by the Cantera species names.
         """
         if equivalence_ratios is None or concentration_combinations is None:
-            x = {spc['label']: spc['concentration'] for spc in self.rmg['species'] if spc['concentration']}
+            x = {self._get_mixture_species_label(spc['label']): spc['concentration']
+                 for spc in self.rmg['species'] if spc['concentration']}
             return [(r, T, P, x, None, infile, save_fig, energy, max_idt)
                     for T in T_list for P in P_list]
 

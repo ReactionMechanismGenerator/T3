@@ -899,6 +899,44 @@ def test_mixture_allows_one_amount_per_species_without_equivalence_ratios():
     assert adapter.get_concentration_combinations() == (None, None)
 
 
+def _plain_amounts(*labels: str) -> list[dict]:
+    """Return methane, O2 and N2 at phi = 1 as input species with the given labels, by plain amounts without roles."""
+    return [{'label': label, 'smiles': smiles, 'concentration': amount}
+            for label, smiles, amount in zip(labels, ('C', '[O][O]', 'N#N'), (1.0, 2.0, 7.52), strict=True)]
+
+
+def _idt_at_1400_k(species: list[dict]) -> float | None:
+    """Return the ignition time that the methane model gives for the input species at 1400 K and 10 bar."""
+    adapter = _mixture_adapter(species)
+    adapter.rmg['reactors'][0]['T'] = 1400
+    idts = adapter.simulate_idt_for_all_reactors(save_fig=False)
+    (idt,) = [idt for by_p in idts[0].values() for by_t in by_p.values() for idt in by_t.values()]
+    return idt
+
+
+def test_plain_amounts_give_one_time_however_the_mixture_is_written():
+    """One mixture by plain amounts with the model's names, by plain amounts with short labels, and by roles."""
+    by_names = _idt_at_1400_k(_plain_amounts('methane(1)', 'O2(2)', 'N2'))
+    assert by_names is not None and by_names > 0
+    assert _idt_at_1400_k([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT]) == pytest.approx(by_names, rel=1e-6)
+    assert _idt_at_1400_k(_plain_amounts('methane', 'O2', 'N2')) == by_names
+
+
+def test_plain_amount_of_a_species_the_model_does_not_hold():
+    """A plain amount whose label matches no model species is T3's own error, with the label."""
+    with pytest.raises(ValueError, match="Species 'argon' not found in the Cantera model"):
+        idt = _idt_at_1400_k(_plain_amounts('methane', 'O2', 'argon'))
+        print(f'ignition time without an error: {idt}')
+
+
+def test_plain_amounts_refuse_a_second_entry_for_one_model_species():
+    """A short label and the model's name of one species, each with an amount, are an error: no amount is dropped."""
+    species = _plain_amounts('methane', 'O2', 'N2') + [{'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.5}]
+    with pytest.raises(ValueError, match="'O2\\(2\\)' gives a second input entry for the model species 'O2\\(2\\)'"):
+        idt = _idt_at_1400_k(species)
+        print(f'ignition time without an error: {idt}')
+
+
 def test_full_name_selects_its_own_isomer(tmp_path):
     """The full name of an isomer returns that isomer, and an index the model does not hold returns nothing."""
     adapter = _shared_name_adapter(tmp_path, species=[])

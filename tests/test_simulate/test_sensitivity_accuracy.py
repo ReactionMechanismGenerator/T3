@@ -41,7 +41,7 @@ H2_MIX = {'H2': 0.67, 'O2': 0.33}
 CH4_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_4', IN_ITERATION)
 HEPTANE_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_1', IN_ITERATION)
 NH3_MIX = {'NH3': 0.5, 'O2': 0.25, 'N2': 0.25}
-CH4_MIX = {'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': 7.52}  # Without equivalence ratios, the ignition adapter takes full names.
+CH4_MIX = {'methane(1)': 1.0, 'O2(2)': 2.0, 'N2': 7.52}  # By the full names in the model.
 # NH2(6) + OH(27) <=> H2O(29) + NH(S)(71), counted from 1 as T3 does.
 NH3_FALSE_LEADER = 460
 
@@ -1365,16 +1365,22 @@ def test_ignition_time_of_an_experiment_with_two_stops_is_refused(tmp_path):
 
 @pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
 def test_ignition_time_of_an_unknown_species_has_no_second_try(tmp_path, networks, method):
-    """A mixture that names a species that is not in the model: Cantera's own error, and nothing runs again."""
+    """
+    A mixture that names a species that is not in the model: an error with its name, and nothing runs again. For an
+    ignition T3 looks the species up itself, so the error is T3's; at constant volume it is Cantera's own.
+    """
+    expected, text = ct.CanteraError, 'nope'
+    if method == 'CanteraIDT':
+        expected, text = ValueError, "Species 'nope' not found in the Cantera model"
     mix = {'H2(1)': 0.67, 'nope': 0.33}
     t3 = _make_t3(tmp_path, H2_MODEL, mix if method == 'CanteraIDT' else H2_MIX)
     t3.logger = mock.MagicMock()
     adapter = _make_adapter(t3, method=method)
     if method == 'CanteraConstantUV':
         adapter.generate_conditions(['IdealGasReactor'], ([1], 's'), [mix], ([1000], 'K'), ([1e5], 'Pa'))
-    with pytest.raises(ct.CanteraError, match='nope') as error:
+    with pytest.raises(expected, match=text) as error:
         adapter.simulate()
-    assert type(error.value) is ct.CanteraError
+    assert type(error.value) is expected
     assert len(networks) <= 1 and _log_lines(t3, 'warning', '') == _log_lines(t3, 'error', '') == []
 
 
