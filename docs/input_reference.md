@@ -195,7 +195,10 @@ t3:
                               # 'max_dOHdt' (default): time of max d[OH]/dt (falls back to d[H]/dt
                               #   if OH is absent from the mechanism)
                               # 'max_dTdt': time of max dT/dt
-                              # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt
+                              # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt.
+                              #   The coefficients of idt_sa_method: brute_force are those of the species
+                              #   that the unperturbed run chose at the point, in each perturbed run too.
+                              #   SA/sa_idt_report.yaml names it for each point, under idt_species.
                               # The time lies between the samples of the solver too: T3 takes the highest
                               # point of a parabola through the slopes around the steepest one.
                               # An IDT by a species must lie on the temperature rise of its trace, from

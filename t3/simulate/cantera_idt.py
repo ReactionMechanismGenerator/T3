@@ -515,6 +515,7 @@ class CanteraIDT(SimulateAdapter):
                                     points: set | None = None,
                                     selection: dict | None = None,
                                     horizons: dict | None = None,
+                                    radicals: dict | None = None,
                                     ) -> tuple[dict, dict]:
         """
         Simulate every working point, as :meth:`simulate_idt_for_all_reactors` does, without logging any
@@ -530,6 +531,8 @@ class CanteraIDT(SimulateAdapter):
             selection (dict, optional): Filled, when given, as :attr:`sa_selection`.
             horizons (dict, optional): The end of the run, seconds, of each ``(r, φ, P, T)`` that does not run to
                 ``max_idt``.
+            radicals (dict, optional): The species to watch at each ``(r, φ, P, T)`` that it holds. At any other point
+                the criterion chooses.
 
         Returns:
             tuple[dict, dict]: ``reactor_idt_dict[r][φ][P][T]`` (the IDT in seconds, or ``None``), and the
@@ -564,7 +567,8 @@ class CanteraIDT(SimulateAdapter):
                 if points is not None and key not in points:
                     continue
                 end = (horizons or dict()).get(key, end)
-                idt, detection = self._detect_point(*args, end, selection=selection)
+                idt, detection = self._detect_point(*args, end, selection=selection,
+                                                    radical=(radicals or dict()).get(key))
                 idt_dict.setdefault(key_phi, {}).setdefault(P, {})[T] = idt
                 detections[key] = detection
             if len(T_list) >= 3 and save_fig:
@@ -739,6 +743,7 @@ class CanteraIDT(SimulateAdapter):
                       max_idt: float | None = None,
                       apparatus: str | None = None,
                       selection: dict | None = None,
+                      radical: str | None = None,
                       ) -> tuple[float | None, Detection]:
         """
         Integrate one working point and run the shared detection on its trace, logging no detection. If the run ended
@@ -748,7 +753,7 @@ class CanteraIDT(SimulateAdapter):
         Takes the arguments of :meth:`simulate_idt_for_a_point`, in the order of a
         :meth:`_build_combinations` tuple. When ``selection`` is given and the point ignited, the point's
         :meth:`_rank_parameters_by_rop` is stored in it under ``(r, φ, P, T)``, while the trace exists. It and the
-        figure are of the run whose time is taken.
+        figure are of the run whose time is taken. When ``radical`` is given, the runs of the point watch this species.
 
         Returns:
             tuple[float | None, Detection]: The IDT in seconds (``None`` when refused) and the detection.
@@ -756,7 +761,7 @@ class CanteraIDT(SimulateAdapter):
         fig_name = (f'R{r}_{phi}_{p:.2f}_bar_{t:.2f}_K.png'
                     if phi is not None else f'R{r}_{p:.2f}_bar_{t:.2f}_K.png')
         run = partial(self._run_and_detect, t, p, x, infile, energy, apparatus,
-                      f'reactor {r}, T={t} K, P={p} bar, phi={phi}')
+                      f'reactor {r}, T={t} K, P={p} bar, phi={phi}', radical=radical)
         first_end = self._horizon(max_idt)
         time_history, idt, detection = run(first_end, fig_name=fig_name if save_fig else None)
         if detection.part_of_full_reaction is not None and detection.part_of_full_reaction < PARTIAL_REACTION:
@@ -780,6 +785,7 @@ class CanteraIDT(SimulateAdapter):
                         max_idt: float,
                         fig_name: str | None = None,
                         stops_t3: bool = True,
+                        radical: str | None = None,
                         ) -> tuple[ct.SolutionArray, float | None, Detection]:
         """
         Make one run of a working point, for :meth:`_detect_point`.
@@ -795,6 +801,7 @@ class CanteraIDT(SimulateAdapter):
             max_idt (float): The end of the run, seconds.
             fig_name (str, optional): The file name of the figure; no figure when omitted.
             stops_t3 (bool): Whether T3 stops if the second try fails, see :meth:`_run_with_second_try`.
+            radical (str, optional): The species to watch. When omitted, the criterion chooses it on the trace.
 
         Returns:
             tuple[ct.SolutionArray, float | None, Detection]: The trace, the IDT in seconds (``None`` when refused), and
@@ -802,9 +809,8 @@ class CanteraIDT(SimulateAdapter):
         """
         time_history = self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
                                              apparatus=apparatus, point=point, stops_t3=stops_t3)
-        radical = self._select_idt_radical(time_history)
         idt, detection = detect_idt(time_history=time_history,
-                                    radical_label=radical,
+                                    radical_label=radical or self._select_idt_radical(time_history),
                                     criterion=self.idt_criterion,
                                     figs_path=self.paths['figs'],
                                     fig_name=fig_name,
@@ -1227,6 +1233,8 @@ class CanteraIDT(SimulateAdapter):
         :attr:`sa_selection` holds it, and not at all if none does.
         Only :meth:`simulate` makes that selection, so it is called when a key is set and there is none,
         also when the ignition delays are already there.
+        Under ``max_radical_dt``, all runs of a point watch the species that the nominal run chose there
+        (:meth:`_held_radicals`).
         """
         top_SA_species, top_SA_reactions, max_workers, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -1263,6 +1271,7 @@ class CanteraIDT(SimulateAdapter):
             tasks = [task for task in tasks if task in task_points]
         horizons = {point: detection.max_idt for point, detection in self.detections.items()
                     if detection.max_idt is not None}
+        radicals = self._held_radicals()
         os.makedirs(self.paths['SA'], exist_ok=True)
 
         total_tasks = len(tasks)
@@ -1300,6 +1309,7 @@ class CanteraIDT(SimulateAdapter):
                                            adapter_class=type(self),
                                            points=None if task_points is None else task_points[task_],
                                            horizons=horizons,
+                                           radicals=radicals,
                                            )
                 except (OSError, EOFError, RuntimeError) as e:  # Of the pool only: a task's own is in its future.
                     raise self._pool_error(max_workers, e) from e
@@ -1383,6 +1393,9 @@ class CanteraIDT(SimulateAdapter):
                                           )
         if self.sa_selection is not None:
             report['selection'] = self._describe_sa_selection()
+        if radicals:
+            report['idt_species'] = [{'reactor': r, 'phi': phi, 'P': P, 'T': T, 'species': species}
+                                     for (r, phi, P, T), species in radicals.items()]
         partial_ignitions = self._describe_partial_ignitions(self.detections)
         if partial_ignitions:
             report['partial_ignitions'] = partial_ignitions
@@ -1402,6 +1415,19 @@ class CanteraIDT(SimulateAdapter):
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT report'], content=report)
         return self.idt_sa_dict
+
+    def _held_radicals(self) -> dict[tuple, str]:
+        """
+        Return the species that all runs of the brute-force SA watch at each point ``(r, φ, P, T)``: the one whose time
+        the nominal run took there by ``max_radical_dt``. A changed parameter can move the highest peak to another
+        species, and the step between the times of the two would pass for a sensitivity.
+
+        A point that did not ignite has no entry. The dict is empty under another criterion, since that one watches the
+        same quantity in each run, and if the ignition times did not come from :meth:`simulate`.
+        """
+        if self.idt_criterion != 'max_radical_dt':
+            return dict()
+        return {point: detection.watched for point, detection in self.detections.items() if detection.index is not None}
 
     def _describe_sa_selection(self) -> dict:
         """
@@ -2392,6 +2418,7 @@ def worker(task: tuple,
            adapter_class: type[CanteraIDT] = CanteraIDT,
            points: set | None = None,
            horizons: dict | None = None,
+           radicals: dict | None = None,
            ) -> WorkerResult:
     """
     Worker function (must be picklable for ProcessPoolExecutor) that perturbs a single
@@ -2415,6 +2442,9 @@ def worker(task: tuple,
     ``horizons`` maps such a key to the end of the point's run, seconds, where the time of the baseline is that of a run
     to another end than ``max_idt``. A perturbed run is made once, to this end, whatever part of the full reaction it
     reaches.
+
+    ``radicals`` maps such a key to the species that the baseline watched there, see :meth:`CanteraIDT._held_radicals`.
+    If this species gives no time in the perturbed run, the point is refused.
     """
     if not isinstance(task, tuple) or len(task) != 2:
         raise ValueError(f'Task must be a tuple of length 2, got: {task}')
@@ -2445,7 +2475,7 @@ def worker(task: tuple,
             ct_idt_adapter.is_sa_worker = True
             idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
                                                                               max_idt=max_idt, points=points,
-                                                                              horizons=horizons)
+                                                                              horizons=horizons, radicals=radicals)
             refusals = {key: (detection.refusal, detection.horizon_ended)
                         for key, detection in detections.items() if detection.refusal is not None}
             second_tries = {key: detection.second_try_atol for key, detection in detections.items()
