@@ -249,7 +249,8 @@ class CanteraPFRTProfile(CanteraBase):
 
         After the sweep, ``self.all_data`` follows the same shape as the
         other Cantera adapters and ``self.distance_data`` /
-        ``self.temperature_data`` carry the matching axial axis.
+        ``self.temperature_data`` carry the matching axial axis.  If one
+        condition ends with an error, all three are empty.
 
         Raises:
             SolverStalledError: If a run with SA stands still in a cell, see :func:`check_solver_progress`.
@@ -262,9 +263,8 @@ class CanteraPFRTProfile(CanteraBase):
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
-        self.all_data = list()
-        self.distance_data = list()
-        self.temperature_data = list()
+        self.all_data, self.distance_data, self.temperature_data = list(), list(), list()
+        all_data, distance_data, temperature_data = list(), list(), list()
 
         dz = LENGTH / N_CELLS
         # Segment centers (where T is sampled)
@@ -440,11 +440,12 @@ class CanteraPFRTProfile(CanteraBase):
                         index=j + 1,
                     ))
 
-            self.all_data.append((time_gd, condition_data,
-                                  reaction_sensitivity_data,
-                                  thermodynamic_sensitivity_data))
-            self.distance_data.append(cell_centers.copy())
-            self.temperature_data.append(cell_temperatures.copy())
+            all_data.append((time_gd, condition_data,
+                             reaction_sensitivity_data,
+                             thermodynamic_sensitivity_data))
+            distance_data.append(cell_centers.copy())
+            temperature_data.append(cell_temperatures.copy())
+        self.all_data, self.distance_data, self.temperature_data = all_data, distance_data, temperature_data
 
     def get_sa_coefficients(self):
         """

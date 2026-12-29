@@ -3374,6 +3374,27 @@ def test_arc_verdict_end_block_at_an_early_end(minimal_project_directory, monkey
     assert log.index('Iteration 1: one point') < log.index('Not refined (') < log.index('Total T3 execution time:')
 
 
+def test_first_stage_line_at_the_end_of_the_run(minimal_project_directory, monkeypatch):
+    """Of two iterations, the second one has IDT points that ran to a later end: one line for it at the end of T3."""
+    t3, _ = build_t3_for_loop(minimal_project_directory)
+    t3.rmg['model']['core_tolerance'] = [0.1, 0.01]
+    t3.t3['sensitivity'].update({'adapter': None, 'global_observables': ['IDT']})
+    simulated = []
+
+    def fake_simulate_factory(**kwargs):
+        simulated.append((t3.iteration, kwargs['simulate_method']))
+        return mock.Mock(refusal_summary=None, get_sa_coefficients=lambda: None,
+                         partial_ignition_summary='three points ran longer' if t3.iteration == 2 else None)
+
+    monkeypatch.setattr(t3_main, 'simulate_factory', fake_simulate_factory)
+    t3.execute()
+    assert simulated == [(1, 'CanteraIDT'), (2, 'CanteraIDT')]
+    with open(os.path.join(t3.project_directory, 't3.log')) as f:
+        log = f.read()
+    assert re.findall(r'Iteration (\d+): (.*)', log) == [('2', 'three points ran longer')]
+    assert log.index('three points ran longer') < log.index('Total T3 execution time:')
+
+
 def test_arc_verdict_causes_survive_a_restart(minimal_project_directory, monkeypatch):
     """A new T3 object on the same folder ends with the same block."""
     _, log = execute_mixed_run(minimal_project_directory, monkeypatch)

@@ -293,12 +293,36 @@ class Logger(object):
         Args:
             summaries (Dict[int, str]): One line of text per T3 iteration that had such points.
         """
-        if not summaries:
+        self._log_iteration_lines('IDT Points Without Ignition', summaries)
+
+    def log_idt_partial_ignitions_summary(self,
+                                          summaries: dict[int, str],
+                                          ):
+        """
+        Log a summary of the IDT working points that ran to a later end, since their first run ended far from full
+        reaction, at any verbosity. Log nothing if there are none.
+
+        Args:
+            summaries (Dict[int, str]): One line of text per T3 iteration that had such points.
+        """
+        self._log_iteration_lines('IDT Points That Ran to a Later End', summaries)
+
+    def _log_iteration_lines(self,
+                             title: str,
+                             lines: dict[int, str],
+                             ):
+        """
+        Log a title and one line per T3 iteration, at any verbosity. Log nothing if there is no line.
+
+        Args:
+            title (str): The title.
+            lines (Dict[int, str]): The line of each T3 iteration that has one.
+        """
+        if not lines:
             return
-        self.log('\n\nIDT Points Without Ignition:\n'
-                 '----------------------------', level='always')
-        for iteration, summary in summaries.items():
-            self.log(f'Iteration {iteration}: {summary}', level='always')
+        self.log(f'\n\n{title}:\n{"-" * (len(title) + 1)}', level='always')
+        for iteration, line in lines.items():
+            self.log(f'Iteration {iteration}: {line}', level='always')
 
     def log_refinement_outcome(self,
                                species_dict: dict[int, T3Species],

@@ -101,7 +101,9 @@ class CanteraPFR(CanteraBase):
 
         Delegates to the base-class ``simulate()`` for time integration and SA,
         then post-processes to compute axial distance from the velocity field.
+        If one condition ends with an error, there are no results.
         """
+        self.distance_data = list()
         super().simulate()
         self._compute_distance()
 
@@ -155,14 +157,15 @@ class CanteraPFR(CanteraBase):
 
         The results are stored in ``self.all_data`` in the same format as the
         base-class ``simulate()`` so that ``get_sa_coefficients()`` works
-        (SA data will be empty).
+        (SA data will be empty).  If one condition ends with an error, there are
+        no results.
         """
         self.logger.info(f'Running a PFR chain-of-reactors simulation using {self.__class__.__name__}...')
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
-        self.all_data = list()
-        self.distance_data = []
+        self.all_data, self.distance_data = list(), list()
+        all_data, distance_data = list(), list()
 
         dz = LENGTH / N_CELLS
 
@@ -243,8 +246,9 @@ class CanteraPFR(CanteraBase):
                 condition_data.append(species_gd)
 
             # No SA data for chain method (simulate() handles fallback)
-            self.all_data.append((time_gd, condition_data, [], []))
-            self.distance_data.append(np.array(distances))
+            all_data.append((time_gd, condition_data, [], []))
+            distance_data.append(np.array(distances))
+        self.all_data, self.distance_data = all_data, distance_data
 
 
 register_simulate_adapter("CanteraPFR", CanteraPFR)

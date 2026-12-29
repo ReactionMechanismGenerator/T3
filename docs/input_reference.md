@@ -164,6 +164,9 @@ t3:
                               #   if OH is absent from the mechanism)
                               # 'max_dTdt': time of max dT/dt
                               # 'max_radical_dt': auto-detect highest-conc radical, use max d[radical]/dt
+                              # An IDT by a species must lie on the temperature rise of its trace, from
+                              # 1 % to 99 % of it, with a margin of 5 % on the times. Else the point is
+                              # refused: e.g. in 99.9 % argon OH rises early, with the hydrogen still there.
     idt_sa_method: brute_force  # optional, SA method for IDT.
                                 # 'brute_force' (default): perturb each parameter, re-simulate
                                 # 'forward': Cantera built-in forward SA (one simulation per condition,
@@ -199,25 +202,45 @@ t3:
     max_idt: 1.0  # optional, integration horizon of every IDT trace (production and both SA
                   # methods), Units: s, default: 1.0. A point whose trace ends while the
                   # mixture is still heating is refused with a warning; raise this to resolve it.
-                  # A horizon ending between two heat-release stages is not detected and can
-                  # report the first stage as the ignition, so set this well above the
-                  # longest expected IDT.
+                  # A horizon can also end between two heat-release stages. So if a trace with an
+                  # IDT reached under half of the temperature rise at full reaction (chemical
+                  # equilibrium), T3 runs this point again to 10 times max_idt, and if needed to
+                  # 100 times. It takes the new IDT if it differs by over 1 %, and the
+                  # sensitivities of the point are then those of the longer trace. An IDT that
+                  # stays does not depend on the end of the trace, but this alone does not make
+                  # it that of an ignition (see idt_criterion). If neither longer trace settles
+                  # it, the IDT is marked as one that can depend on the end.
+                  # Set max_idt well above the longest expected IDT: it saves the longer runs.
+                  # Not found are a first stage that itself reaches half of the full reaction,
+                  # and an ignition after max_idt at a point that is refused. A point of an
+                  # experiment (experimental_idt_path) does not run longer, it gets a mark.
     max_idt_refusal_fraction: 1.0  # optional, from 0 to 1, default: 1, which never fails. The run fails
                                    # when the share of IDT working points without a detected ignition is
                                    # above this limit. The share is taken of all IDT working points of one
                                    # IDT simulation, which is one T3 iteration, not of the whole run.
                                    # The default is 1 because such points can be the right answer: of 25
                                    # temperatures from 650 to 1800 K, stoichiometric n-heptane in air at
-                                   # 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s.
+                                   # 0.5 bar has 13 without ignition at max_idt 1 s, and 10 at 5 s, by one
+                                   # model, of 166 species. Another model can give other numbers.
                                    # Figures/idt_refused_points.yaml of the iteration lists each of these
                                    # points with its condition and reason, also when there is none, and
                                    # t3.log gives their number after the simulation and at its end.
                                    # The file also has stalled_points if the solver stood still in time at
                                    # some point: the samples there are passed over in the search for the
                                    # ignition, and their number is given for each such point.
-                                   # If the solver stops with an error at a point, T3 makes this run once
-                                   # more at 1/100 of its absolute tolerance, with a warning in t3.log, and
-                                   # second_tries in the file lists the point with the tolerance used.
+                                   # If the solver stops with an error at a point, or stands still (500
+                                   # steps in a row that move the time by no more than 1e-9 of it), T3 makes
+                                   # this run once more at 1/100 of its absolute tolerance, with a warning
+                                   # in t3.log, and second_tries in the file lists the point with the
+                                   # tolerance used. A run with sensitivities that stands still has no
+                                   # second try: it ends T3 with an error.
+                                   # partial_ignitions in the file lists each point that ran again to a
+                                   # later end (see max_idt): the end, the IDT and the part of full
+                                   # reaction of each of its runs, whether the IDT moved, and
+                                   # independent_of_end, which is false if the IDT can depend on the end
+                                   # of the run. t3.log counts these points after the simulation and at
+                                   # its end, and names each one with false. SA/sa_idt_report.yaml has
+                                   # the same entries.
     delta_h: 0.1  # optional, enthalpy perturbation for brute-force thermo SA, Units: kJ/mol, default: 0.1
     delta_k: 0.05  # optional, fractional rate perturbation for brute-force kinetics SA, default: 0.05
     adaptive_perturbation: false  # optional, enable adaptive perturbation sizing. When true,
@@ -236,9 +259,18 @@ t3:
     # initial_temperature and initial_pressure are required and temperature/pressure are optional
     # stated compressed-state labels. Supported targets: pressure, temperature, OH, OH*, CH, CH*.
     # Supported types:
-    # 'd/dt max', 'max', '1/2 max', 'd/dt max extrapolated'. Missing target species are refused;
-    # no ground-state or radical proxy is substituted. A target event that has not resolved by
-    # the integration horizon is also refused rather than scored from a truncated trace. See
+    # 'd/dt max', 'max', '1/2 max', 'd/dt max extrapolated'. '1/2 max' is half of the rise, midway
+    # between the first value of the target and its highest one, so an experiment that means half of
+    # the highest value itself is compared with something else, unless the target starts at zero.
+    # Missing target species are refused; no ground-state or radical proxy is substituted. A target
+    # event that has not resolved by the integration horizon is also refused rather than scored from
+    # a truncated trace. So is one that is apart from the heating ('target event apart from the
+    # heating'): 'max' on a flat end of the trace, and an event of a species that is not on the
+    # temperature rise (see idt_criterion), which is the time itself, or the steepest sample for
+    # 'd/dt max extrapolated'. For each compared point without volume_history, SA/idt_comparison.yaml has
+    # the highest temperature rise of the run and part_of_full_reaction, its part of the rise at full
+    # reaction. Under a half, the point has partial_ignition: true, and t3.log a warning: the ignition
+    # could be the first of two stages. Its simulated IDT and the mean error stay. See
     # experimental_idt_v1.yaml in the example directory for a complete file.
 
   # uncertainty analysis (optional block, T3 can run w/o UA)

@@ -190,6 +190,7 @@ class ExperimentalIDTRefusalReason(str, Enum):
     target_species_absent = 'target species absent'
     ambiguous_species = 'ambiguous species'
     ignition_not_resolved = 'ignition not resolved'
+    event_apart_from_heating = 'target event apart from the heating'
     simulation_failed = 'simulation failed'
 
 
@@ -475,7 +476,8 @@ class T3Sensitivity(BaseModel):
     # series is below this part of its largest value. None runs to max_idt.
     idt_sa_end_slope: Annotated[float, Field(gt=0, lt=1)] | None = 0.1
     # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
-    # A horizon ending between two heat-release stages is not detected; set it well above the longest expected IDT.
+    # A point whose run ends with under half of the temperature rise at full reaction, e.g. between two heat-release
+    # stages, runs again to 10 and then to 100 times this end; a larger value saves these runs.
     max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
     # An IDT simulation fails when more than this fraction of its working points is refused; 1 never fails. It is the
     # default because points that do not ignite are the right answer on a cold or low-pressure grid.

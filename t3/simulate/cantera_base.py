@@ -21,8 +21,8 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import (check_solver_progress, counting_samples, load_model, run_with_second_try, slope_counts,
-                                      step_within)
+from t3.utils.cantera_network import (SolverStandsStillError, check_run_moves, check_solver_progress, counting_samples,
+                                      load_model, run_with_second_try, slope_counts, step_within)
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -106,20 +106,22 @@ class Refusal(str, Enum):
     (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
     in which they are checked; a later clause may also hold.
 
-    ``HORIZON_ENDED`` is the radical criteria's last clause: the trace ended while the mixture was still
-    heating (:func:`t3.simulate.cantera_idt.trace_ended_heating`). Under ``max_dTdt`` such a trace is already refused as
-    ``LATE_INDEX``.
+    ``HORIZON_ENDED`` and ``APART_FROM_HEATING`` are the radical criteria's last clauses. The first: the trace ended
+    while the mixture was still heating (:func:`t3.simulate.cantera_idt.trace_ended_heating`). Under ``max_dTdt`` such
+    a trace is already refused as ``LATE_INDEX``. The second: the steepest rise of the species is not on the temperature
+    rise of the trace (:func:`t3.simulate.cantera_idt.is_on_temperature_rise`), so it is an event of the radicals alone.
     """
     FEW_SAMPLES = 'fewer than two samples'
     SMALL_RISE = 'temperature rise under 50 K'
     NO_RADICAL_LABEL = 'no radical label'
     ALL_ZERO = 'all-zero trace'
     STALLED = 'the solver stood still at every sample'
-    LATE_INDEX = 'steepest rise in the last 10 samples'
+    LATE_INDEX = 'steepest rise in the last 9 samples'
     BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
     NO_GROWTH = 'peak under 100 times the first sample'
     BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
     HORIZON_ENDED = 'trace ended while the mixture was still heating'
+    APART_FROM_HEATING = 'steepest rise of the species outside the temperature rise'
 
 
 def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int | None:
@@ -169,7 +171,7 @@ def find_steepest_heating(times: np.ndarray, temperatures: np.ndarray) -> tuple[
     Returns:
         tuple[int | None, Refusal | None]: The sample of the steepest rise, ``None`` if no slope counts; and the first clause
         that says that it is no ignition, or ``None`` if it is one: no slope counts, the steepest rise is in the last
-        10 samples, it is before 1e-12 s, or the temperature there is under 50 K above the first one.
+        9 samples, it is before 1e-12 s, or the temperature there is under 50 K above the first one.
     """
     index = _steepest_rise_index(times, temperatures)
     if index is None:
@@ -463,12 +465,14 @@ class CanteraBase(SimulateAdapter):
         """
         Simulate the mechanism and store all results to the all_data attribute.
         If one condition ends with an error, ``all_data`` is empty.
-        With the energy on, a condition at which the solver stops with an error gets one second try at a tighter tolerance, see
-        :func:`t3.utils.cantera_network.run_with_second_try` and :attr:`second_tries`.
+        With the energy on, a condition at which the solver stops with an error, or stands still without SA, gets one
+        second try at a tighter tolerance, see :func:`t3.utils.cantera_network.run_with_second_try` and
+        :attr:`second_tries`.
 
         Raises:
             SolverStalledError: If a run with SA stands still, or crawls after its ignition, see :func:`check_solver_progress`.
-            SolverStoppedError: If the solver stops in the second try too.
+            SolverStandsStillError: If a run without SA at a given temperature stands still (:func:`check_run_moves`).
+            SolverStoppedError: If the solver stops, or stands still, in the second try too.
         """
         if self.sensitive_species:
             self.logger.info(f'Running a simulation with SA using {self.__class__.__name__}, '
@@ -486,7 +490,12 @@ class CanteraBase(SimulateAdapter):
                 if second_try_atol is not None:
                     second_tries[i] = second_try_atol
             else:
-                condition_data = self._simulate_condition(condition, self.atol)
+                try:
+                    condition_data = self._simulate_condition(condition, self.atol)
+                except SolverStandsStillError as e:
+                    # The error stops T3, so its log has to say why.
+                    self.logger.error(f'{e} The condition: {self._describe_condition(condition)}.')
+                    raise
             all_data.append(condition_data)
         self.all_data, self.second_tries = all_data, second_tries
 
@@ -533,6 +542,8 @@ class CanteraBase(SimulateAdapter):
                 kin_sa, thermo_sa = self.get_present_coefficients(condition)
                 kinetic_sensitivity_data.append(kin_sa.ravel())
                 thermo_sensitivity_data.append(thermo_sa.ravel())
+            else:
+                check_run_moves(times, temperature[-1], pressure[-1])
 
         # Convert species_data and sensitivity data to numpy arrays
         species_data = np.array(species_data)
@@ -795,6 +806,9 @@ class CanteraBase(SimulateAdapter):
 
         Returns:
             t50_list (list): List whose entries are the time [sec] of 50% conversion from initial amount.
+
+        Raises:
+            SolverStandsStillError: If the solver stands still, see :func:`check_run_moves`. There is no second try.
         """
         t50_list = list()
         spc_index = self.spc_identifier_lookup[species]
@@ -809,8 +823,10 @@ class CanteraBase(SimulateAdapter):
             else:
                 raise ValueError(f'Invalid criteria: {criteria}')
 
-            found = False
+            found, times = False, list()
             for _ in self.integrate(condition):
+                times.append(self.cantera_simulation.time)
+                check_run_moves(times, self.cantera_reactor.T, self.cantera_reactor.thermo.P)
                 if criteria == 'mol_frac':
                     x1 = self.model.X[spc_index]
                 else:

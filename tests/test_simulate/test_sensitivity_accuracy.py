@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from unittest import mock
 
 import cantera as ct
@@ -22,7 +23,8 @@ from arc.common import read_yaml_file
 from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
 from t3.main import T3
 from t3.schema import RMGSpecies, T3Sensitivity
-from t3.simulate import cantera_pfr_t_profile
+from t3.simulate import cantera_pfr, cantera_pfr_t_profile
+from t3.simulate.cantera_base import Refusal, find_steepest_heating
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.cantera_idt import find_idt_index
 from t3.simulate.factory import simulate_factory
@@ -697,14 +699,6 @@ def test_standing_ignition_run_ends_with_an_error(tmp_path):
     assert adapter.idt_sa_dict == dict()
 
 
-def test_run_without_sensitivities_is_not_guarded(tmp_path):
-    """The loop without sensitivities has no guard: the stand-in ends it by itself."""
-    adapter = _make_adapter(_make_t3(tmp_path, H2_MODEL, H2_MIX))
-    with mock.patch.object(ct, 'ReactorNet', side_effect=StandingNetwork):
-        adapter.simulate()
-    assert adapter.cantera_simulation.steps >= 5000
-
-
 @pytest.mark.parametrize('model, mix, observable, method, T, P, time',
                          [(H2_MODEL, H2_MIX, 'H', 'CanteraConstantTP', 1000, 1, 5),
                           (H2_MODEL, H2_MIX, 'H', 'CanteraConstantHP', 1000, 1, 0.468156),  # It ignites at 0.468152 s.
@@ -860,10 +854,10 @@ def test_forward_run_of_a_refused_point(tmp_path, networks, caplog):
     assert known is None and result[:3] == (None, dict(), dict())
     assert adapter.idt_sa_dict == {'thermo': {'IDT': {0: {}}}, 'kinetics': {'IDT': {0: {}}}}
     (line,) = [record.getMessage() for record in caplog.records if 'point skipped' in record.getMessage()]
-    assert 'T=800.0 K' in line and 'steepest rise in the last 10 samples' in line and 'raise sensitivity.max_idt' in line
+    assert 'T=800.0 K' in line and 'steepest rise in the last 9 samples' in line and 'raise sensitivity.max_idt' in line
     (point,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors'][0]['points']
     assert point == {'phi': 0, 'P': 10.0, 'T': 800.0, 'idt': None, 'idt_species': 'OH(6)',
-                     'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}
+                     'refusal': 'steepest rise in the last 9 samples', 'horizon_ended': True}
 
 
 def test_forward_run_without_a_known_time(tmp_path, networks):
@@ -936,11 +930,68 @@ def test_stalls_are_reported_for_the_run_that_had_them(tmp_path, stall_in, passe
     assert point['refusal'] is None and point.get('samples_passed_over', 0) == passed_over[1]
 
 
+OF_ANOTHER_RUN = {'second_try_atol', 'samples_passed_over', 'stall_was_steepest'}
+
+
+def test_forward_report_names_no_second_try_of_a_run_that_was_not_made(tmp_path):
+    """
+    Hydrogen at 800 K: the run without sensitivities needs its second try and finds no ignition, so there is no run with
+    sensitivities. The file on the refused points has the second try, the report on the sensitivities the reason alone.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=800, time=0.5, idt_sa_method='forward')
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    made = list()
+
+    def make(reactors):
+        network = StoppingNetwork(reactors)
+        network.calls, network.limit = 280, 1e-21  # It stops after 20 steps: the whole run has fewer than 300.
+        made.append(network)
+        return network
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        adapter.simulate()
+        adapter.get_sa_coefficients()
+    assert [network.atol for network in made] == [1e-20, 1e-22]
+    assert not any(network.n_sensitivity_params for network in made)
+    listed = read_yaml_file(adapter.refused_points_path)
+    assert listed['second_tries'] == [{'reactor': 0, 'T': 800.0, 'P': 1.0, 'phi': 0, 'second_try_atol': 1e-22}]
+    (refused,), (reactor,) = listed['refused_points'], read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    (point,) = reactor['points']
+    assert point['idt'] is None and point['idt_species'] == 'OH(4)'
+    assert (point['refusal'], point['horizon_ended']) == (refused['refusal'], refused['horizon_ended'])
+    assert OF_ANOTHER_RUN & point.keys() == set()
+
+
+@pytest.mark.parametrize('of_the_other_run', [{'passed_over': 3, 'stall_was_steepest': True},
+                                              {'second_try_atol': 1e-22}])
+def test_forward_report_of_a_refused_point_beside_points_that_ignite(tmp_path, of_the_other_run):
+    """
+    Each run without sensitivities had a second try, or samples that were passed over. The refused point has its reason,
+    its species and whether it still heated, and nothing of that run. The others have the record of their own run with
+    sensitivities.
+    """
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=[800, 1000, 1050], time=0.5, idt_sa_method='forward')
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.detections = {key: replace(detection, **of_the_other_run) for key, detection in adapter.detections.items()}
+    known = {T: detection for (_, _, _, T), detection in adapter.detections.items()}
+    adapter.get_sa_coefficients()
+    (reactor,) = read_yaml_file(adapter.paths['SA IDT report'])['reactors']
+    refused, *ignited = reactor['points']
+    assert refused == {'phi': 0, 'P': 1.0, 'T': 800.0, 'idt': None, 'idt_species': known[800.0].watched,
+                       'refusal': known[800.0].refusal.value, 'horizon_ended': known[800.0].horizon_ended}
+    assert [point['T'] for point in ignited] == [1000.0, 1050.0]
+    assert ignited[0]['idt'] == pytest.approx(0.37799, rel=1e-3)
+    assert [OF_ANOTHER_RUN & point.keys() for point in ignited] == [set(), set()]
+
+
 # ---------------------------------------------------------------------------
 # An ignition time of a plain reactor is one of a mixture that ignited
 # ---------------------------------------------------------------------------
 
-LATE, SMALL_RISE, EARLY = 'steepest rise in the last 10 samples', 'temperature rise under 50 K', 'steepest rise before 1e-12 s'
+LATE, SMALL_RISE = 'steepest rise in the last 9 samples', 'temperature rise under 50 K'
+EARLY = 'steepest rise before 1e-12 s'
 
 
 def _run_plain_ignition(tmp_path, method, T, end):
@@ -1359,6 +1410,289 @@ def test_ignition_time_without_a_stop_says_nothing_of_a_second_try(tmp_path, kin
     assert len(written) == (2 if kind in ('forward', 'brute force') else 0)
     assert all('second_tr' not in path.read_text() for path in written)
     assert _log_lines(logger_owner, 'warning', '') == []
+
+
+# ---------------------------------------------------------------------------
+# A run without sensitivities that stands still
+# ---------------------------------------------------------------------------
+
+class NeverLeavesItsStart(StandingNetwork):
+    """A network whose time stays at the start of the run. It ends the run by itself after 5000 steps too."""
+    def _stands(self):
+        return True
+
+
+@contextmanager
+def _standing_networks(only=None, kind=StandingNetwork):
+    """Each network that is made stands still, or only those with the given places in the order. Yields the networks."""
+    made = list()
+
+    def make(reactors):
+        made.append(kind(reactors) if only is None or len(made) in only else REAL_NETWORK(reactors))
+        return made[-1]
+
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make):
+        yield made
+
+
+def _h2_adapter(tmp_path, method, T=1000):
+    """H2 at 1 bar for 0.5 s. Returns the T3 object, whose logger is a mock, and the adapter."""
+    mix = H2_IGNITION_MIX if method in ('CanteraIDT', 'CanteraRCM') else H2_MIX
+    t3 = _make_t3(tmp_path, H2_MODEL, mix, T=T, time=0.5)
+    t3.logger = mock.MagicMock()
+    return t3, _make_adapter(t3, method=method)
+
+
+@pytest.mark.parametrize('kind', [StandingNetwork, NeverLeavesItsStart])
+@pytest.mark.parametrize('method', IGNITION_METHODS)
+def test_loops_a_run_with_the_energy_on_that_stands_still_twice(tmp_path, method, kind):
+    """Both tries stand still, after 50 steps or from the start: one warning, and one error, which is in the log too."""
+    t3, adapter = _h2_adapter(tmp_path, method)
+    with _standing_networks(kind=kind) as made, pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    assert type(error.value) is cantera_network.SolverStoppedError
+    assert [network.atol for network in made] == [1e-20, 1e-22]
+    assert all(network.steps <= 600 for network in made)
+    message = str(error.value)
+    _assert_names_the_tries(message)
+    assert 'stood still' in message and 'stopped with an error' not in message
+    assert f'stands still at t = {made[1].time:.10g} s' in message and f'after {made[1].steps} solver steps' in message
+    assert _log_lines(t3, 'error', '') == [message]
+    (warning,) = _log_lines(t3, 'warning', '')
+    assert 'stood still' in warning and 'stopped with an error' not in warning
+
+
+def test_loops_a_run_that_stands_still_and_then_stops(tmp_path):
+    """The two tries end in two ways, and the error has both, each with its own tolerance."""
+    _, adapter = _h2_adapter(tmp_path, 'CanteraIDT')
+
+    def make(reactors):
+        made.append(StoppingNetwork(reactors) if made else StandingNetwork(reactors))
+        if len(made) == 2:
+            made[1].limit = 1e-23
+        return made[-1]
+
+    made = list()
+    with mock.patch.object(ct, 'ReactorNet', side_effect=make), pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    message = str(error.value)
+    assert re.search('stood still .* atol = 1e-20.* stopped with an error with atol = 1e-22', message), message
+    assert SOLVER_TEXT in message and 'again' not in message
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantTP', 'CanteraJSR'])
+def test_loops_a_run_at_a_given_temperature_that_stands_still(tmp_path, method):
+    """There is no second try at a given temperature: one error, in the log with the condition, and no results."""
+    t3, adapter = _h2_adapter(tmp_path, method)
+    with _standing_networks() as made, pytest.raises(ct.CanteraError) as error:
+        adapter.simulate()
+    (network,) = made
+    assert network.steps <= 600
+    message = str(error.value)
+    assert f'stands still at t = {network.time:.10g} s, T = 1000.00 K, P = 1 bar' in message
+    assert f'after {network.steps} solver steps' in message
+    (line,) = _log_lines(t3, 'error', '')
+    assert message in line and 'T = 1000 K, P = 1 bar' in line
+    assert _log_lines(t3, 'warning', '') == [] and adapter.all_data == []
+
+
+def test_loops_the_half_life_of_a_run_that_stands_still(tmp_path):
+    """The loop of the half-life has the same end."""
+    _, adapter = _h2_adapter(tmp_path, 'CanteraConstantTP')
+    with _standing_networks() as made, pytest.raises(ct.CanteraError, match='stands still'):
+        adapter.get_t50('H2(1)')
+    assert [network.steps <= 600 for network in made] == [True]
+
+
+def test_loops_the_stirred_reactor_of_a_flux_diagram_that_stands_still():
+    """The stirred reactor of the flux diagrams has a loop of its own, with the same end."""
+    gas = ct.Solution(H2_MODEL)
+    with _standing_networks() as made, pytest.raises(ct.CanteraError, match='stands still .* T = 1000.00 K, P = 1 bar'):
+        run_jsr(gas=gas, times=[0.5], composition=H2_IGNITION_MIX, T=1000, P=1)
+    assert [network.steps <= 600 for network in made] == [True]
+
+
+@pytest.mark.parametrize('method', ['CanteraConstantUV', 'CanteraIDT'])
+def test_loops_the_second_try_of_a_run_that_stood_still(tmp_path, method):
+    """The first try stands still, the second one does not: the time is bit for bit that of a run at 1e-22."""
+    _, at_1e_22, _ = _ignition_time(tmp_path / 'plain', method, atol=1e-22)
+    with _standing_networks(only={0}) as made:
+        t3, time, second_tries = _ignition_time(tmp_path / 'stood', method)
+    assert [network.atol for network in made] == [1e-20, 1e-22] and made[0].steps <= 600
+    assert time == at_1e_22 == pytest.approx(0.37799, rel=1e-3)
+    assert len(second_tries) == 1
+    (warning,) = _log_lines(t3, 'warning', '')
+    _assert_names_the_tries(warning)
+    assert 'stood still' in warning
+
+
+def test_loops_the_run_that_picks_the_radical(tmp_path):
+    """The run that picks the radical gets its second try too, and picks what a run at 1e-22 picks."""
+    _, expected = _run_ignition_adapter(tmp_path / 'plain', 'prescan', atol=1e-22)
+    with _standing_networks(only={0}) as made:
+        adapter, radical = _run_ignition_adapter(tmp_path / 'stood', 'prescan')
+    assert [network.atol for network in made] == [1e-20, 1e-22] and made[0].steps <= 600
+    assert radical == expected is not None and adapter.prescan_second_try_atol == 1e-22
+    (warning,) = _log_lines(adapter, 'warning', '')
+    assert 'stood still' in warning
+
+
+def _volume_history_from(start):
+    """The experimental point with a volume history, on a time axis that begins at ``start`` seconds."""
+    point = _rcm_history_point()
+    point['volume_history']['time'] = {'values': [start + t for t in (0.0, 1e-3, 2e-3, 20e-3)], 'units': 's'}
+    point['ignition_definition'] = {'target': 'temperature', 'type': 'd/dt max'}
+    return point
+
+
+@pytest.mark.parametrize('start', [0.0, -0.05])
+def test_loops_a_volume_history_that_stands_still(start):
+    """Both tries stand still, also on an axis before zero: this point is refused with the reason, the next compared."""
+    adapter = make_experiment_adapter()
+    adapter.logger = mock.MagicMock()
+    points = [_volume_history_from(start), _point()]
+    with _standing_networks(only={0, 1}) as made:
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': points})
+    stood, good = result['points']
+    assert made[0].steps <= 600 and made[1].steps <= 600
+    assert stood['refusal']['reason'] == 'simulation failed' and 'stood still' in stood['refusal']['detail']
+    _assert_names_the_tries(stood['refusal']['detail'], T=1100, P=2)
+    assert good['refusal'] is None and good['idt_sim'] == pytest.approx(2.62e-3, rel=0.01)
+
+
+@pytest.mark.parametrize('start', [-0.05, 0.5])
+def test_loops_the_start_of_the_time_axis_of_a_volume_history(start):
+    """The time axis of a good history can begin anywhere: the same time after the compression, in one try."""
+    found = list()
+    for first in (0.0, start):
+        adapter = make_experiment_adapter()
+        adapter.logger = mock.MagicMock()
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': [_volume_history_from(first)]})
+        (record,) = result['points']
+        assert record['refusal'] is None, record['refusal']
+        assert _log_lines(adapter, 'warning', '') == []
+        found.append(record['idt_sim'])
+    assert found[0] == pytest.approx(found[1], rel=1e-3)
+
+
+def test_loops_a_run_with_sensitivities_that_never_leaves_its_start():
+    """By the guard alone: before its first step a network has no coefficients that an adapter could read."""
+    logger = mock.MagicMock()
+    for steps, stands in ((500, False), (501, True)):
+        with pytest.raises(cantera_network.SolverStalledError, match='at t = 0 s') if stands else nullcontext():
+            cantera_network.check_solver_progress([0.0] * steps, [1000.0] * steps, pressure=1e5, sa_atol=1e-16,
+                                                  logger=logger)
+        assert logger.error.call_count == stands
+
+
+# ---------------------------------------------------------------------------
+# What stays after a run that failed
+# ---------------------------------------------------------------------------
+
+def test_loops_a_longer_run_that_stops_twice_is_no_error_of_t3(tmp_path):
+    """The point has its time, and the next longer run gives a better one: a warning says that T3 goes on, no error."""
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1300, P=10, max_idt=3e-4)
+    t3.logger = mock.MagicMock()
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    with _stopping_networks(1e-23, only={1, 2}):
+        adapter.simulate()
+    assert adapter.reactor_idt_dict[0][0][10][1300] == pytest.approx(7.2396e-4, rel=1e-3)
+    assert _log_lines(t3, 'error', '') == []
+    (line,) = _log_lines(t3, 'warning', SOLVER_TEXT)
+    assert 'T3 goes on' in line
+    _assert_names_the_tries(line, T=1300, P=10)
+
+
+@pytest.mark.parametrize('make_point, stopped, T, P', [
+    (_point, {0, 1}, 1200, 10), (_rcm_history_point, {0, 1}, 1100, 2), (_rcm_history_point, {1, 2}, 1100, 2),
+], ids=['plain', 'volume_history', 'volume_history_without_chemistry'])
+def test_loops_an_experiment_that_stops_twice_is_no_error_of_t3(make_point, stopped, T, P):
+    """This point is refused and the next one is compared: a warning says that T3 goes on, and no error."""
+    adapter = make_experiment_adapter()
+    adapter.logger = mock.MagicMock()
+    with _stopping_networks(1e-23, only=stopped):
+        result = adapter._compare_versioned_experiment({'version': 1, 'points': [make_point(), _point()]})
+    assert [entry['refusal'] is None for entry in result['points']] == [False, True]
+    assert _log_lines(adapter, 'error', '') == []
+    (line,) = _log_lines(adapter, 'warning', SOLVER_TEXT)
+    assert 'T3 goes on' in line
+    _assert_names_the_tries(line, T=T, P=P)
+
+
+@pytest.mark.parametrize('method, way', [('CanteraPFRTProfile', None), ('CanteraPFR', 'chain'),
+                                         ('CanteraPFR', 'lagrangian')])
+def test_loops_a_plug_flow_run_that_fails_keeps_no_results(tmp_path, monkeypatch, method, way):
+    """
+    The solver ends the second of three conditions with an error: there are no results, also not of the first one, nor
+    of the run before, which came to its end.
+    """
+    monkeypatch.setattr(cantera_pfr, 'METHOD', way)
+    _, adapter = _h2_adapter(tmp_path, method, T=[1000, 1050, 1100])
+    adapter.simulate()
+    assert len(adapter.all_data) == len(adapter.distance_data) == len(adapter.conditions) == 3
+    made = list()
+
+    class FailsInTheSecondCondition(REAL_NETWORK):
+        def __init__(self, reactors):
+            super().__init__(reactors)
+            made.append(self)
+
+        def advance(self, *args, **kwargs):
+            if len(made) == 2:
+                raise ct.CanteraError(SOLVER_TEXT)
+            return super().advance(*args, **kwargs)
+
+        def advance_to_steady_state(self, *args, **kwargs):
+            if len(made) == 2:
+                raise ct.CanteraError(SOLVER_TEXT)
+            return super().advance_to_steady_state(*args, **kwargs)
+
+    with mock.patch.object(ct, 'ReactorNet', FailsInTheSecondCondition):
+        with pytest.raises(ct.CanteraError, match=SOLVER_TEXT):
+            adapter.simulate()
+    assert len(made) == 2
+    assert adapter.all_data == [] and adapter.distance_data == []
+    assert adapter.get_sa_coefficients()['time'] == []
+    assert method == 'CanteraPFR' or adapter.temperature_data == []
+
+
+# ---------------------------------------------------------------------------
+# Rules that no other test holds
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('after, refused', [(8, True), (9, False)])
+def test_loops_the_refusal_names_the_number_of_samples_of_its_rule(after, refused):
+    """The steepest rise has 8 samples after it, so it is in the last 9, and is refused; with 9 after it, it is not."""
+    n = 100 + after + 1
+    temperatures = np.where(np.arange(n) > 100, 2500.0, 1000.0)
+    index, refusal = find_steepest_heating(np.linspace(1e-6, 1e-3, n), temperatures)
+    assert index == 100
+    if refused:
+        assert refusal.value == 'steepest rise in the last 9 samples'
+    else:
+        assert refusal is not Refusal.LATE_INDEX
+
+
+def test_loops_the_forward_run_of_a_point_with_a_longer_run_ends_after_its_ignition(tmp_path, networks):
+    """The time of this point is that of a run to ten times the end. Its run with sensitivities does not go that far."""
+    t3 = _make_t3(tmp_path, CH4_MODEL, CH4_MIX, T=1300, P=10, max_idt=3e-4, idt_sa_method='forward')
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    adapter.simulate()
+    adapter.get_sa_coefficients()
+    (forward,) = [network for network in networks if network.n_sensitivity_params]
+    assert 7.2396e-4 < forward.time < 8e-4
+    assert max(network.time for network in networks if network is not forward) >= 3e-3
+
+
+def test_loops_a_coefficient_that_was_not_a_number_still_moves():
+    """A coefficient that is a number only from 7.5 residence times on: the eighth one has it at its end alone."""
+    def coefficients(time):
+        rates, enthalpies = _still()
+        if time < 7.5:
+            rates[0, 1] = np.nan
+        return rates, enthalpies
+
+    assert _made_residence_times(coefficients) == 9
 
 
 # ---------------------------------------------------------------------------
