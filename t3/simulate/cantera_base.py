@@ -14,6 +14,7 @@ import cantera as ct
 import numpy as np
 from abc import abstractmethod
 from collections.abc import Iterator
+from decimal import Decimal
 from enum import Enum
 from functools import partial
 
@@ -21,8 +22,9 @@ from t3.common import (convert_termination_time_to_seconds, get_observable_label
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
-from t3.utils.cantera_network import (SolverStandsStillError, check_run_moves, check_solver_progress, counting_samples,
-                                      load_model, run_with_second_try, slope_counts, step_within)
+from t3.utils.cantera_network import (SolverStalledError, SolverStandsStillError, SolverStoppedError, check_run_moves,
+                                      check_solver_progress, counting_samples, load_model, run_with_second_try,
+                                      slope_counts, step_within)
 from t3.utils.fix_cantera import fix_cantera
 from t3.utils.rmg_shim import generate_cantera_conditions, GenericData
 
@@ -236,8 +238,10 @@ class CanteraBase(SimulateAdapter):
         rxn_identifier_lookup (dict): Keys are reactions (str). Values are index in the model.
         second_tries (dict): The index of each condition whose results are those of a second try, see
                              :func:`t3.utils.cantera_network.run_with_second_try`, and the absolute tolerance of that try.
-        sa_atol (float): The absolute tolerance used when performing sensitivity analysis.
+        sa_atol (float): The absolute tolerance with which each simulation with sensitivity analysis begins.
         sa_rtol (float): The relative tolerance used when performing sensitivity analysis.
+        sa_second_try (dict, optional): What :meth:`simulate` did after a run with SA that crawled or stood still, see
+                                        :class:`t3.simulate.adapter.SimulateAdapter`.
         sensitive_species (list): List of sensitive species. Entries are strings that include the RMG index.
         spc_identifier_lookup (dict): Keys are species (str). Values are index in the model.
         t3 (dict): The T3.t3 attribute, which is a dictionary containing the t3 block from the input yaml or API.
@@ -468,9 +472,14 @@ class CanteraBase(SimulateAdapter):
         With the energy on, a condition at which the solver stops with an error, or stands still without SA, gets one
         second try at a tighter tolerance, see :func:`t3.utils.cantera_network.run_with_second_try` and
         :attr:`second_tries`.
+        With the energy on, a condition whose run with SA stands still, or crawls after its ignition, runs once more
+        from its start with the absolute tolerance of the coefficients times ``atol_second_try_factor``. All later
+        conditions of this simulation run at that tolerance too, and there is no third one. :attr:`sa_atol` stays as it
+        is, so the next simulation begins with it.
 
         Raises:
-            SolverStalledError: If a run with SA stands still, or crawls after its ignition, see :func:`check_solver_progress`.
+            SolverStalledError: If a run with SA stands still or crawls (:func:`check_solver_progress`) and may not run
+                again at a looser tolerance, or if the solver stops with an error, twice, at the looser one.
             SolverStandsStillError: If a run without SA at a given temperature stands still (:func:`check_run_moves`).
             SolverStoppedError: If the solver stops, or stands still, in the second try too.
         """
@@ -481,31 +490,77 @@ class CanteraBase(SimulateAdapter):
             self.logger.info(f'Running a simulation using {self.__class__.__name__}...')
         self.report_atol()
 
-        self.all_data, self.second_tries = list(), dict()
-        all_data, second_tries = list(), dict()
+        self.all_data, self.second_tries, self.sa_second_try = list(), dict(), None
+        all_data, second_tries, sa_second_try = list(), dict(), None
+        sa_atol = self.sa_atol
         for i, condition in enumerate(self.conditions):
-            if self.energy_on:
-                condition_data, second_try_atol = run_with_second_try(partial(self._simulate_condition, condition), self.atol,
-                                                                      self._describe_condition(condition), self.logger)
-                if second_try_atol is not None:
-                    second_tries[i] = second_try_atol
-            else:
-                try:
-                    condition_data = self._simulate_condition(condition, self.atol)
-                except SolverStandsStillError as e:
-                    # The error stops T3, so its log has to say why.
-                    self.logger.error(f'{e} The condition: {self._describe_condition(condition)}.')
+            result = None
+            try:
+                result = self._run_condition(condition, sa_atol)
+            except SolverStalledError as e:
+                if not self._may_run_looser(sa_atol):
                     raise
+                # As decimal numbers, since 1e-6 * 100 is not 1e-4.
+                sa_atol = float(Decimal(str(sa_atol)) * Decimal(str(self.t3['sensitivity']['atol_second_try_factor'])))
+                sa_second_try = {'atol': sa_atol, 'first_atol': self.sa_atol,
+                                 'from_condition': self._describe_condition(condition),
+                                 'conditions': f'{len(self.conditions) - i} of {len(self.conditions)}'}
+                self.logger.warning(f'{e} T3 makes this run once more from its start, with sensitivity '
+                                    f'atol = {sa_atol:g}, and so all later conditions of this simulation. '
+                                    f'The condition: {self._describe_condition(condition)}.')
+            if result is None:  # Not in the except block, where the error still holds the data of the first run.
+                result = self._run_condition(condition, sa_atol)
+            condition_data, second_try_atol = result
+            if second_try_atol is not None:
+                second_tries[i] = second_try_atol
             all_data.append(condition_data)
-        self.all_data, self.second_tries = all_data, second_tries
+        self.all_data, self.second_tries, self.sa_second_try = all_data, second_tries, sa_second_try
 
-    def _simulate_condition(self, condition, atol: float) -> tuple[GenericData, list, list, list]:
+    def _may_run_looser(self, sa_atol: float) -> bool:
+        """
+        Whether a run with SA that stands still or crawls at ``sa_atol`` runs again at a looser tolerance: once in a
+        simulation, and with the energy on only. At a given temperature the default is tight on purpose, and a looser
+        one can change the ranking.
+        """
+        return self.energy_on and sa_atol == self.sa_atol
+
+    def _run_condition(self, condition, sa_atol: float) -> tuple[tuple[GenericData, list, list, list], float | None]:
+        """
+        Simulate one condition, with the energy on also in a second try after an error of the solver, see
+        :meth:`simulate`.
+
+        Args:
+            condition: A Cantera condition object.
+            sa_atol (float): The absolute tolerance of the sensitivity coefficients.
+
+        Returns:
+            tuple[tuple[GenericData, list, list, list], float | None]: The entry of the condition in :attr:`all_data`,
+            and the absolute tolerance of the second try after an error of the solver, ``None`` if there was none.
+        """
+        run = partial(self._simulate_condition, condition, sa_atol=sa_atol)
+        if not self.energy_on:
+            try:
+                return run(self.atol), None
+            except SolverStandsStillError as e:
+                # The error stops T3, so its log has to say why.
+                self.logger.error(f'{e} The condition: {self._describe_condition(condition)}.')
+                raise
+        try:
+            return run_with_second_try(run, self.atol, self._describe_condition(condition), self.logger)
+        except SolverStoppedError as e:
+            if sa_atol == self.sa_atol:
+                raise
+            raise SolverStalledError(f'The simulation with sensitivity analysis crawled or stood still, and failed at '
+                                     f'the looser sensitivity atol = {sa_atol:g} too. {e}') from e
+
+    def _simulate_condition(self, condition, atol: float, sa_atol: float) -> tuple[GenericData, list, list, list]:
         """
         Simulate one condition from its start.
 
         Args:
             condition: A Cantera condition object.
             atol (float): The absolute tolerance of this run.
+            sa_atol (float): The absolute tolerance of its sensitivity coefficients.
 
         Returns:
             tuple[GenericData, list, list, list]: The entry of the condition in :attr:`all_data`.
@@ -518,6 +573,8 @@ class CanteraBase(SimulateAdapter):
         self.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
         if atol != self.atol:
             self.cantera_simulation.atol = atol
+        if sa_atol != self.sa_atol:
+            self.cantera_simulation.atol_sensitivity = sa_atol
 
         # Initialize the variables to be saved
         times = []
@@ -536,9 +593,9 @@ class CanteraBase(SimulateAdapter):
             species_data.append(self.cantera_reactor.thermo.X[species_indices])
 
             if self.sensitive_species:
-                check_solver_progress(times, temperature, pressure[-1], self.sa_atol,
+                check_solver_progress(times, temperature, pressure[-1], sa_atol,
                                       end=condition.reaction_time.value_si if self.energy_on else None,
-                                      logger=self.logger)
+                                      logger=self.logger, runs_again=self._may_run_looser(sa_atol))
                 kin_sa, thermo_sa = self.get_present_coefficients(condition)
                 kinetic_sensitivity_data.append(kin_sa.ravel())
                 thermo_sensitivity_data.append(thermo_sa.ravel())

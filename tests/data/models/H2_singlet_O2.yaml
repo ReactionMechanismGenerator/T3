@@ -1,0 +1,446 @@
+generator: ck2yaml
+input-files: [chem_annotated.inp, tran.dat]
+cantera-version: 3.0.1
+date: Tue, 29 Dec 2026 05:52:01 +0200
+
+units: {length: cm, time: s, quantity: mol, activation-energy: 
+    kcal/mol}
+
+phases:
+- name: gas
+  thermo: ideal-gas
+  elements: [H, N, Ne, O]
+  species: [N2, Ne, H2(1), O2(2), OH(3), H(4), O(5), H2O(6), HO2(9), 
+      H2O2(10), O2(S)(11)]
+  kinetics: gas
+  transport: mixture-averaged
+  state: {T: 300.0, P: 1 atm}
+
+species:
+- name: N2
+  composition: {N: 2}
+  thermo:
+    model: NASA7
+    temperature-ranges: [200.0, 1000.0, 6000.0]
+    data:
+    - [3.53101, -1.23661e-04, -5.02999e-07, 2.43531e-09, -1.40881e-12, 
+        -1046.98, 2.96747]
+    - [2.95258, 1.3969e-03, -4.92632e-07, 7.8601e-11, -4.60755e-15, 
+        -923.949, 5.87189]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: linear
+    well-depth: 322.846
+    diameter: 3.461
+    dipole: 1.781
+    rotational-relaxation: 1.0
+    note: OneDMinN2
+  note: N2
+- name: Ne
+  composition: {Ne: 1}
+  thermo:
+    model: NASA7
+    temperature-ranges: [200.0, 6000.0]
+    data:
+    - [2.5, 0.0, 0.0, 0.0, 0.0, -745.375, 3.35532]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: atom
+    well-depth: 148.6
+    diameter: 3.758
+    note: Epsilon & sigma estimated with fixed Lennard Jones 
+      Parameters. This is the fallback method! Try improving transport
+      databases!
+  note: Ne
+- name: H2(1)
+  composition: {H: 2}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 1959.07, 5000.0]
+    data:
+    - [3.43536385, 2.12712696e-04, -2.78630356e-07, 3.40271334e-10, 
+        -7.76042318e-14, -1031.35982, -3.90841628]
+    - [2.78819403, 5.87604302e-04, 1.5902757e-07, -5.52773453e-11, 
+        4.34336077e-15, -596.160909, 0.112565483]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: linear
+    well-depth: 59.7
+    diameter: 2.833
+    note: PrimaryTransportLibrary
+  note: H2(1)
+- name: O2(2)
+  composition: {O: 2}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 1074.56, 5000.0]
+    data:
+    - [3.53732181, -1.21570931e-03, 5.31617828e-06, -4.89443425e-09, 
+        1.45845043e-12, -1038.58846, 4.68368406]
+    - [3.15382425, 1.67803802e-03, -7.69971024e-07, 1.51274715e-10, 
+        -1.08781801e-14, -1040.81878, 6.16753885]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: linear
+    well-depth: 106.7
+    diameter: 3.467
+    note: PrimaryTransportLibrary
+  note: O2(2)
+- name: OH(3)
+  composition: {H: 1, O: 1}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 1145.76, 5000.0]
+    data:
+    - [3.51456875, 2.92693985e-05, -5.32137519e-07, 1.01945977e-09, 
+        -3.85933493e-13, 3414.25417, 2.10434626]
+    - [3.07193461, 6.04024082e-04, -1.3982949e-08, -2.13435401e-11, 
+        2.48056973e-15, 3579.3891, 4.57802963]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: linear
+    well-depth: 80.0
+    diameter: 2.75
+    note: NOx2018
+  note: OH(3)
+- name: H(4)
+  composition: {H: 1}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 2978.38, 5000.0]
+    data:
+    - [2.5, -3.25149547e-14, 4.75024464e-17, -2.3341773e-20, 
+        3.6008696e-24, 2.54742178e+04, -0.444972896]
+    - [2.5, -3.37936275e-12, 1.41712375e-15, -2.59190485e-19, 
+        1.74614004e-23, 2.54742178e+04, -0.444972914]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: atom
+    well-depth: 145.0
+    diameter: 2.05
+    note: NOx2018
+  note: H(4)
+- name: O(5)
+  composition: {O: 1}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 2978.38, 5000.0]
+    data:
+    - [2.5, -3.25149547e-14, 4.75024464e-17, -2.3341773e-20, 
+        3.6008696e-24, 2.92302441e+04, 5.12616427]
+    - [2.5, -3.37936275e-12, 1.41712375e-15, -2.59190485e-19, 
+        1.74614004e-23, 2.92302441e+04, 5.12616425]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: atom
+    well-depth: 80.0
+    diameter: 2.75
+    note: NOx2018
+  note: O(5)
+- name: H2O(6)
+  composition: {H: 2, O: 1}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 1130.24, 5000.0]
+    data:
+    - [4.05763553, -7.87932464e-04, 2.90876382e-06, -1.47517536e-09, 
+        2.12837814e-13, -3.02815866e+04, -0.311362972]
+    - [2.84325257, 2.75108203e-03, -7.81029581e-07, 1.07243201e-10, 
+        -5.79388677e-15, -2.99586137e+04, 5.91040789]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: nonlinear
+    well-depth: 809.102
+    diameter: 2.641
+    polarizability: 1.76
+    rotational-relaxation: 4.0
+    note: PrimaryTransportLibrary
+  note: H2O(6)
+- name: HO2(9)
+  composition: {H: 1, O: 2}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 932.14, 5000.0]
+    data:
+    - [4.04594882, -1.73469665e-03, 1.03768336e-05, -1.02205035e-08, 
+        3.34920005e-12, -986.754413, 4.63579894]
+    - [3.21022648, 3.67944094e-03, -1.27702804e-06, 2.18048204e-10, 
+        -1.46340399e-14, -910.363568, 8.18298654]
+    note: 'Thermo group additivity estimation: group(O2s-OsH) + group(O2s-OsH)
+      + radical(HOOJ)'
+  transport:
+    model: gas
+    geometry: nonlinear
+    well-depth: 107.4
+    diameter: 3.458
+    rotational-relaxation: 1.0
+    note: NOx2018
+  note: HO2(9)
+- name: H2O2(10)
+  composition: {H: 2, O: 2}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 908.87, 5000.0]
+    data:
+    - [3.73135979, 3.3506874e-03, 9.35041271e-06, -1.52100761e-08, 
+        6.41590561e-12, -1.77211709e+04, 5.45910209]
+    - [5.41578291, 2.61008872e-03, -4.39896346e-07, 4.91098004e-11, 
+        -3.35197367e-15, -1.83029506e+04, -4.02245838]
+    note: 'Thermo group additivity estimation: group(O2s-OsH) + group(O2s-OsH)'
+  transport:
+    model: gas
+    geometry: nonlinear
+    well-depth: 289.3
+    diameter: 4.196
+    note: PrimaryTransportLibrary
+  note: H2O2(10)
+- name: O2(S)(11)
+  composition: {O: 2}
+  thermo:
+    model: NASA7
+    temperature-ranges: [100.0, 1074.56, 5000.0]
+    data:
+    - [3.53732181, -1.21570931e-03, 5.31617828e-06, -4.89443425e-09, 
+        1.45845043e-12, 1.03044825e+04, 4.68368406]
+    - [3.15382425, 1.67803802e-03, -7.69971024e-07, 1.51274715e-10, 
+        -1.08781801e-14, 1.03022522e+04, 6.16753885]
+    note: 'Thermo library: primaryThermoLibrary'
+  transport:
+    model: gas
+    geometry: linear
+    well-depth: 223.367
+    diameter: 3.461
+    note: Epsilon & sigma estimated with Tc=290.09 K, Pc=101.6 bar 
+      (from Joback method)
+  note: O2(S)(11)
+
+reactions:
+- equation: OH(3) + OH(3) <=> O2(2) + H2(1)  # Reaction 1
+  rate-constant: {A: 2.0e+11, b: 0.51, Ea: 50.5}
+  note: |-
+    Reaction index: Chemkin #1; RMG #27
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: OH(3), O2(2); OH(3), H2(1);
+- equation: H2(1) + M <=> H(4) + H(4) + M  # Reaction 2
+  type: three-body
+  rate-constant: {A: 4.577e+19, b: -1.4, Ea: 104.38}
+  efficiencies: {H2(1): 2.5, H2O(6): 12.0}
+  note: |-
+    Reaction index: Chemkin #2; RMG #5
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2(1), H(4); H2(1), H(4);
+- equation: O2(2) + H(4) (+M) <=> HO2(9) (+M)  # Reaction 3
+  type: falloff
+  low-P-rate-constant: {A: 6.366e+20, b: -1.72, Ea: 0.525}
+  high-P-rate-constant: {A: 4.651e+12, b: 0.44, Ea: 0.0}
+  Troe: {A: 0.5, T3: 1.0e-30, T1: 1.0e+30}
+  efficiencies: {H2(1): 2.0, O2(2): 0.78, H2O(6): 14.0}
+  note: |-
+    Reaction index: Chemkin #3; RMG #14
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: O2(2), HO2(9); H(4), HO2(9);
+- equation: H(4) + HO2(9) <=> O2(2) + H2(1)  # Reaction 4
+  rate-constant: {A: 2.75e+06, b: 2.09, Ea: -1.451}
+  note: |-
+    Reaction index: Chemkin #4; RMG #15
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: HO2(9), O2(2); H(4), H2(1);
+- equation: H(4) + HO2(9) <=> OH(3) + OH(3)  # Reaction 5
+  rate-constant: {A: 7.079e+13, b: 0.0, Ea: 0.295}
+  note: |-
+    Reaction index: Chemkin #5; RMG #16
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: HO2(9), OH(3); H(4), OH(3);
+- equation: O2(2) + H(4) <=> O(5) + OH(3)  # Reaction 6
+  rate-constant: {A: 1.04e+14, b: 0.0, Ea: 15.286}
+  note: |-
+    Reaction index: Chemkin #6; RMG #1
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: O2(2), OH(3); H(4), O(5);
+- equation: O(5) + H2(1) <=> H(4) + OH(3)  # Reaction 7
+  duplicate: true
+  rate-constant: {A: 3.818e+12, b: 0.0, Ea: 7.948}
+  note: |-
+    Reaction index: Chemkin #7; RMG #2
+    Library reaction: BurkeH2O2inN2
+- equation: O(5) + H2(1) <=> H(4) + OH(3)  # Reaction 8
+  duplicate: true
+  rate-constant: {A: 8.792e+14, b: 0.0, Ea: 19.17}
+  note: |-
+    Reaction index: Chemkin #8; RMG #2
+    Library reaction: BurkeH2O2inN2
+- equation: O(5) + O(5) + M <=> O2(2) + M  # Reaction 9
+  type: three-body
+  rate-constant: {A: 6.165e+15, b: -0.5, Ea: 0.0}
+  efficiencies: {H2(1): 2.5, H2O(6): 12.0}
+  note: |-
+    Reaction index: Chemkin #9; RMG #8
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: O(5), O2(2); O(5), O2(2);
+- equation: O(5) + H(4) + M <=> OH(3) + M  # Reaction 10
+  type: three-body
+  rate-constant: {A: 4.714e+18, b: -1.0, Ea: 0.0}
+  efficiencies: {H2(1): 2.5, H2O(6): 12.0}
+  note: |-
+    Reaction index: Chemkin #10; RMG #11
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: O(5), OH(3); H(4), OH(3);
+- equation: O(5) + HO2(9) <=> O2(2) + OH(3)  # Reaction 11
+  rate-constant: {A: 2.85e+10, b: 1.0, Ea: -0.724}
+  note: |-
+    Reaction index: Chemkin #11; RMG #17
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: HO2(9), O2(2); O(5), OH(3);
+- equation: O(5) + OH(3) + M <=> HO2(9) + M  # Reaction 12
+  type: three-body
+  rate-constant: {A: 1.0e+15, b: 0.0, Ea: 0.0}
+  note: |-
+    Reaction index: Chemkin #12; RMG #30
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: O(5), HO2(9); OH(3), HO2(9);
+- equation: OH(3) + H2(1) <=> H(4) + H2O(6)  # Reaction 13
+  rate-constant: {A: 2.16e+08, b: 1.51, Ea: 3.43}
+  note: |-
+    Reaction index: Chemkin #13; RMG #3
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: OH(3), H2O(6); H2(1), H(4);
+- equation: OH(3) + OH(3) <=> O(5) + H2O(6)  # Reaction 14
+  rate-constant: {A: 3.34e+04, b: 2.42, Ea: -1.93}
+  note: |-
+    Reaction index: Chemkin #14; RMG #4
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: OH(3), H2O(6); OH(3), O(5);
+- equation: H2O(6) + M <=> H(4) + OH(3) + M  # Reaction 15
+  type: three-body
+  rate-constant: {A: 6.064e+27, b: -3.322, Ea: 120.79}
+  efficiencies: {O2(2): 1.5, N2: 2.0, H2(1): 3.0, H2O(6): 0.0}
+  note: |-
+    Reaction index: Chemkin #15; RMG #12
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O(6), H(4); H2O(6), OH(3);
+- equation: H2O(6) + H2O(6) <=> H(4) + OH(3) + H2O(6)  # Reaction 16
+  rate-constant: {A: 1.006e+26, b: -2.44, Ea: 120.18}
+  note: |-
+    Reaction index: Chemkin #16; RMG #13
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O(6), H2O(6); H2O(6), H(4); H2O(6), OH(3);
+- equation: OH(3) + HO2(9) <=> O2(2) + H2O(6)  # Reaction 17
+  rate-constant: {A: 2.89e+13, b: 0.0, Ea: -0.497}
+  note: |-
+    Reaction index: Chemkin #17; RMG #18
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: HO2(9), O2(2); OH(3), H2O(6);
+- equation: H(4) + HO2(9) <=> O(5) + H2O(6)  # Reaction 18
+  rate-constant: {A: 2.9e+08, b: 1.55, Ea: -0.16}
+  note: |-
+    Reaction index: Chemkin #18; RMG #25
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: HO2(9), H2O(6); H(4), O(5);
+- equation: O(5) + H2O(6) <=> O2(2) + H2(1)  # Reaction 19
+  rate-constant: {A: 1.07e+10, b: 0.97, Ea: 68.7}
+  note: |-
+    Reaction index: Chemkin #19; RMG #28
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O(6), O2(2); O(5), H2(1);
+- equation: HO2(9) + HO2(9) <=> O2(2) + H2O2(10)  # Reaction 20
+  duplicate: true
+  rate-constant: {A: 4.2e+14, b: 0.0, Ea: 11.982}
+  note: |-
+    Reaction index: Chemkin #20; RMG #19
+    Library reaction: BurkeH2O2inN2
+- equation: HO2(9) + HO2(9) <=> O2(2) + H2O2(10)  # Reaction 21
+  duplicate: true
+  rate-constant: {A: 1.3e+11, b: 0.0, Ea: -1.629}
+  note: |-
+    Reaction index: Chemkin #21; RMG #19
+    Library reaction: BurkeH2O2inN2
+- equation: H2O2(10) (+M) <=> OH(3) + OH(3) (+M)  # Reaction 22
+  type: falloff
+  low-P-rate-constant: {A: 2.49e+24, b: -2.3, Ea: 48.749}
+  high-P-rate-constant: {A: 2.0e+12, b: 0.9, Ea: 48.749}
+  Troe: {A: 0.43, T3: 1.0e-30, T1: 1.0e+30}
+  efficiencies: {H2(1): 3.7, H2O(6): 7.5, O2(2): 1.2, N2: 1.5, 
+      H2O2(10): 7.7}
+  note: |-
+    Reaction index: Chemkin #22; RMG #20
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O2(10), OH(3); H2O2(10), OH(3);
+- equation: H(4) + H2O2(10) <=> OH(3) + H2O(6)  # Reaction 23
+  rate-constant: {A: 2.41e+13, b: 0.0, Ea: 3.97}
+  note: |-
+    Reaction index: Chemkin #23; RMG #21
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O2(10), H2O(6); H(4), OH(3);
+- equation: H(4) + H2O2(10) <=> HO2(9) + H2(1)  # Reaction 24
+  rate-constant: {A: 4.82e+13, b: 0.0, Ea: 7.95}
+  note: |-
+    Reaction index: Chemkin #24; RMG #22
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O2(10), HO2(9); H(4), H2(1);
+- equation: O(5) + H2O2(10) <=> OH(3) + HO2(9)  # Reaction 25
+  rate-constant: {A: 9.55e+06, b: 2.0, Ea: 3.97}
+  note: |-
+    Reaction index: Chemkin #25; RMG #23
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O2(10), HO2(9); O(5), OH(3);
+- equation: OH(3) + H2O2(10) <=> HO2(9) + H2O(6)  # Reaction 26
+  duplicate: true
+  rate-constant: {A: 1.74e+12, b: 0.0, Ea: 0.318}
+  note: |-
+    Reaction index: Chemkin #26; RMG #24
+    Library reaction: BurkeH2O2inN2
+- equation: OH(3) + H2O2(10) <=> HO2(9) + H2O(6)  # Reaction 27
+  duplicate: true
+  rate-constant: {A: 7.59e+13, b: 0.0, Ea: 7.27}
+  note: |-
+    Reaction index: Chemkin #27; RMG #24
+    Library reaction: BurkeH2O2inN2
+- equation: H(4) + HO2(9) + M <=> H2O2(10) + M  # Reaction 28
+  type: three-body
+  rate-constant: {A: 6.0e+14, b: 1.25, Ea: -0.27}
+  note: |-
+    Reaction index: Chemkin #28; RMG #26
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H(4), H2O2(10); HO2(9), H2O2(10);
+- equation: O(5) + H2O2(10) <=> O2(2) + H2O(6)  # Reaction 29
+  rate-constant: {A: 8.43e+11, b: 0.0, Ea: 3.97}
+  note: |-
+    Reaction index: Chemkin #29; RMG #29
+    Library reaction: BurkeH2O2inN2
+    Flux pairs: H2O2(10), O2(2); O(5), H2O(6);
+- equation: O2(2) + OH(3) <=> O2(S)(11) + OH(3)  # Reaction 30
+  rate-constant: {A: 4.0e+13, b: 0.0, Ea: 22.541}
+  note: |-
+    Reaction index: Chemkin #30; RMG #31
+    Template reaction: R_Recombination
+    Flux pairs: OH(3), OH(3); O2(2), OH(3);
+    Estimated from node Root_N-1R->H_N-1CNOS->N_1COS->O_Ext-1O-R_N-2R->C_N-3R!H->N_2OS->O in family R_Recombination.
+    Multiplied by reaction path degeneracy 2.0
+    Ea raised from 94.3 to 94.3 kJ/mol to match endothermicity of reaction.
+- equation: O(5) + HO2(9) <=> O2(S)(11) + OH(3)  # Reaction 31
+  rate-constant: {A: 1.548026e+07, b: 1.88, Ea: 1.235}
+  note: |-
+    Reaction index: Chemkin #31; RMG #36
+    Template reaction: Birad_R_Recombination
+    Flux pairs: O(5), OH(3); HO2(9), OH(3);
+    From training reaction 3 used for O_rad/NonDe;O_birad
+    Exact match found for rate rule [O_rad/NonDe;O_birad]
+    Euclidian distance = 0
+    family: Birad_R_Recombination
+- equation: O2(S)(11) => O2(2)  # Reaction 32
+  rate-constant: {A: 4.5e+10, b: 0.0, Ea: 0.397}
+  note: |-
+    Reaction index: Chemkin #32; RMG #37
+    Template reaction: Singlet_Val6_to_triplet
+    Flux pairs: O2(S)(11), O2(2);
+    Matched reaction 0 O2(S) => O2(T) in Singlet_Val6_to_triplet/training
+    This reaction matched rate rule [O2]
+    family: Singlet_Val6_to_triplet

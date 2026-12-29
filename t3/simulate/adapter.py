@@ -22,12 +22,16 @@ class SimulateAdapter(ABC):
             a given temperature.
         supports_sa_check (bool): Whether T3 can check the coefficients of this adapter against finite differences. Such an
             adapter has ``get_mole_fractions()``, see :class:`t3.simulate.cantera_base.CanteraBase`.
+        sa_second_try (dict, optional): ``None`` if all coefficients of the last simulation have the first absolute
+            tolerance. Else the looser one (``atol``), the first one (``first_atol``), the first condition with the
+            looser one (``from_condition``), and how many conditions had it (``conditions``).
     """
 
     default_sa_atol: float
     sa_atol_may_crawl: float = 0.0
     energy_on: bool = False
     supports_sa_check: bool = False
+    sa_second_try: dict | None = None
 
     def resolve_sa_atol(self, sa_atol: float | None) -> float:
         """Return the user's absolute tolerance of the sensitivity coefficients, or the adapter's own if it is ``None``."""

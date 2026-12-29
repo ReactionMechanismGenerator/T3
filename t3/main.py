@@ -593,7 +593,8 @@ class T3:
                                     f'{adapter.default_sa_atol:g}. The sensitivity coefficients of trace species can be noise '
                                     f'then, and the choice of species and reactions to calculate may be wrong.')
             elif atol < adapter.sa_atol_may_crawl:
-                what = 'may crawl after the ignition; it ends with an error then' if adapter.energy_on \
+                what = 'may crawl after the ignition; it ends with an error then, if it has no second try at a ' \
+                       'looser atol or crawls in that one too' if adapter.energy_on \
                     else 'can take a very long time, and T3 does not end it'
                 self.logger.warning(f'The atol of the sensitivity block, {atol:g}, is much tighter than the default of {name}, '
                                     f'{adapter.default_sa_atol:g}. The simulation with sensitivity analysis {what}.')
