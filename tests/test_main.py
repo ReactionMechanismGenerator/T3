@@ -5884,17 +5884,21 @@ def run_arc_up_to_its_constructor(t3: T3, monkeypatch, **run_arc_kwargs) -> dict
     return got
 
 
-def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory, monkeypatch):
-    """Each species of ARC's restart file reaches ARC as ARC alone reads it, and a reaction is not changed."""
+@pytest.mark.parametrize('source', ['ARC restart', 'ARC input'])
+def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory, monkeypatch, source):
+    """
+    Each species of the file that ARC goes on from reaches ARC as ARC alone reads it, and a reaction is not changed.
+    This is ARC's restart file, or ARC's input file if there is no restart file yet.
+    """
     t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
     os.makedirs(t3.paths['ARC'])
     reaction = {'label': 'CH4 + H <=> CH3 + H2', 'ts_label': 'TS0', 'family': 'H_Abstraction',
                 'family_source': 'determined', 'family_candidates': ['H_Abstraction'], 'n_family_candidates': 1,
                 'family_tie': None}
     species = [spc.as_dict() for spc in make_species_of_a_stopped_arc_run()]
-    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'T3', 'species': species, 'reactions': [reaction]})
-    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])
-    alone = [ARCSpecies(species_dict=entry).as_dict() for entry in read_yaml_file(t3.paths['ARC restart'])['species']]
+    save_yaml_file(path=t3.paths[source], content={'project': 'T3', 'species': species, 'reactions': [reaction]})
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths[source])
+    alone = [ARCSpecies(species_dict=entry).as_dict() for entry in read_yaml_file(t3.paths[source])['species']]
     assert all(entry['final_xyz'] for entry in alone) and alone[0]['e_elect'] == -2.0e5
     assert alone[1]['rotors_dict'][0]['success'] and alone[1]['conformer_energies'] == [0.0, 0.4]
     assert alone[2]['chosen_ts'] == 0 and alone[2]['ts_adapter_failures']
