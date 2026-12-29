@@ -810,7 +810,12 @@ together for reference purposes.</p>
 <span class="w">                                               </span><span class="c1"># IDT = ignition delay time</span>
 <span class="w">                                               </span><span class="c1"># ESR = extinction strain rate</span>
 <span class="w">                                               </span><span class="c1"># SL  = laminar flame speed</span>
-<span class="w">    </span><span class="nt">SA_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.01</span><span class="w">  </span><span class="c1"># optional, default: 0.01</span>
+<span class="w">    </span><span class="nt">SA_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.01</span><span class="w">  </span><span class="c1"># optional, default: 0.01. The smallest size of a coefficient by which T3 takes a parameter.</span>
+<span class="w">                        </span><span class="c1"># For an observable x it holds for the reactions alone, by d ln(x) / d ln(k): T3 ranks the</span>
+<span class="w">                        </span><span class="c1"># species by the coefficients of their enthalpies without a threshold (see top_SA_species).</span>
+<span class="w">                        </span><span class="c1"># For the ignition delay it holds for both, whatever the idt_sa_method: for the reactions by</span>
+<span class="w">                        </span><span class="c1"># d ln(IDT) / d ln(k), and for the species by d ln(IDT) / dH, with H in kJ/mol. So at 0.01</span>
+<span class="w">                        </span><span class="c1"># T3 takes a species if 1 kJ/mol in its enthalpy changes the ignition delay by about 1 %.</span>
 <span class="w">    </span><span class="nt">pdep_SA_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.001</span><span class="w">  </span><span class="c1"># optional, used to determine wells and reactions to calculate thermo</span>
 <span class="w">                              </span><span class="c1"># and rates for from a PES of a sensitive reaction, default: 0.001</span>
 <span class="w">                              </span><span class="c1"># Pass None to skip PES SA.</span>
@@ -854,7 +859,17 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">idt_sa_method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">brute_force</span><span class="w">  </span><span class="c1"># optional, SA method for IDT.</span>
 <span class="w">                                </span><span class="c1"># 'brute_force' (default): perturb each parameter, re-simulate</span>
 <span class="w">                                </span><span class="c1"># 'forward': Cantera built-in forward SA (one simulation per condition,</span>
-<span class="w">                                </span><span class="c1">#   whose cost grows with the number of reactions and species)</span>
+<span class="w">                                </span><span class="c1">#   whose cost grows with the number of reactions and species).</span>
+<span class="w">                                </span><span class="c1">#   Cantera gives the coefficients of the watched quantity (OH, another</span>
+<span class="w">                                </span><span class="c1">#   radical, or the temperature, by idt_criterion) at the ignition. T3</span>
+<span class="w">                                </span><span class="c1">#   turns them into those of the ignition delay, in the units of</span>
+<span class="w">                                </span><span class="c1">#   'brute_force': it divides them by -d ln(quantity) / d ln(time) there.</span>
+<span class="w">                                </span><span class="c1">#   If the size of this slope is under 0.09, the point has its ignition</span>
+<span class="w">                                </span><span class="c1">#   delay but no coefficients, and t3.log has a warning with the point</span>
+<span class="w">                                </span><span class="c1">#   and the slope. This does not mean that the delay is not sensitive.</span>
+<span class="w">                                </span><span class="c1">#   If no point that ignites has coefficients, T3 stops with an error.</span>
+<span class="w">                                </span><span class="c1">#   SA/sa_idt_report.yaml has the slope of each point that ignites, as</span>
+<span class="w">                                </span><span class="c1">#   observable_slope.</span>
 <span class="w">                                </span><span class="c1"># 'adjoint': deprecated alias of 'forward', runs the same method and warns</span>
 <span class="w">    </span><span class="nt">idt_sa_end_slope</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.1</span><span class="w">  </span><span class="c1"># optional, forward IDT SA only, above 0 and below 1, default: 0.1. T3 knows the</span>
 <span class="w">                           </span><span class="c1"># ignition time of each point from the run without SA. The run with SA ends when</span>

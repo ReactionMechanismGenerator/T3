@@ -883,12 +883,25 @@ per condition. It can be loaded in Python:</p>
 <span class="n">raw</span> <span class="o">=</span> <span class="n">read_yaml_file</span><span class="p">(</span><span class="s1">'iteration_0/SA/sa_coefficients.yml'</span><span class="p">)</span>
 <span class="n">sa_dict</span> <span class="o">=</span> <span class="n">sa_dict_from_yaml</span><span class="p">(</span><span class="n">raw</span><span class="p">)</span>
 
-<span class="c1"># Access kinetics SA for the first condition</span>
-<span class="n">kinetics</span> <span class="o">=</span> <span class="n">sa_dict</span><span class="p">[</span><span class="s1">'kinetics'</span><span class="p">][</span><span class="mi">0</span><span class="p">]</span>
-<span class="k">for</span> <span class="n">observable</span><span class="p">,</span> <span class="n">reactions</span> <span class="ow">in</span> <span class="n">kinetics</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">observable</span><span class="si">}</span><span class="s1">: </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">reactions</span><span class="p">)</span><span class="si">}</span><span class="s1"> sensitive reactions'</span><span class="p">)</span>
+<span class="k">if</span> <span class="n">sa_dict</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">"No coefficients: </span><span class="si">{</span><span class="n">raw</span><span class="p">[</span><span class="s1">'metadata'</span><span class="p">][</span><span class="s1">'no_coefficients'</span><span class="p">]</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+<span class="k">else</span><span class="p">:</span>
+    <span class="c1"># Access kinetics SA for the first condition</span>
+    <span class="n">kinetics</span> <span class="o">=</span> <span class="n">sa_dict</span><span class="p">[</span><span class="s1">'kinetics'</span><span class="p">][</span><span class="mi">0</span><span class="p">]</span>
+    <span class="k">for</span> <span class="n">observable</span><span class="p">,</span> <span class="n">reactions</span> <span class="ow">in</span> <span class="n">kinetics</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+        <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s1">'</span><span class="si">{</span><span class="n">observable</span><span class="si">}</span><span class="s1">: </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">reactions</span><span class="p">)</span><span class="si">}</span><span class="s1"> sensitive reactions'</span><span class="p">)</span>
 </code></pre></div>
 
+<p>The <code>metadata</code> of the file name the adapter, the iteration and the observables. Two more entries are there only if
+something went wrong in the simulation:</p>
+<ul>
+<li><code>looser_run</code>: The solver crawled or stood still, and from one condition on the simulation is a second try with a
+  looser absolute tolerance (see <code>atol_second_try_factor</code> in the input reference). The entry has the first tolerance and
+  the one used, the first condition that used it, the number of such conditions, and whether the coefficients were
+  checked.</li>
+<li><code>no_coefficients</code>: The reason why this iteration has no coefficients of the observables, e.g., the second try failed
+  too. The file then has no <code>conditions</code>, and <code>sa_dict_from_yaml()</code> returns <code>None</code>.</li>
+</ul>
 <h3 id="t3-libraries">T3 libraries<a class="headerlink" href="#t3-libraries" title="Permanent link">&para;</a></h3>
 <p>T3 creates RMG-compatible thermo and kinetics libraries from the QM calculations.
 These are stored in the RMG database path under the name specified by <code>library_name</code>
