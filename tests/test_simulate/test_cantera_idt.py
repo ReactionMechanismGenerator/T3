@@ -658,21 +658,16 @@ def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
     """
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
     adapter.rmg['reactors'][0]['T'] = 780.0
-    work_dir = tempfile.mkdtemp()
-    try:
-        with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
-            result = worker(task=('kinetics', 0),
-                              model_path=adapter.paths['cantera annotated'],
-                              work_dir=work_dir,
-                              t3=adapter.t3,
-                              paths=adapter.paths,
-                              rmg=adapter.rmg,
-                              logger=adapter.logger,
-                              atol=adapter.atol,
-                              rtol=adapter.rtol,
-                              )
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        result = worker(task=('kinetics', 0),
+                        model_path=adapter.paths['cantera annotated'],
+                        t3=adapter.t3,
+                        paths=adapter.paths,
+                        rmg=adapter.rmg,
+                        logger=adapter.logger,
+                        atol=adapter.atol,
+                        rtol=adapter.rtol,
+                        )
     assert result.perturbed is True
     assert result.idt[0][1.0][10.0][780.0] is None
     assert result.refusals == {(0, 1.0, 10.0, 780.0): (Refusal.BELOW_RADICAL_FLOOR, True)}
@@ -987,14 +982,13 @@ def test_perturb_enthalpy():
     Test the ``perturb_enthalpy()`` function.
     """
     model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4.yaml')
-    perturbed_model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4_perturbed.yaml')
     model = ct.Solution(model_path)
     assert almost_equal(model.species('N2(2)').thermo.h(298), -0.0405687)
     assert almost_equal(model.species('N2(2)').thermo.s(298), 191501.4639)
     assert almost_equal(model.species('N2(2)').thermo.cp(298), 29083.8382)
-    success = perturb_enthalpy(original_path=model_path, perturbed_path=perturbed_model_path, species_index=3)
+    perturbed_model = ct.Solution(model_path)
+    success = perturb_enthalpy(perturbed_model, species_index=3)
     assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
     assert almost_equal(perturbed_model.species('N2(2)').thermo.h(298), 99999.959431)
     assert almost_equal(perturbed_model.species('N2(2)').thermo.s(298), 191501.4639)
     assert almost_equal(perturbed_model.species('N2(2)').thermo.cp(298), 29083.8382)
@@ -1007,56 +1001,28 @@ def test_perturb_enthalpy():
 
     original, modified = 87426041.87140828, 87526041.8714083
     assert almost_equal(model.species('H4N2(1)').thermo.h(0.1), original)
-    success = perturb_enthalpy(original_path=model_path, perturbed_path=perturbed_model_path, species_index=2)
+    perturbed_model = ct.Solution(model_path)
+    success = perturb_enthalpy(perturbed_model, species_index=2)
     assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
     assert almost_equal(perturbed_model.species('H4N2(1)').thermo.h(0.1), modified)
     assert almost_equal(modified - original, DELTA_H * 1e6)  # this is 0.1 kJ/mol in J/kmol units
-    if os.path.exists(perturbed_model_path):
-        os.remove(perturbed_model_path)
 
 
-def test_perturb_reaction_rate_coefficient():
+@pytest.mark.parametrize('reaction_index', [1, 2, 5], ids=['Arrhenius', 'falloff', 'pressure-dependent-Arrhenius'])
+def test_perturb_reaction_rate_coefficient(reaction_index):
     """
-    Test the ``perturb_reaction_rate_coefficient()`` function.
+    Test the ``perturb_reaction_rate_coefficient()`` function: the one rate coefficient changes, forward and reverse.
     """
     model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4.yaml')
-    perturbed_model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4_perturbed.yaml')
-    original_model = ct.Solution(model_path)
-
-    # Test Simple Arrhenius
-    reaction_index = 1
-    original_A = original_model.reaction(reaction_index).rate.pre_exponential_factor
-    success = perturb_reaction_rate_coefficient(model_path, perturbed_model_path, reaction_index)
+    original_model, perturbed_model = ct.Solution(model_path), ct.Solution(model_path)
+    success = perturb_reaction_rate_coefficient(perturbed_model, reaction_index)
     assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
-    perturbed_A = perturbed_model.reaction(reaction_index).rate.pre_exponential_factor
-    assert almost_equal(perturbed_A, original_A * (1 + DELTA_K))
-
-    # Test Falloff reaction
-    reaction_index = 2
-    original_low_A = original_model.reaction(reaction_index).rate.low_rate.pre_exponential_factor
-    original_high_A = original_model.reaction(reaction_index).rate.high_rate.pre_exponential_factor
-    success = perturb_reaction_rate_coefficient(model_path, perturbed_model_path, reaction_index)
-    assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
-    perturbed_low_A = perturbed_model.reaction(reaction_index).rate.low_rate.pre_exponential_factor
-    perturbed_high_A = perturbed_model.reaction(reaction_index).rate.high_rate.pre_exponential_factor
-    assert almost_equal(perturbed_low_A, original_low_A * (1 + DELTA_K))
-    assert almost_equal(perturbed_high_A, original_high_A * (1 + DELTA_K))
-
-    # Test Pressure-Dependent Arrhenius
-    reaction_index = 5
-    original_rates = [rc[1].pre_exponential_factor for rc in original_model.reaction(reaction_index).rate.rates]
-    success = perturb_reaction_rate_coefficient(model_path, perturbed_model_path, reaction_index)
-    assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
-    perturbed_rates = [rc[1].pre_exponential_factor for rc in perturbed_model.reaction(reaction_index).rate.rates]
-    for original_A, perturbed_A in zip(original_rates, perturbed_rates):
-        assert almost_equal(perturbed_A, original_A * (1 + DELTA_K))
-
-    if os.path.exists(perturbed_model_path):
-        os.remove(perturbed_model_path)
+    expected = np.ones(original_model.n_reactions)
+    expected[reaction_index] = 1 + DELTA_K
+    for model in (original_model, perturbed_model):
+        model.TPX = 1200, 1e6, np.ones(model.n_species)
+    for name in ('forward_rate_constants', 'reverse_rate_constants'):
+        np.testing.assert_allclose(getattr(perturbed_model, name), expected * getattr(original_model, name), rtol=1e-12)
 
 
 def test_get_h298():
@@ -2061,7 +2027,7 @@ def test_refusal_limit_does_not_count_perturbed_runs():
     """At a limit of 0, ``worker`` still returns the refusal of its perturbed run as data and raises nothing."""
     adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0)
     os.makedirs(adapter.paths['SA'], exist_ok=True)
-    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.t3,
                     adapter.paths, adapter.rmg, adapter.logger, atol=adapter.atol, rtol=adapter.rtol)
     assert result.perturbed is True
     assert result.refusals == {(0, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}
@@ -2271,7 +2237,7 @@ def test_worker_defaults_to_cantera_idt():
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [1600, 1600])
     adapter.simulate()
     os.makedirs(adapter.paths['SA'], exist_ok=True)
-    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.t3,
                     adapter.paths, adapter.rmg, adapter.logger, delta_k=0, atol=adapter.atol, rtol=adapter.rtol)
     assert result.idt[0][1.0][10.0][1600.0] == pytest.approx(adapter.reactor_idt_dict[0][1.0][10.0][1600.0], rel=1e-6)
 
@@ -2486,15 +2452,18 @@ def _run_brute_force(adapter: CanteraIDT, worker_function=worker) -> tuple[dict,
         tuple[dict, dict, list]: The untruncated coefficients and the report, both as written to disk, and one
         ``(kind, index, T)`` for every perturbed integration.
     """
-    integrate, integrations = CanteraIDT._integrate_point, list()
+    integrate, integrations, started = CanteraIDT._integrate_point, list(), list()
+
+    def noted_worker(task, *args, **kwargs):
+        started.append(task)
+        return worker_function(task, *args, **kwargs)
 
     def spy(self, *args, **kwargs):
-        kind, index = os.path.basename(kwargs['infile']).removesuffix('.yaml').split('_')
-        integrations.append((kind, int(index), kwargs['t']))
+        integrations.append((*started[-1], kwargs['t']))
         return integrate(self, *args, **kwargs)
 
     with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
-            patch('t3.simulate.cantera_idt.worker', worker_function), \
+            patch('t3.simulate.cantera_idt.worker', noted_worker), \
             patch.object(CanteraIDT, '_integrate_point', spy):
         adapter._get_sa_coefficients_brute_force()
     return read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report']), integrations

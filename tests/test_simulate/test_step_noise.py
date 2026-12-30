@@ -7,12 +7,15 @@ t3 tests test_step_noise module
 The time of an ignition lies between the samples, so the steps that the solver chooses do not move it.
 """
 
+from functools import partial
+
 import numpy as np
 import pytest
 from arc.common import read_yaml_file
 
 from t3.simulate.cantera_base import _steepest_rise_index
 from t3.simulate.cantera_idt import detect_idt, find_time_of_steepest_rise, perturb_reaction_rate_coefficient
+from t3.utils.cantera_network import changed_model, load_model
 from tests.test_simulate.test_sensitivity_accuracy import CH4_MIX, CH4_MODEL, _make_adapter, _make_t3
 from tests.test_simulate.test_stalled_solver import _time_history
 
@@ -113,20 +116,21 @@ def test_step_noise_a_reaction_without_effect_does_not_move_the_ignition(tmp_pat
     1.5e-4 of itself. The threshold of 0.01 of a sensitivity is 5e-4 of it. The time of the steepest sample moves by
     more than that.
     """
-    def ignition(name, model):
-        t3 = _make_t3(tmp_path / name, model, DILUTE_MIX, T=2200, P=2, max_idt=1.0, idt_criterion=criterion)
+    def ignition(name):
+        t3 = _make_t3(tmp_path / name, CH4_MODEL, DILUTE_MIX, T=2200, P=2, max_idt=1.0, idt_criterion=criterion)
         t3.rmg['model']['atol'] = 1e-20
         adapter = _make_adapter(t3, method='CanteraIDT')
         adapter.simulate()
         return adapter.reactor_idt_dict[0][0][2][2200]
 
-    nominal = ignition('nominal', CH4_MODEL)
+    nominal = ignition('nominal')
     moves = dict()
     for index in WITHOUT_EFFECT:
-        model = str(tmp_path / f'{index}.yaml')
-        changed = perturb_reaction_rate_coefficient(CH4_MODEL, model, index)
+        change = partial(perturb_reaction_rate_coefficient, reaction_index=index)
+        changed = change(load_model(CH4_MODEL))
         assert changed is True
-        moves[index] = abs(ignition(str(index), model) / nominal - 1)
+        with changed_model(change):
+            moves[index] = abs(ignition(str(index)) / nominal - 1)
     assert max(moves.values()) < 1.5e-4, moves
 
 

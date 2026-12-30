@@ -105,7 +105,7 @@ def test_held_radical_without_a_peak_drops_the_coefficient(tmp_path):
     adapter = _simulated_adapter(tmp_path, HOT, 1)
     ((point, detection),) = adapter.detections.items()
     os.makedirs(adapter.paths['SA'], exist_ok=True)
-    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3, adapter.paths,
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.t3, adapter.paths,
                     adapter.rmg, adapter.logger, max_idt=end, atol=adapter.atol, rtol=adapter.rtol,
                     radicals={point: 'AR'})
     assert result.idt[0][0][P][T] is None
