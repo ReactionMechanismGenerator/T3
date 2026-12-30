@@ -1203,23 +1203,25 @@ together for reference purposes.</p>
 <span class="w">  </span><span class="c1"># If 'species' or 'reactions' are specified, ARC will be spawned prior to RMG (iteration 0)</span>
 <span class="w">  </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ARC</span>
 <span class="w">  </span><span class="c1"># any legal ARC argument can come here, for example:</span>
+<span class="w">  </span><span class="nt">opt_level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/def2tzvp</span>
+<span class="w">  </span><span class="nt">freq_level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/def2tzvp</span>
+<span class="w">  </span><span class="c1"># Do not use adaptive_levels for rate coefficients before ARC's next release.</span>
 <span class="w">  </span><span class="nt">adaptive_levels</span><span class="p">:</span>
-<span class="w">    </span><span class="l l-Scalar l-Scalar-Plain">(1, 6)</span><span class="p p-Indicator">:</span>
-<span class="w">      </span><span class="nt">opt_level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/wb97xd/def2tzvp</span>
-<span class="w">      </span><span class="nt">sp</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ccsd(t)-f12/aug-cc-pvtz-f12</span>
-<span class="w">    </span><span class="l l-Scalar l-Scalar-Plain">(7, 30)</span><span class="p p-Indicator">:</span>
-<span class="w">      </span><span class="nt">conformer_level</span><span class="p">:</span>
-<span class="w">        </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd</span>
-<span class="w">        </span><span class="nt">basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">def2svp</span>
-<span class="w">      </span><span class="nt">opt_level</span><span class="p">:</span>
-<span class="w">        </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd</span>
-<span class="w">        </span><span class="nt">basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">def2tzvp</span>
-<span class="w">      </span><span class="nt">sp_level</span><span class="p">:</span>
-<span class="w">        </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">dlpno-ccsd(T)</span>
-<span class="w">        </span><span class="nt">basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">def2-tzvp</span>
-<span class="w">        </span><span class="nt">auxiliary_basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">def2-tzvp/c</span>
-<span class="w">    </span><span class="l l-Scalar l-Scalar-Plain">(31, 'inf')</span><span class="p p-Indicator">:</span>
-<span class="w">      </span><span class="nt">opt_level</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/wb97xd/def2tzvp</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">atom_range</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">6</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">levels</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">opt freq</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/def2tzvp</span>
+<span class="w">        </span><span class="nt">sp</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">ccsd(t)-f12/aug-cc-pvtz-f12</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">atom_range</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">7</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">30</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">levels</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">opt freq</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/def2tzvp</span>
+<span class="w">        </span><span class="nt">sp</span><span class="p">:</span>
+<span class="w">          </span><span class="nt">method</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">dlpno-ccsd(t)</span>
+<span class="w">          </span><span class="nt">basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">def2-tzvp</span>
+<span class="w">          </span><span class="nt">auxiliary_basis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">def2-tzvp/c</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">atom_range</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">31</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">'inf'</span><span class="p p-Indicator">]</span>
+<span class="w">      </span><span class="nt">levels</span><span class="p">:</span>
+<span class="w">        </span><span class="nt">opt freq</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/def2tzvp</span>
+<span class="w">        </span><span class="nt">sp</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">wb97xd/6-311+g(2d,2p)</span>
 <span class="w">  </span><span class="nt">species</span><span class="p">:</span>
 <span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">label</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">vinoxy</span>
 <span class="w">      </span><span class="nt">smiles</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">C=C[O]</span>
