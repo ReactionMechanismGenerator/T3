@@ -17,6 +17,7 @@ ever written INTO those directories here -- only read from. All adapter output i
 ``tmp_path``.
 """
 
+import ast
 import os
 import shlex
 import shutil
@@ -41,6 +42,13 @@ SOFT_FAILURE_CSE_OUTPUT = os.path.join(PDEP_ME_DIR, 'soft_failure_cse', 'output.
 
 NETWORK_FIXTURE = os.path.join(TEST_DATA_BASE_PATH, 'pdep_network', 'iteration_1', 'RMG', 'pdep',
                                'network1_1.py')
+# Networks with the output that a real Arkane wrote for them. The overlapping one has a channel that is a source and
+# a product channel at once. Its whole output is no good solve either: the last entry, from that channel to itself,
+# has no coefficients.
+NETWORK4_1 = os.path.join(os.path.dirname(NETWORK_FIXTURE), 'network4_1.py')
+NETWORK4_1_OUTPUT = os.path.join(PDEP_ME_DIR, 'success_multi', 'output.py')
+OVERLAPPING_NETWORK = os.path.join(PDEP_ME_DIR, 'overlapping_channels', 'input.py')
+OVERLAPPING_OUTPUT = os.path.join(PDEP_ME_DIR, 'overlapping_channels', 'output.py')
 
 
 def _fake_run_arkane_job_writing(fixture_output_path):
@@ -326,13 +334,36 @@ class TestArkaneMESolverAdapterStderr(object):
 
 class TestArkaneMESolverAdapterExpectedReactions(object):
     """
-    Tests for the optional ``expected_reactions`` completeness check.
+    Tests for the ``expected_reactions`` completeness check.
 
-    Without it, a truncated output.py containing a single finite pdepreaction is accepted as a
-    "solved" network and get_k_tp() returns partial kinetics. The count is NOT derived from the
-    network topology (the number of net reactions in a PDep network is not trivially the number
-    of path reactions); it is plumbed through as an explicit optional parameter.
+    Arkane writes output.py entry by entry, so a run that ends early can leave a file in which each
+    entry is in order and the rest is missing. Only the number of entries tells. The adapter takes
+    that number from the network, unless the caller gives a number or a set of pairs.
     """
+
+    @staticmethod
+    def _solve(tmp_path, monkeypatch, network_path, output_path, entries=None, **kwargs):
+        """
+        Solve with a fake run that reports success and leaves ``output_path``, whole or cut after that many
+        whole ``pdepreaction(...)`` entries, as output.py; return the verdict and the adapter.
+        """
+        if entries is not None:
+            with open(output_path, 'r') as f:
+                text = f.read()
+            ends = [node.end_lineno for node in ast.parse(text).body
+                    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and node.value.func.id == 'pdepreaction']
+            assert len(ends) > entries
+            output_path = str(tmp_path / 'cut_output.py')
+            with open(output_path, 'w') as f:
+                f.write('\n'.join(text.splitlines()[:ends[entries - 1]]) + '\n')
+        monkeypatch.setattr('t3.pdep.mesolver.arkane.run_arkane_job', _fake_run_arkane_job_writing(output_path))
+        adapter = ArkaneMESolverAdapter(network_path=network_path,
+                                        output_directory=str(tmp_path / 'out'),
+                                        method='MSC',
+                                        **kwargs)
+        succeeded = adapter.solve()
+        return succeeded, adapter
 
     def test_solve_returns_false_when_expected_reactions_not_met(self, tmp_path, monkeypatch):
         """solve() returns False when the output has fewer pdepreactions than expected.
@@ -374,17 +405,82 @@ class TestArkaneMESolverAdapterExpectedReactions(object):
                                    )
         assert adapter.expected_reactions == 3
 
-    def test_default_none_skips_the_completeness_check(self, tmp_path, monkeypatch):
-        """expected_reactions=None (the default) behaves exactly as before: no completeness check."""
-        output_directory = str(tmp_path / 'out')
-        adapter = ArkaneMESolverAdapter(network_path=NETWORK_FIXTURE,
-                                        output_directory=output_directory,
-                                        method='CSE',
-                                        )
-        assert adapter.expected_reactions is None
-        monkeypatch.setattr('t3.pdep.mesolver.arkane.run_arkane_job',
-                            _fake_run_arkane_job_writing(SUCCESS_OUTPUT))
-        assert adapter.solve() is True
+    @pytest.mark.parametrize('network_path, output_path, entries, implied',
+                             [(NETWORK4_1, NETWORK4_1_OUTPUT, 1, 12),
+                              (NETWORK4_1, NETWORK4_1_OUTPUT, 11, 12),
+                              (OVERLAPPING_NETWORK, OVERLAPPING_OUTPUT, 14, 15)],
+                             ids=['1_of_12', '11_of_12', '14_of_15'])
+    def test_net_reactions_cut_output_fails_the_solve(self, tmp_path, monkeypatch, network_path, output_path,
+                                                      entries, implied):
+        """Each entry that is there is in order, so the number of entries is the one reason."""
+        succeeded, adapter = self._solve(tmp_path, monkeypatch, network_path, output_path, entries=entries)
+        assert succeeded is False
+        assert adapter.me_success_result.reasons == (
+            f'Expected {implied} pdepreaction(...) entries, found {entries}.',)
+        with pytest.raises(RuntimeError):
+            adapter.get_k_tp()
+
+    @pytest.mark.parametrize('network_path, output_path, implied',
+                             [(NETWORK_FIXTURE, SUCCESS_OUTPUT, 1), (NETWORK4_1, NETWORK4_1_OUTPUT, 12)],
+                             ids=['1', '12'])
+    def test_net_reactions_whole_output_is_a_good_solve(self, tmp_path, monkeypatch, network_path, output_path,
+                                                        implied):
+        succeeded, adapter = self._solve(tmp_path, monkeypatch, network_path, output_path)
+        assert succeeded is True, adapter.me_success_result.reasons
+        assert len(adapter.get_k_tp()) == implied
+
+    def test_net_reactions_too_many_entries_fail_the_solve(self, tmp_path, monkeypatch):
+        """The output of a larger network."""
+        succeeded, adapter = self._solve(tmp_path, monkeypatch, NETWORK_FIXTURE, NETWORK4_1_OUTPUT)
+        assert succeeded is False
+        assert adapter.me_success_result.reasons == ('Expected 1 pdepreaction(...) entries, found 12.',)
+
+    def test_net_reactions_given_count_wins_over_the_network(self, tmp_path, monkeypatch):
+        succeeded, adapter = self._solve(tmp_path, monkeypatch, NETWORK4_1, NETWORK4_1_OUTPUT, entries=5,
+                                         expected_reactions=5)
+        assert succeeded is True, adapter.me_success_result.reasons
+        succeeded, adapter = self._solve(tmp_path, monkeypatch, NETWORK4_1, NETWORK4_1_OUTPUT, expected_reactions=5)
+        assert succeeded is False
+        assert adapter.me_success_result.reasons == ('Expected 5 pdepreaction(...) entries, found 12.',)
+
+    def test_net_reactions_given_set_wins_over_the_network(self, tmp_path, monkeypatch):
+        pair = (('H(34)', 'C4ene(26)'), ('C4rad(5)',))
+        succeeded, adapter = self._solve(tmp_path, monkeypatch, NETWORK4_1, NETWORK4_1_OUTPUT, entries=5,
+                                         expected_reactions={pair})
+        assert succeeded is True, adapter.me_success_result.reasons
+
+    @pytest.mark.parametrize('given', [0, set()], ids=['zero', 'empty_set'])
+    def test_net_reactions_given_value_that_is_falsy_is_kept(self, tmp_path, given):
+        """Only a caller that gives nothing gets the count of the network."""
+        adapter = mesolver_factory(me_solver='Arkane',
+                                   network_path=NETWORK4_1,
+                                   output_directory=str(tmp_path / 'out'),
+                                   method='MSC',
+                                   expected_reactions=given,
+                                   )
+        assert adapter.expected_reactions == given
+
+    def test_net_reactions_factory_default_counts_by_the_network(self, tmp_path):
+        adapter = mesolver_factory(me_solver='Arkane',
+                                   network_path=NETWORK4_1,
+                                   output_directory=str(tmp_path / 'out'),
+                                   method='MSC',
+                                   )
+        assert adapter.expected_reactions == 12
+
+    def test_net_reactions_network_that_cannot_be_counted_is_refused(self, tmp_path):
+        """The adapter is not made, so no run is spent. A given count needs no parsing, and there is no error."""
+        with open(NETWORK_FIXTURE, 'r') as f:
+            text = f.read()
+        assert text.count('    bathGas = {') == 1
+        network_path = str(tmp_path / 'network.py')
+        with open(network_path, 'w') as f:
+            f.write(text.replace('    bathGas = {', '    products = SOME_NAME,\n    bathGas = {'))
+        arguments = {'network_path': network_path, 'output_directory': str(tmp_path / 'out'), 'method': 'MSC'}
+        with pytest.raises(ValueError, match='products'):
+            ArkaneMESolverAdapter(**arguments)
+        adapter = ArkaneMESolverAdapter(expected_reactions=1, **arguments)
+        assert adapter.expected_reactions == 1
 
 
 class TestArkaneMESolverAdapterGetKTP(object):
