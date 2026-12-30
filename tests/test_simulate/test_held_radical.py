@@ -22,6 +22,7 @@ from t3.common import SIMULATE_TEST_DATA_BASE_PATH
 from t3.simulate import cantera_idt
 from t3.simulate.cantera_base import Refusal
 from t3.simulate.cantera_idt import CanteraIDT, Detection, detect_idt, worker
+from tests.test_simulate.test_cantera_idt import _require_real_pool
 from tests.test_simulate.test_sensitivity_accuracy import IN_ITERATION, _full_name, _make_adapter, _make_t3
 
 NH3_IDT_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_0', IN_ITERATION)
@@ -135,6 +136,24 @@ def test_held_radical_is_kept_in_the_second_try_of_a_task(tmp_path):
     held = {(0, 0, P, T): NO}
     assert calls == [(adapter.delta_k, held), (adapter.delta_k / 2, held)]
     assert len(coefficients) == 1
+
+
+def test_held_radical_reaches_the_workers_of_a_real_process_pool(tmp_path):
+    """
+    With two worker processes and nothing patched, each coefficient is that of the run in this process. The two would
+    also agree if both lost the species, so the coefficient that is wrong without it is looked at first.
+    """
+    _require_real_pool()
+    T, P, *_ = HOT
+    adapter = _simulated_adapter(tmp_path / 'pool', HOT, 12, max_sa_workers=2)
+    coefficients = _coefficients(adapter, HOT)
+    assert len(coefficients) == 12
+    assert abs(coefficients[NH3_AND_OH]) < 0.005
+    in_this_process = _coefficients(_simulated_adapter(tmp_path / 'one-process', HOT, 12), HOT)
+    assert coefficients == pytest.approx(in_this_process, abs=1e-9)
+    report = _report(adapter)
+    assert report.get('idt_species') == [{'reactor': 0, 'phi': 0, 'P': P, 'T': T, 'species': NO}]
+    assert report['tasks']['failed'] == 0
 
 
 def test_held_radical_is_that_of_each_point_that_ignited():
