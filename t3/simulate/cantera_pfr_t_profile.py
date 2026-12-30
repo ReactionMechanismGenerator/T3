@@ -220,7 +220,7 @@ class CanteraPFRTProfile(CanteraBase):
         method just returns a const-pressure reactor with the energy
         equation disabled, matching the type used during the sweep.
         """
-        return ct.IdealGasConstPressureReactor(self.model, energy='off')
+        return ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """A non-isothermal PFR with imposed wall T(z) has no chemistry-driven IDT."""
@@ -295,7 +295,7 @@ class CanteraPFRTProfile(CanteraBase):
             # ideal-gas batch with energy='off') seeded at the first segment's
             # imposed temperature.
             self.model.TPX = cell_temperatures[0], P_in, condition.mol_frac
-            reactor = ct.IdealGasConstPressureReactor(self.model, energy='off')
+            reactor = ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
             sim = ct.ReactorNet([reactor])
             sim.atol = self.atol
             sim.rtol = self.rtol

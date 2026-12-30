@@ -945,7 +945,7 @@ class CanteraIDT(SimulateAdapter):
 
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
         """Create the Cantera reactor for IDT simulation. Subclasses override this."""
-        return ct.IdealGasReactor(model, energy=energy)
+        return ct.IdealGasReactor(model, energy=energy, clone=False)
 
     def _create_experimental_reactor(self,
                                      model: ct.Solution,
@@ -956,9 +956,9 @@ class CanteraIDT(SimulateAdapter):
         if apparatus is None:
             return self._create_reactor(model, energy)
         if apparatus == 'shock tube':
-            return ct.IdealGasReactor(model, energy=energy)
+            return ct.IdealGasReactor(model, energy=energy, clone=False)
         if apparatus == 'rapid compression machine':
-            return ct.IdealGasConstPressureReactor(model, energy=energy)
+            return ct.IdealGasConstPressureReactor(model, energy=energy, clone=False)
         raise ValueError(f'Unknown experimental apparatus: {apparatus!r}')
 
     def determine_radical_label(self) -> str | None:
@@ -1963,9 +1963,9 @@ class CanteraIDT(SimulateAdapter):
         model.TPX = (convert_temperature_to_kelvin(point.initial_temperature.value, point.initial_temperature.units),
                      convert_pressure_to_bar(point.initial_pressure.value, point.initial_pressure.units) * 1e5,
                      composition)
-        reactor = ct.IdealGasReactor(model, energy='on', volume=volumes[0])
+        reactor = ct.IdealGasReactor(model, energy='on', volume=volumes[0], clone=False)
         reactor.chemistry_enabled = reactive
-        reservoir = ct.Reservoir(model)
+        reservoir = ct.Reservoir(model, clone=False)
         wall = ct.Wall(reservoir, reactor, A=1.0, velocity=0.0)
         network = ct.ReactorNet([reactor])
         network.atol, network.rtol = atol, self.rtol

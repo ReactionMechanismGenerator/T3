@@ -323,8 +323,8 @@ def set_pfr(gas: ct.Solution,
             - List of reactors representing the PFR
     """
     gas.TPX = T, P * 1e5, composition
-    inlet = ct.Reservoir(gas)
-    outlet = ct.Reservoir(gas)
+    inlet = ct.Reservoir(gas, clone=False)
+    outlet = ct.Reservoir(gas, clone=False)
     total_volume = length * area
     cell_volume = total_volume / n_cells
     reactors = list()
@@ -333,7 +333,7 @@ def set_pfr(gas: ct.Solution,
     for _ in range(n_cells):
         gas_cell = load_model(model_path)
         gas_cell.TPX = gas.TPX
-        reactor = ct.IdealGasReactor(gas_cell, energy="off", volume=cell_volume)
+        reactor = ct.IdealGasReactor(gas_cell, energy="off", volume=cell_volume, clone=False)
         mfc = ct.MassFlowController(upstream, reactor, mdot=flow_rate)
         for surface in surfaces:
             surface_instance = ct.Interface(model_path, name=surface.name, phases=[gas_cell])
@@ -377,9 +377,9 @@ def set_jsr(gas: ct.Solution,
             - The JSR
     """
     gas.TPX = T, P * 1e5, composition
-    inlet = ct.Reservoir(gas)
-    exhaust = ct.Reservoir(gas)
-    stirred_reactor = ct.IdealGasReactor(gas, energy="off", volume=V * 1e-6)
+    inlet = ct.Reservoir(gas, clone=False)
+    exhaust = ct.Reservoir(gas, clone=False)
+    stirred_reactor = ct.IdealGasReactor(gas, energy="off", volume=V * 1e-6, clone=False)
     mfc = ct.MassFlowController(
         upstream=inlet,
         downstream=stirred_reactor,
@@ -423,7 +423,7 @@ def set_batch_p(gas: ct.Solution,
             - The batch reactor
     """
     gas.TPX = T, P * 1e5, composition
-    reactor = ct.IdealGasConstPressureReactor(gas, energy="on" if energy else "off")
+    reactor = ct.IdealGasConstPressureReactor(gas, energy="on" if energy else "off", clone=False)
     network = ct.ReactorNet([reactor])
     network.atol = a_tol
     network.rtol = r_tol

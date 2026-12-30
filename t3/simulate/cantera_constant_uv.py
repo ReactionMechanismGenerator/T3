@@ -23,7 +23,7 @@ class CanteraConstantUV(CanteraBase):
 
     def create_reactor(self):
         """Create a constant-volume ideal gas reactor (adiabatic)."""
-        return ct.IdealGasReactor(self.model)
+        return ct.IdealGasReactor(self.model, clone=False)
 
 
 register_simulate_adapter("CanteraConstantUV", CanteraConstantUV)

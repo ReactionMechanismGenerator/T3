@@ -100,7 +100,7 @@ class CanteraJSR(CanteraBase):
         only need a reactor object (not the full flow network).  The actual JSR
         flow network is built in :meth:`reinitialize_simulation`.
         """
-        return ct.IdealGasReactor(self.model, energy='off', volume=VOLUME)
+        return ct.IdealGasReactor(self.model, energy='off', volume=VOLUME, clone=False)
 
     def reinitialize_simulation(self, T0=None, P0=None, X0=None, V0=None):
         """
@@ -134,9 +134,9 @@ class CanteraJSR(CanteraBase):
         # Build flow devices.  Reservoirs and devices are stashed on self
         # to keep them alive for the duration of the simulation (Cantera does
         # not retain Python references to flow-network objects).
-        self._jsr_inlet = ct.Reservoir(self.model)
-        self._jsr_exhaust = ct.Reservoir(self.model)
-        self.cantera_reactor = ct.IdealGasReactor(self.model, energy='off', volume=VOLUME)
+        self._jsr_inlet = ct.Reservoir(self.model, clone=False)
+        self._jsr_exhaust = ct.Reservoir(self.model, clone=False)
+        self.cantera_reactor = ct.IdealGasReactor(self.model, energy='off', volume=VOLUME, clone=False)
 
         self._jsr_mfc = ct.MassFlowController(
             upstream=self._jsr_inlet,
