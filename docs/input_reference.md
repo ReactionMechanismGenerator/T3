@@ -546,23 +546,25 @@ qm:
   # If 'species' or 'reactions' are specified, ARC will be spawned prior to RMG (iteration 0)
   adapter: ARC
   # any legal ARC argument can come here, for example:
+  opt_level: wb97xd/def2tzvp
+  freq_level: wb97xd/def2tzvp
+  # Do not use adaptive_levels for rate coefficients before ARC's next release.
   adaptive_levels:
-    (1, 6):
-      opt_level: wb97xd/wb97xd/def2tzvp
-      sp: ccsd(t)-f12/aug-cc-pvtz-f12
-    (7, 30):
-      conformer_level:
-        method: wb97xd
-        basis: def2svp
-      opt_level:
-        method: wb97xd
-        basis: def2tzvp
-      sp_level:
-        method: dlpno-ccsd(T)
-        basis: def2-tzvp
-        auxiliary_basis: def2-tzvp/c
-    (31, 'inf'):
-      opt_level: wb97xd/wb97xd/def2tzvp
+    - atom_range: [1, 6]
+      levels:
+        opt freq: wb97xd/def2tzvp
+        sp: ccsd(t)-f12/aug-cc-pvtz-f12
+    - atom_range: [7, 30]
+      levels:
+        opt freq: wb97xd/def2tzvp
+        sp:
+          method: dlpno-ccsd(t)
+          basis: def2-tzvp
+          auxiliary_basis: def2-tzvp/c
+    - atom_range: [31, 'inf']
+      levels:
+        opt freq: wb97xd/def2tzvp
+        sp: wb97xd/6-311+g(2d,2p)
   species:
     - label: vinoxy
       smiles: C=C[O]

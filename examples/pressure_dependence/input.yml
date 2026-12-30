@@ -81,16 +81,24 @@ rmg:
 
 qm:
   adapter: ARC
+  opt_level: wb97xd/def2tzvp
+  freq_level: wb97xd/def2tzvp
+  # Do not use adaptive_levels for rate coefficients before ARC's next release.
   adaptive_levels:
-    (1, 6):
-      opt_level: wb97xd/def2tzvp
-      sp_level: ccsd(t)-f12/aug-cc-pvtz-f12
-    (7, 'inf'):
-      opt_level: wb97xd/def2svp
-      sp_level: dlpno-ccsd(T)/def2-tzvp
+    - atom_range: [1, 6]
+      levels:
+        opt freq: wb97xd/def2tzvp
+        sp: ccsd(t)-f12/aug-cc-pvtz-f12
+    - atom_range: [7, 'inf']
+      levels:
+        opt freq: wb97xd/def2tzvp
+        sp:
+          method: dlpno-ccsd(t)
+          basis: def2-tzvp
+          auxiliary_basis: def2-tzvp/c
   job_types:
     rotors: true
-    conformers: true
+    conf_opt: true
     fine: true
     freq: true
     opt: true

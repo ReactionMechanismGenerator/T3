@@ -68,7 +68,7 @@ qm:
   adapter: ARC
   job_types:
     rotors: True
-    conformers: True
+    conf_opt: True
     fine: True
     freq: True
     opt: True
