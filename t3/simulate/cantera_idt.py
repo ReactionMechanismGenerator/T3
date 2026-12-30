@@ -36,8 +36,9 @@ from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import (Refusal, _is_late_index, _steepest_rise_index, expand_pressures, expand_temperatures,
                                      find_steepest_heating, match_species_label)
 from t3.simulate.factory import register_simulate_adapter
-from t3.utils.cantera_network import (SolverStoppedError, check_run_moves, check_solver_progress, counting_samples,
-                                      load_model, no_thermo_report, run_with_second_try, slope_counts, solver_step)
+from t3.utils.cantera_network import (SolverStoppedError, changed_model, check_run_moves, check_solver_progress,
+                                      counting_samples, load_model, no_thermo_report, run_with_second_try, slope_counts,
+                                      solver_step)
 
 py_logger = logging.getLogger(__name__)
 
@@ -78,8 +79,8 @@ PEAK_FALL_OUTSIDE_RANGE = 0.1
 MIN_RISE_OVER_ATOL = 1000
 # An ignition whose run got less hot than this part of the rise at full reaction may be the first of two stages, with
 # the end of the run between them. The point then runs again to this many times the end, and each time further by the
-# same factor, at most this many times. The search ends if the ignition time stays within the last number, or moves to
-# one of a run that reached the first number.
+# same factor, at most this many times. The search ends if the ignition time stays within the last number and is that of
+# the same species, or moves to one of a run that reached the first number.
 PARTIAL_REACTION = 0.5
 LONGER_RUN_FACTOR = 10
 MAX_LONGER_RUNS = 2
@@ -875,7 +876,8 @@ class CanteraIDT(SimulateAdapter):
         of a mixture that gives its heat slowly, e.g. in much nitrogen.
 
         The point runs again to later ends, at most :data:`MAX_LONGER_RUNS` times. If such a run gives the time that is
-        held, the search ends. If it gives another time, that one is held, and the search ends if this run reached
+        held, by the same species, the search ends. If it gives another time, or that of another species, which
+        ``max_radical_dt`` can choose in it, that one is held, and the search ends if this run reached
         :data:`PARTIAL_REACTION`. A run that the detection refuses, or whose solver stops or stands still in two tries,
         changes nothing: there is a time already, so it does not end T3. If no run ends the search, the time can depend
         on the end of the run.
@@ -909,7 +911,7 @@ class CanteraIDT(SimulateAdapter):
             runs.append({'max_idt': end, 'idt': longer_idt, 'part_of_full_reaction': part})
             if longer_idt is None:
                 continue
-            if abs(longer_idt - idt) <= LONGER_RUN_AGREES * idt:
+            if longer.watched == detection.watched and abs(longer_idt - idt) <= LONGER_RUN_AGREES * idt:
                 independent_of_end = True
                 break
             time_history, idt, detection = longer_history, longer_idt, replace(longer, max_idt=end)
@@ -943,7 +945,7 @@ class CanteraIDT(SimulateAdapter):
 
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
         """Create the Cantera reactor for IDT simulation. Subclasses override this."""
-        return ct.IdealGasReactor(model, energy=energy)
+        return ct.IdealGasReactor(model, energy=energy, clone=False)
 
     def _create_experimental_reactor(self,
                                      model: ct.Solution,
@@ -954,9 +956,9 @@ class CanteraIDT(SimulateAdapter):
         if apparatus is None:
             return self._create_reactor(model, energy)
         if apparatus == 'shock tube':
-            return ct.IdealGasReactor(model, energy=energy)
+            return ct.IdealGasReactor(model, energy=energy, clone=False)
         if apparatus == 'rapid compression machine':
-            return ct.IdealGasConstPressureReactor(model, energy=energy)
+            return ct.IdealGasConstPressureReactor(model, energy=energy, clone=False)
         raise ValueError(f'Unknown experimental apparatus: {apparatus!r}')
 
     def determine_radical_label(self) -> str | None:
@@ -1226,7 +1228,7 @@ class CanteraIDT(SimulateAdapter):
     def _get_sa_coefficients_brute_force(self) -> dict | None:
         """
         Brute-force IDT sensitivity analysis: for every species enthalpy and every
-        reaction rate coefficient, perturb a copy of the mechanism and re-run all working
+        reaction rate coefficient, perturb the loaded mechanism in memory and re-run all working
         points in a worker process, or in this process if ``max_sa_workers`` is 1. Then
         collapse to ``dlnIDT / dX`` coefficients and keep only the top ``top_SA_*`` of each.
         With an ``idt_sa_top_rop_*`` key set, a parameter is re-run only at the points whose
@@ -1272,6 +1274,11 @@ class CanteraIDT(SimulateAdapter):
         horizons = {point: detection.max_idt for point, detection in self.detections.items()
                     if detection.max_idt is not None}
         radicals = self._held_radicals()
+        if self.idt_criterion == 'max_radical_dt' and not self.detections:
+            (self.logger or py_logger).warning(
+                'The ignition delay times do not come from simulate(), so it is not known which species max_radical_dt '
+                'watched. In the brute-force IDT sensitivities each run chooses its own, and a step between two '
+                'species can pass for a sensitivity.')
         os.makedirs(self.paths['SA'], exist_ok=True)
 
         total_tasks = len(tasks)
@@ -1294,7 +1301,6 @@ class CanteraIDT(SimulateAdapter):
                     return executor.submit(worker,
                                            task_,
                                            self.paths['cantera annotated'],
-                                           self.paths['SA'],
                                            self.t3,
                                            self.paths,
                                            self.rmg,
@@ -1957,9 +1963,9 @@ class CanteraIDT(SimulateAdapter):
         model.TPX = (convert_temperature_to_kelvin(point.initial_temperature.value, point.initial_temperature.units),
                      convert_pressure_to_bar(point.initial_pressure.value, point.initial_pressure.units) * 1e5,
                      composition)
-        reactor = ct.IdealGasReactor(model, energy='on', volume=volumes[0])
+        reactor = ct.IdealGasReactor(model, energy='on', volume=volumes[0], clone=False)
         reactor.chemistry_enabled = reactive
-        reservoir = ct.Reservoir(model)
+        reservoir = ct.Reservoir(model, clone=False)
         wall = ct.Wall(reservoir, reactor, A=1.0, velocity=0.0)
         network = ct.ReactorNet([reactor])
         network.atol, network.rtol = atol, self.rtol
@@ -2403,7 +2409,6 @@ class _InProcessExecutor(cf.Executor):
 
 def worker(task: tuple,
            model_path: str,
-           work_dir: str,
            t3: dict,
            paths: dict,
            rmg: dict,
@@ -2422,7 +2427,7 @@ def worker(task: tuple,
            ) -> WorkerResult:
     """
     Worker function (must be picklable for ProcessPoolExecutor) that perturbs a single
-    parameter, builds a temporary ``adapter_class`` adapter against the perturbed model, and
+    parameter in memory, in each model that its temporary ``adapter_class`` adapter loads, and
     returns the IDT dictionary for that perturbation with the refusal of every point
     the detection voided, as a :class:`WorkerResult`. It logs no detection: it reruns
     the whole grid once per parameter, and the parent tallies the refusals once per run.
@@ -2448,43 +2453,29 @@ def worker(task: tuple,
     """
     if not isinstance(task, tuple) or len(task) != 2:
         raise ValueError(f'Task must be a tuple of length 2, got: {task}')
-    perturbed_model_path = os.path.join(work_dir, f'{task[0]}_{task[1]}.yaml')
     kind, index = task
-    try:
-        if kind == 'thermo':
-            success = perturb_enthalpy(original_path=model_path,
-                                       perturbed_path=perturbed_model_path,
-                                       species_index=index,
-                                       logger=logger,
-                                       delta_h=delta_h,
-                                       )
-        elif kind == 'kinetics':
-            success = perturb_reaction_rate_coefficient(original_path=model_path,
-                                                        perturbed_path=perturbed_model_path,
-                                                        reaction_index=index,
-                                                        logger=logger,
-                                                        delta_k=delta_k,
-                                                        )
-        else:
-            raise ValueError(f'Unknown task type {kind}')
-        if success:
-            new_paths = {**paths, 'cantera annotated': perturbed_model_path}
-            with no_thermo_report():  # The nominal run has reported on the thermo already.
-                ct_idt_adapter = adapter_class(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
-                                               atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
+    if kind == 'thermo':
+        change = partial(perturb_enthalpy, species_index=index, delta_h=delta_h)
+    elif kind == 'kinetics':
+        change = partial(perturb_reaction_rate_coefficient, reaction_index=index, delta_k=delta_k)
+    else:
+        raise ValueError(f'Unknown task type {kind}')
+    with no_thermo_report():  # The nominal run has reported on the thermo already.
+        # Once on a model of its own, to see and log a form that cannot be changed.
+        if not change(load_model(model_path), logger=logger):
+            return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
+        with changed_model(change):
+            ct_idt_adapter = adapter_class(t3=t3, paths={**paths, 'cantera annotated': model_path}, rmg=rmg,
+                                           logger=logger, atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
             ct_idt_adapter.is_sa_worker = True
             idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
                                                                               max_idt=max_idt, points=points,
                                                                               horizons=horizons, radicals=radicals)
-            refusals = {key: (detection.refusal, detection.horizon_ended)
-                        for key, detection in detections.items() if detection.refusal is not None}
-            second_tries = {key: detection.second_try_atol for key, detection in detections.items()
-                            if detection.second_try_atol is not None}
-            return WorkerResult(idt=idt_dict, refusals=refusals, perturbed=True, second_tries=second_tries)
-        return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
-    finally:
-        if os.path.exists(perturbed_model_path):
-            os.remove(perturbed_model_path)
+    refusals = {key: (detection.refusal, detection.horizon_ended)
+                for key, detection in detections.items() if detection.refusal is not None}
+    second_tries = {key: detection.second_try_atol for key, detection in detections.items()
+                    if detection.second_try_atol is not None}
+    return WorkerResult(idt=idt_dict, refusals=refusals, perturbed=True, second_tries=second_tries)
 
 
 def get_atomic_number(label: str) -> int:
@@ -3302,71 +3293,54 @@ def plot_idt_vs_temperature(idt_dict: dict,
                 plt.close(fig)
 
 
-def perturb_enthalpy(original_path: str,
-                     perturbed_path: str,
+def perturb_enthalpy(model: ct.Solution,
                      species_index: int,
                      logger: Logger | None = None,
                      delta_h: float = DELTA_H,
                      ) -> bool:
     """
-    Add ``delta_h`` (kJ/mol) to the constant term of one species' NASA7 polynomial(s).
-    Returns ``False`` if the species' thermo is not in NASA7 form.
+    Add ``delta_h`` (kJ/mol) to the enthalpy of one species of a loaded model, at all temperatures.
+    Returns ``False``, and changes nothing, if the species' thermo is not in NASA7 form.
 
     NASA7 polynomials store enthalpy in dimensionless form: ``H(T)/(R*T)``.
-    The 6th coefficient (``a6``) is the integration constant with units of K
-    (effectively ``H_ref / R``). To shift enthalpy by ``delta_h`` kJ/mol we
-    convert to J/mol (``* 1e3``) then divide by ``R`` to match the
-    dimensionless convention: ``a6 += delta_h * 1e3 / R``.
+    The 6th coefficient (``a6``) of each of the two temperature ranges is the
+    integration constant with units of K (effectively ``H_ref / R``). To shift
+    enthalpy by ``delta_h`` kJ/mol we convert to J/mol (``* 1e3``) then divide by
+    ``R`` to match the dimensionless convention: ``a6 += delta_h * 1e3 / R``.
     """
-    content = read_yaml_file(original_path)
-    for i in range(len(content['species'])):
-        if i != species_index:
-            continue
-        if content['species'][i]['thermo']['model'] != 'NASA7':
-            if logger is not None:
-                logger.warning(f"Species '{content['species'][i]['name']}' does not use the expected NASA "
-                               f"polynomials format for thermo, not perturbing it.")
-            return False
-        content['species'][i]['thermo']['data'][0][5] += delta_h * 1e3 / R
-        if len(content['species'][i]['thermo']['data']) == 2:
-            content['species'][i]['thermo']['data'][1][5] += delta_h * 1e3 / R
-        break
-    save_yaml_file(perturbed_path, content)
+    species = model.species(species_index)
+    thermo = species.thermo
+    if type(thermo) is not ct.NasaPoly2:
+        if logger is not None:
+            logger.warning(f"Species '{species.name}' does not use the expected NASA "
+                           f"polynomials format for thermo, not perturbing it.")
+        return False
+    coefficients = thermo.coeffs  # The switch temperature, 7 of the high range, 7 of the low range.
+    coefficients[[6, 13]] += delta_h * 1e3 / R
+    species.thermo = ct.NasaPoly2(thermo.min_temp, thermo.max_temp, thermo.reference_pressure, coefficients)
+    model.modify_species(species_index, species)
     return True
 
 
-def perturb_reaction_rate_coefficient(original_path: str,
-                                      perturbed_path: str,
+def perturb_reaction_rate_coefficient(model: ct.Solution,
                                       reaction_index: int,
                                       logger: Logger | None = None,
                                       delta_k: float = DELTA_K,
                                       ) -> bool:
     """
-    Multiply the pre-exponential factor of one reaction's rate expression by ``(1 + delta_k)``.
-    Handles Arrhenius / three-body, falloff, PLOG, and Chebyshev forms.
+    Multiply the rate coefficient of one reaction of a loaded model by ``(1 + delta_k)``, forward and reverse, at all
+    temperatures and pressures. Handles Arrhenius / three-body, falloff, PLOG, and Chebyshev forms.
+    Returns ``False``, and changes nothing, for any other form.
     """
-    content = read_yaml_file(original_path)
-    for i in range(len(content['reactions'])):
-        if i != reaction_index:
-            continue
-        rxn = content['reactions'][i]
-        if 'rate-constant' in rxn and 'A' in rxn['rate-constant']:
-            rxn['rate-constant']['A'] *= (1 + delta_k)
-        elif rxn.get('type') == 'falloff':
-            rxn['low-P-rate-constant']['A'] *= (1 + delta_k)
-            rxn['high-P-rate-constant']['A'] *= (1 + delta_k)
-        elif rxn.get('type') == 'pressure-dependent-Arrhenius':
-            for j in range(len(rxn['rate-constants'])):
-                rxn['rate-constants'][j]['A'] *= (1 + delta_k)
-        elif rxn.get('type') == 'Chebyshev':
-            rxn['data'][0][0] += math.log10(1 + delta_k)
-        else:
-            if logger is not None:
-                logger.warning(f"Reaction '{rxn['equation']}' does not use a recognized "
-                               f"rate expression, not perturbing it.")
-            return False
-        break
-    save_yaml_file(perturbed_path, content)
+    reaction = model.reaction(reaction_index)
+    data = reaction.input_data
+    if 'A' not in data.get('rate-constant', dict()) \
+            and data.get('type') not in ('falloff', 'pressure-dependent-Arrhenius', 'Chebyshev'):
+        if logger is not None:
+            logger.warning(f"Reaction '{reaction.equation}' does not use a recognized "
+                           f"rate expression, not perturbing it.")
+        return False
+    model.set_multiplier(1 + delta_k, reaction_index)
     return True
 
 

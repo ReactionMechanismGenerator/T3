@@ -30,7 +30,7 @@ class CanteraRCM(CanteraIDT):
 
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
         """Create a constant-pressure reactor for RCM simulation."""
-        return ct.IdealGasConstPressureReactor(model, energy=energy)
+        return ct.IdealGasConstPressureReactor(model, energy=energy, clone=False)
 
 
 register_simulate_adapter("CanteraRCM", CanteraRCM)

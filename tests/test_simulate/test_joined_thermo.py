@@ -272,14 +272,14 @@ def test_ignition_is_that_of_the_model_as_it_is(T, P):
     assert of_joined != of_plain
 
 
-def test_perturbed_model_is_joined_like_the_nominal_one(tmp_path):
+def test_perturbed_model_is_joined_like_the_nominal_one():
     """The enthalpy shift of the brute-force sensitivity is in both halves, so it changes no jump: only h differs after the load."""
     nominal = load_model(NH3_MODEL)
     index = next(i for i, name in enumerate(nominal.species_names) if name.startswith('OH'))
     assert np.abs(_jumps(ct.Solution(NH3_MODEL).species(index))).max() > 1e-10
-    path = str(tmp_path / 'perturbed.yaml')
-    assert perturb_enthalpy(NH3_MODEL, path, index, delta_h=0.1)
-    perturbed = load_model(path)
+    perturbed = load_model(NH3_MODEL)
+    changed = perturb_enthalpy(perturbed, index, delta_h=0.1)
+    assert changed is True
     for i, (old, new) in enumerate(zip(nominal.species(), perturbed.species())):
         assert np.abs(_jumps(new)).max() < 1e-9
         moved = new.thermo.coeffs - old.thermo.coeffs
@@ -335,7 +335,7 @@ def test_report_comes_once_for_a_model_and_an_iteration(tmp_path):
     _ch4_adapter(model, tmp_path / 'iteration_1', log)
     os.makedirs(adapter.paths['SA'])
     for task in (('thermo', 0), ('kinetics', 0)):
-        result = worker(task, model, adapter.paths['SA'], adapter.t3, adapter.paths, adapter.rmg, log)
+        result = worker(task, model, adapter.t3, adapter.paths, adapter.rmg, log)
         assert result.perturbed and result.idt
     assert log.about_thermo() == [infos, warnings]
     assert _read_record(tmp_path / 'iteration_1') == record

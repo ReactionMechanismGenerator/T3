@@ -23,7 +23,7 @@ class CanteraConstantHP(CanteraBase):
 
     def create_reactor(self):
         """Create a constant-pressure reactor with the energy equation enabled (adiabatic)."""
-        return ct.IdealGasConstPressureReactor(self.model)
+        return ct.IdealGasConstPressureReactor(self.model, clone=False)
 
 
 register_simulate_adapter("CanteraConstantHP", CanteraConstantHP)

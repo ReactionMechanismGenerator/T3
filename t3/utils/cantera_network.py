@@ -292,13 +292,34 @@ _report_thermo = True
 
 @contextlib.contextmanager
 def no_thermo_report() -> Iterator[None]:
-    """Keep :func:`load_model` from reporting, for the perturbed copies of a model that a sensitivity analysis loads."""
+    """Keep :func:`load_model` from reporting, for the models that a sensitivity analysis loads to change them."""
     global _report_thermo
     before, _report_thermo = _report_thermo, False
     try:
         yield
     finally:
         _report_thermo = before
+
+
+# What load_model() does to each model that it loads, see changed_model().
+_model_change: Callable[[ct.Solution], Any] | None = None
+
+
+@contextlib.contextmanager
+def changed_model(change: Callable[[ct.Solution], Any]) -> Iterator[None]:
+    """
+    Make :func:`load_model` apply ``change`` to each model that it loads in this context, and to no other. No file is
+    written: Cantera keeps the contents of each model file that it has read until the process ends.
+
+    Args:
+        change (Callable): Changes the model that it is given, in memory. What it returns is not used.
+    """
+    global _model_change
+    before, _model_change = _model_change, change
+    try:
+        yield
+    finally:
+        _model_change = before
 
 
 def _report_joined_thermo(path: str, result: JoinedThermo, iteration_folder: str | None, logger: Logger | None) -> None:
@@ -342,7 +363,8 @@ def load_model(path: str,
                ) -> ct.Solution:
     """
     Load a Cantera model from a file, after the models that T3 has finished with are freed, and join the two ranges of the
-    thermo of its species (:func:`join_thermo`). The file is not changed.
+    thermo of its species (:func:`join_thermo`). In the context of :func:`changed_model`, the change is made after that.
+    The file is not changed.
 
     Args:
         path (str): The path to the Cantera YAML model file.
@@ -359,6 +381,8 @@ def load_model(path: str,
     result = join_thermo(model)
     if report:
         _report_joined_thermo(path, result, iteration_folder, logger)
+    if _model_change is not None:
+        _model_change(model)
     return model
 
 

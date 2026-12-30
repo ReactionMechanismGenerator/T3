@@ -23,7 +23,7 @@ class CanteraConstantTP(CanteraBase):
 
     def create_reactor(self):
         """Create a constant-pressure reactor with the energy equation disabled (constant T)."""
-        return ct.IdealGasConstPressureReactor(self.model, energy='off')
+        return ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """

@@ -1120,17 +1120,16 @@ def _over_threshold(coefficients):
     return sorted(over, key=lambda i: -abs(coefficients[i]))
 
 
-def _assert_delay_moves_so(coefficients, adapter, work_dir, T, P):
+def _assert_delay_moves_so(coefficients, adapter, T, P):
     """
     Compare the ten largest coefficients by rate and the three largest by enthalpy with the ignition delays that T3's
     own ``worker()`` gives with this one parameter changed up and down: each within 2 %, and the five largest reactions
     in the same order.
     """
-    work_dir.mkdir()
     delta_h, delta_k = cantera_idt.DELTA_H, cantera_idt.DELTA_K
 
     def delay(kind, index, sign):
-        result = cantera_idt.worker((kind, index), adapter.paths['cantera annotated'], str(work_dir), adapter.t3,
+        result = cantera_idt.worker((kind, index), adapter.paths['cantera annotated'], adapter.t3,
                                     adapter.paths, adapter.rmg, adapter.logger, max_idt=adapter.max_idt,
                                     delta_h=sign * delta_h, delta_k=sign * delta_k, atol=adapter.atol,
                                     rtol=adapter.rtol, points={(0, 0, float(P), float(T))})
@@ -1168,7 +1167,7 @@ def test_delay_coefficients_are_those_of_brute_force(tmp_path, T, P, criterion):
 def test_delay_moves_as_the_largest_coefficients_say(tmp_path, T, P, criterion):
     """Methane: the largest coefficients agree with the delays of changed models."""
     adapter, _ = _run_delay_sa(tmp_path, 'forward', CH4_MODEL, CH4_MIX, T, P, idt_criterion=criterion)
-    _assert_delay_moves_so(_delay_coefficients(adapter, T, P), adapter, tmp_path / 'work', T, P)
+    _assert_delay_moves_so(_delay_coefficients(adapter, T, P), adapter, T, P)
 
 
 def test_delay_coefficients_of_both_methods_give_the_same_choice(tmp_path):
@@ -1309,7 +1308,7 @@ def test_delay_moves_as_a_falling_observable_says(tmp_path, T):
                                      idt_criterion='max_radical_dt')
     (point,) = [point for point in reactor['points'] if point['refusal'] is None]
     assert (point['T'], reactor['observable'], point['idt_species']) == (T, 'CH3OO(26)', 'OH(6)')
-    _assert_delay_moves_so(_delay_coefficients(adapter, T, 10), adapter, tmp_path / 'work', T, 10)
+    _assert_delay_moves_so(_delay_coefficients(adapter, T, 10), adapter, T, 10)
     assert point['observable_slope'] < -1e5
     assert reactor['coefficients'] == 'd ln(IDT) / d p, by conversion from CH3OO(26) at the ignition sample'
 

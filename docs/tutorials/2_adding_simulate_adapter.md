@@ -57,7 +57,7 @@ class CanteraConstantTV(CanteraBase):
 
     def create_reactor(self):
         """Create a constant-volume reactor with the energy equation disabled (isothermal)."""
-        return ct.IdealGasReactor(self.model, energy='off')
+        return ct.IdealGasReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """
@@ -83,7 +83,9 @@ Key points:
   `_MAY_CRAWL` at its end.
 - **`create_reactor()`**: The only required method. It returns a Cantera reactor instance.
   The `self.model` attribute (a `ct.Solution` object) is set up by `CanteraBase` during
-  initialization with the mechanism and initial conditions.
+  initialization with the mechanism and initial conditions. Give it `clone=False`: T3 reads
+  the state of the run from `self.model`, and after version 3.2 Cantera lets a reactor work on
+  a copy of the model unless it is told not to.
 - **`get_idt_by_T()`**: The default implementation in `CanteraBase` computes ignition
   delay from the maximum `dT/dt`. It gives `None`, and a warning with the reason, for a condition
   that did not ignite: the steepest rise is among the last 9 samples or before 1e-12 s, or the
@@ -132,7 +134,7 @@ class CanteraConstantTV(CanteraBase):
 
     def create_reactor(self):
         """Create a constant-volume reactor with the energy equation disabled (isothermal)."""
-        return ct.IdealGasReactor(self.model, energy='off')
+        return ct.IdealGasReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """

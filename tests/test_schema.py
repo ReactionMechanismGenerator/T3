@@ -1196,8 +1196,9 @@ def test_qm_schema():
 def test_qm_level_validators_apply_to_the_main_input_path():
     """The main T3 QM path shares PES's level guardrails without becoming strict."""
     input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'pressure_dependence', 'input.yml'))
-    qm = dict(input_dict['qm'], arc_specific_key='preserved',
-              level_of_theory='b3lyp/6-31g(d,p)')
+    levels = ('opt_level', 'freq_level', 'sp_level', 'irc_level', 'scan_level')
+    qm = {key: value for key, value in input_dict['qm'].items() if key not in levels}  # This example gives two of them.
+    qm.update(arc_specific_key='preserved', level_of_theory='b3lyp/6-31g(d,p)')
 
     with pytest.raises(ValidationError, match='undashed'):
         InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
@@ -1208,8 +1209,7 @@ def test_qm_level_validators_apply_to_the_main_input_path():
                       t3=input_dict['t3'], rmg=input_dict['rmg'], qm=qm)
     assert valid.qm.arc_specific_key == 'preserved'
     assert valid.qm.level_of_theory == 'b3lyp/6-31g(d,p)'
-    assert not any(level in valid.qm.model_dump() for level in
-                   ('opt_level', 'freq_level', 'sp_level', 'irc_level', 'scan_level'))
+    assert not any(level in valid.qm.model_dump() for level in levels)
 
     orca_sp = InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
                         t3=input_dict['t3'], rmg=input_dict['rmg'], qm=dict(
@@ -1235,7 +1235,7 @@ def test_genuine_dunning_levels_are_allowed_on_guarded_fields():
 
     main = InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
                      t3=input_dict['t3'], rmg=input_dict['rmg'], qm=dict(
-                         input_dict['qm'], opt_level=dunning))
+                         input_dict['qm'], opt_level=dunning, freq_level=dunning))
     assert main.qm.opt_level == dunning
 
     pes = PESLoopConfig(pes={'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}},

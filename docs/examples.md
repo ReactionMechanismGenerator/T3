@@ -139,6 +139,7 @@ QM refinement with ARC, repeated over multiple iterations.
     - Small species (1-6 heavy atoms): high-level CCSD(T)-F12
     - Medium species (7-14): DLPNO-CCSD(T)
     - Large species (15+): DFT only
+    - Do not use `adaptive_levels` for rate coefficients before ARC's next release.
 - Four-stage `core_tolerance` for progressive model refinement
 - Species constraints to limit model size
 - Balance species (N<sub>2</sub>)

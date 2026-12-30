@@ -71,7 +71,7 @@ class CanteraPFR(CanteraBase):
 
     def create_reactor(self):
         """Create a constant-pressure reactor with the energy equation disabled (isothermal PFR)."""
-        return ct.IdealGasConstPressureReactor(self.model, energy='off')
+        return ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """Isothermal PFR has no ignition."""
@@ -182,9 +182,9 @@ class CanteraPFR(CanteraBase):
             cell_volume = AREA * dz
 
             # Create the reactor network (reused across cells)
-            reactor = ct.IdealGasReactor(self.model, energy='off', volume=cell_volume)
-            upstream = ct.Reservoir(self.model, name='upstream')
-            downstream = ct.Reservoir(self.model, name='downstream')
+            reactor = ct.IdealGasReactor(self.model, energy='off', volume=cell_volume, clone=False)
+            upstream = ct.Reservoir(self.model, name='upstream', clone=False)
+            downstream = ct.Reservoir(self.model, name='downstream', clone=False)
             # Cantera requires these objects to exist (they register with the reactor network)
             mfc = ct.MassFlowController(upstream, reactor, mdot=mass_flow_rate)  # noqa: F841
             ct.PressureController(reactor, downstream, primary=mfc, K=1e-12)
