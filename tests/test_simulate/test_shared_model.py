@@ -28,11 +28,11 @@ COPYING = ('IdealGasReactor', 'IdealGasConstPressureReactor', 'Reservoir')
 METHANE_IN_AIR = {'ch4': 1.0, 'o2': 2.0, 'n2': 7.52}  # By the names in the heptane model.
 
 
-def _copying_by_default(cls):
+def _copying_by_default(original):
     """The class of Cantera, with a copy of the model unless ``clone`` says otherwise."""
-    class Copying(cls):
-        def __new__(klass, *args, **kwargs):  # Cantera reads the argument here already.
-            return super().__new__(klass, *args, **{'clone': True, **kwargs})
+    class Copying(original):
+        def __new__(cls, *args, **kwargs):  # Cantera reads the argument here already.
+            return super().__new__(cls, *args, **{'clone': True, **kwargs})
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **{'clone': True, **kwargs})
