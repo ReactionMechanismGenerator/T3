@@ -79,8 +79,8 @@ PEAK_FALL_OUTSIDE_RANGE = 0.1
 MIN_RISE_OVER_ATOL = 1000
 # An ignition whose run got less hot than this part of the rise at full reaction may be the first of two stages, with
 # the end of the run between them. The point then runs again to this many times the end, and each time further by the
-# same factor, at most this many times. The search ends if the ignition time stays within the last number, or moves to
-# one of a run that reached the first number.
+# same factor, at most this many times. The search ends if the ignition time stays within the last number and is that of
+# the same species, or moves to one of a run that reached the first number.
 PARTIAL_REACTION = 0.5
 LONGER_RUN_FACTOR = 10
 MAX_LONGER_RUNS = 2
@@ -876,7 +876,8 @@ class CanteraIDT(SimulateAdapter):
         of a mixture that gives its heat slowly, e.g. in much nitrogen.
 
         The point runs again to later ends, at most :data:`MAX_LONGER_RUNS` times. If such a run gives the time that is
-        held, the search ends. If it gives another time, that one is held, and the search ends if this run reached
+        held, by the same species, the search ends. If it gives another time, or that of another species, which
+        ``max_radical_dt`` can choose in it, that one is held, and the search ends if this run reached
         :data:`PARTIAL_REACTION`. A run that the detection refuses, or whose solver stops or stands still in two tries,
         changes nothing: there is a time already, so it does not end T3. If no run ends the search, the time can depend
         on the end of the run.
@@ -910,7 +911,7 @@ class CanteraIDT(SimulateAdapter):
             runs.append({'max_idt': end, 'idt': longer_idt, 'part_of_full_reaction': part})
             if longer_idt is None:
                 continue
-            if abs(longer_idt - idt) <= LONGER_RUN_AGREES * idt:
+            if longer.watched == detection.watched and abs(longer_idt - idt) <= LONGER_RUN_AGREES * idt:
                 independent_of_end = True
                 break
             time_history, idt, detection = longer_history, longer_idt, replace(longer, max_idt=end)
@@ -1273,6 +1274,11 @@ class CanteraIDT(SimulateAdapter):
         horizons = {point: detection.max_idt for point, detection in self.detections.items()
                     if detection.max_idt is not None}
         radicals = self._held_radicals()
+        if self.idt_criterion == 'max_radical_dt' and not self.detections:
+            (self.logger or py_logger).warning(
+                'The ignition delay times do not come from simulate(), so it is not known which species max_radical_dt '
+                'watched. In the brute-force IDT sensitivities each run chooses its own, and a step between two '
+                'species can pass for a sensitivity.')
         os.makedirs(self.paths['SA'], exist_ok=True)
 
         total_tasks = len(tasks)

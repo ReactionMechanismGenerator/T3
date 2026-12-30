@@ -235,3 +235,45 @@ def test_held_radical_changes_nothing_where_the_choice_does_not_turn(tmp_path, p
     assert len(held) == 8
     assert held == pytest.approx(by_themselves, abs=1e-9)
     assert [entry['species'] for entry in _report(adapter).get('idt_species', list())] == [species]
+
+
+@pytest.mark.parametrize('case, first', [((1800, 10, 0.579, 2.6277e-5), OH), ((1300, 10, 1.3, 5.5076e-3), 'NH2(8)')],
+                         ids=['1800_K', '1300_K'])
+def test_held_radical_is_that_of_the_longer_run_if_the_two_runs_differ(tmp_path, case, first):
+    """
+    The first run ends early, and the longer one has the highest peak in another species, with a time within 1 % of the
+    first one. That does not show that the first time is independent of the end: the time, the species and the end are
+    those of the longer run. T3 asks for a longer run in no mixture of this model by itself, so its limit of 0.5 is set
+    to 0.98 here.
+    """
+    T, P, _, end = case
+    with mock.patch.object(cantera_idt, 'PARTIAL_REACTION', 0.98):
+        adapter = _simulated_adapter(tmp_path, case, 4)
+    (detection,) = adapter.detections.values()
+    first_run, longer_run = detection.runs
+    assert longer_run['idt'] == pytest.approx(first_run['idt'], rel=0.01)
+    assert longer_run['idt'] != first_run['idt']
+    assert adapter.reactor_idt_dict[0][0][P][T] == longer_run['idt']
+    assert detection.watched in (NO, OH)
+    assert detection.watched != first
+    assert detection.max_idt == pytest.approx(10 * end)
+    assert detection.independent_of_end is True
+    coefficients = _coefficients(adapter, case)
+    assert len(coefficients) == 4
+    assert [entry['species'] for entry in _report(adapter)['idt_species']] == [detection.watched]
+
+
+@pytest.mark.parametrize('criterion, by_hand, lines', [('max_radical_dt', True, 1),
+                                                       ('max_radical_dt', False, 0),
+                                                       ('max_dOHdt', True, 0)])
+def test_held_radical_is_not_known_for_times_that_are_set_by_hand(tmp_path, criterion, by_hand, lines):
+    """T3's log then has one warning, for the criterion that chooses a species. The coefficients are made as before."""
+    adapter = _simulated_adapter(tmp_path, HOT, 2, idt_criterion=criterion)
+    if by_hand:
+        adapter.detections = dict()
+    adapter.logger = mock.MagicMock()
+    coefficients = _coefficients(adapter, HOT)
+    assert len(coefficients) == 2
+    warnings = [call.args[0] for call in adapter.logger.warning.call_args_list
+                if 'do not come from simulate()' in call.args[0]]
+    assert len(warnings) == lines
