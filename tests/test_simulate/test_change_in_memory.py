@@ -344,10 +344,10 @@ def test_change_in_memory_refuses_the_forms_that_it_does_not_know(tmp_path):
                                       "not perturbing it."}
     for task, warning in refused.items():
         adapter.logger = mock.MagicMock()
-        with _integrated_models() as found:
+        with mock.patch.object(CanteraIDT, 'detect_idt_for_all_reactors', return_value=(dict(), dict())) as rerun:
             result = _rerun(adapter, task)
+        assert rerun.call_count == 0
         assert (result.perturbed, result.idt, result.refusals) == (False, dict(), dict())
-        assert found == list()
         assert [call.args for call in adapter.logger.warning.call_args_list] == [(warning,)]
 
 
