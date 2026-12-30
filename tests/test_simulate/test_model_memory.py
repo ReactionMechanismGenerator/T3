@@ -74,7 +74,7 @@ def test_trace_is_that_of_a_plain_load():
     gas = ct.Solution(MODEL)
     join_thermo(gas)
     gas.TPX = T, P * 1e5, MIX
-    reactor = ct.IdealGasReactor(gas)
+    reactor = ct.IdealGasReactor(gas, clone=False)
     network = ct.ReactorNet([reactor])
     network.atol, network.rtol = adapter.atol, adapter.rtol
     expected = ct.SolutionArray(gas, extra='t')

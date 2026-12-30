@@ -1345,7 +1345,7 @@ def test_compute_idt_radical_resize_safe():
     numpy-2.x ``cannot resize`` SolutionArray error, and return a positive IDT."""
     model = ct.Solution('h2o2.yaml')
     model.TPX = 1100, 10 * 1e5, 'H2:2, O2:1, AR:4'
-    reactor = ct.IdealGasReactor(model)
+    reactor = ct.IdealGasReactor(model, clone=False)
     net = ct.ReactorNet([reactor])
     time_history = ct.SolutionArray(model, extra='t')
     t = 0.0

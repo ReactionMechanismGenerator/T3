@@ -2158,7 +2158,7 @@ def test_profile_reactor_without_sensitivities_goes_from_end_to_end(tmp_path):
     _set_inlet(gas, H2_MIX, 1000, 1)
     mass_flow_rate = gas.density * (0.80 / 5) * 1e-4
     _set_inlet(gas, H2_MIX, adapter.temperature_data[0][0], 1)
-    reactor = ct.IdealGasConstPressureReactor(gas, energy='off')
+    reactor = ct.IdealGasConstPressureReactor(gas, energy='off', clone=False)
     network = ct.ReactorNet([reactor])
     network.rtol, network.atol = adapter.rtol, adapter.atol
     times, mole_fractions = list(), list()

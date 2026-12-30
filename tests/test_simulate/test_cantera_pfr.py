@@ -705,9 +705,9 @@ def _solve_stirred_cell(model_path, inlet_TPX, outlet_P, volume, mass_flow_rate,
     inlet_gas.TPX = inlet_TPX
     cell_gas.TPX = inlet_TPX
     outlet_gas.TPX = inlet_TPX[0], outlet_P, inlet_TPX[2]
-    cell = ct.IdealGasReactor(cell_gas, energy='off', volume=volume)
-    mfc = ct.MassFlowController(ct.Reservoir(inlet_gas), cell, mdot=mass_flow_rate)
-    ct.PressureController(cell, ct.Reservoir(outlet_gas), primary=mfc, K=1e-12)
+    cell = ct.IdealGasReactor(cell_gas, energy='off', volume=volume, clone=False)
+    mfc = ct.MassFlowController(ct.Reservoir(inlet_gas, clone=False), cell, mdot=mass_flow_rate)
+    ct.PressureController(cell, ct.Reservoir(outlet_gas, clone=False), primary=mfc, K=1e-12)
     sim = ct.ReactorNet([cell])
     sim.atol, sim.rtol = atol, rtol
     sim.advance_to_steady_state()

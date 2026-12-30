@@ -54,10 +54,16 @@ def next_cantera(monkeypatch):
     return switch_on
 
 
-def test_shared_model_is_asked_for_at_each_place():
-    """Each reactor and reservoir that T3 makes is told not to copy the model. This also finds a place that is new."""
+@pytest.mark.parametrize('folder, at_least', [('t3', 26), ('tests', 6)])
+def test_shared_model_is_asked_for_at_each_place(folder, at_least):
+    """
+    Each reactor and reservoir that T3 and its tests make is told not to copy the model. This also finds a place that is
+    new. This file is left out, since it makes one by the default on purpose.
+    """
     places, silent = 0, list()
-    for path in glob.glob(os.path.join(t3_path, 't3', '**', '*.py'), recursive=True):
+    for path in glob.glob(os.path.join(t3_path, folder, '**', '*.py'), recursive=True):
+        if os.path.samefile(path, __file__):
+            continue
         with open(path) as f:
             calls = [node for node in ast.walk(ast.parse(f.read())) if isinstance(node, ast.Call)]
         for call in calls:
@@ -69,7 +75,7 @@ def test_shared_model_is_asked_for_at_each_place():
             if not (clone and isinstance(clone[0], ast.Constant) and clone[0].value is False):
                 silent.append(f'{os.path.relpath(path, t3_path)}:{call.lineno}')
     assert silent == list()
-    assert places >= 26
+    assert places >= at_least
 
 
 def test_shared_model_the_state_does_not_move_if_one_reactor_copies_the_model(monkeypatch, next_cantera):
