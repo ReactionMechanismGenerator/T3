@@ -7,8 +7,10 @@ import logging
 import os
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import yaml
+from matplotlib.axes import Axes
 
 import PES
 from t3.logger import Logger
@@ -168,6 +170,26 @@ def test_messages_on_the_mixture_of_each_equivalence_ratio(tmp_path):
     lines = [line for line in _read_log(tmp_path / 'project').splitlines() if line.startswith(MIXTURE)]
     assert lines == [f'{MIXTURE} at the equivalence ratio 0.5, in mole fractions: H2(1): 0.5, O2(2): 0.5',
                      f'{MIXTURE} at the equivalence ratio 1.0, in mole fractions: H2(1): 0.666667, O2(2): 0.333333']
+
+
+@pytest.mark.parametrize('criterion', ['max_dOHdt', 'max_dTdt'])
+def test_messages_in_the_figure_of_an_ignition(tmp_path, monkeypatch, criterion):
+    """The figure of a point has one mark, at the ignition time that T3 gives, on the line between two samples."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=1100, time=1, idt_criterion=criterion)
+    adapter = _make_adapter(t3, method='CanteraIDT')
+    marks, lines, plot = list(), list(), Axes.plot
+
+    def record(self, x, y, *args, **kwargs):
+        (marks if args == ('o',) else lines).append((x, y))
+        return plot(self, x, y, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, 'plot', record)
+    adapter.simulate()
+    ((time, value),), ((times, values),) = marks, lines
+    assert time == adapter.reactor_idt_dict[0][0][1][1100]
+    after = int(np.searchsorted(times, time))
+    assert times[after - 1] < time < times[after]
+    assert min(values[after - 1:after + 1]) < value < max(values[after - 1:after + 1])
 
 
 def test_messages_of_a_run_of_the_pes_executable(tmp_path, monkeypatch):

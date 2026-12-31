@@ -3081,7 +3081,7 @@ def detect_idt(time_history: ct.SolutionArray,
             fig, ax = plt.subplots()
             try:
                 ax.plot(times, T_data)
-                ax.plot(times[idt_index], T_data[idt_index], 'o')
+                ax.plot(idt, np.interp(idt, times, T_data), 'o')
                 ax.set_xlabel('Time (s)')
                 ax.set_ylabel('Temperature (K)')
                 ax.set_title(f'IDT = {idt:.2e} s (max dT/dt)')
@@ -3102,7 +3102,7 @@ def detect_idt(time_history: ct.SolutionArray,
         fig, ax = plt.subplots()
         try:
             ax.plot(times, concentration)
-            ax.plot(times[idt_index_dc_dt], concentration[idt_index_dc_dt], 'o')
+            ax.plot(idt, np.interp(idt, times, concentration), 'o')
             ax.set_xlabel('Time (s)')
             ax.set_ylabel(f'[{radical_label}]')
             ax.set_title(f'IDT = {idt:.2e} s')
