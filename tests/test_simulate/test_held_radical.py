@@ -237,14 +237,17 @@ def test_held_radical_changes_nothing_where_the_choice_does_not_turn(tmp_path, p
     assert [entry['species'] for entry in _report(adapter).get('idt_species', list())] == [species]
 
 
-@pytest.mark.parametrize('case, first', [((1800, 10, 0.579, 2.6277e-5), OH), ((1300, 10, 1.3, 5.5076e-3), 'NH2(8)')],
-                         ids=['1800_K', '1300_K'])
-def test_held_radical_is_that_of_the_longer_run_if_the_two_runs_differ(tmp_path, case, first):
+@pytest.mark.parametrize('case, apart', [((1800, 40, 1.1, 9.24e-6), 0.0047), ((1800, 10, 1.2, 2.905e-5), 0.0074)],
+                         ids=['40_bar', '10_bar'])
+def test_held_radical_is_that_of_the_longer_run_if_the_two_runs_differ(tmp_path, case, apart):
     """
     The first run ends early, and the longer one has the highest peak in another species, with a time within 1 % of the
     first one. That does not show that the first time is independent of the end: the time, the species and the end are
     those of the longer run. T3 asks for a longer run in no mixture of this model by itself, so its limit of 0.5 is set
     to 0.98 here.
+
+    The first run watches NO and the longer one OH, each with a peak at least 20 % higher than that of the next radical,
+    so no step of the solver can turn a choice. The time of OH is later than that of NO by the part ``apart``.
     """
     T, P, _, end = case
     with mock.patch.object(cantera_idt, 'PARTIAL_REACTION', 0.98):
@@ -253,9 +256,9 @@ def test_held_radical_is_that_of_the_longer_run_if_the_two_runs_differ(tmp_path,
     first_run, longer_run = detection.runs
     assert longer_run['idt'] == pytest.approx(first_run['idt'], rel=0.01)
     assert longer_run['idt'] != first_run['idt']
+    assert longer_run['idt'] / first_run['idt'] - 1 == pytest.approx(apart, abs=0.0005)
     assert adapter.reactor_idt_dict[0][0][P][T] == longer_run['idt']
-    assert detection.watched in (NO, OH)
-    assert detection.watched != first
+    assert detection.watched == OH
     assert detection.max_idt == pytest.approx(10 * end)
     assert detection.independent_of_end is True
     coefficients = _coefficients(adapter, case)
