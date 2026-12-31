@@ -709,7 +709,11 @@ class T3:
                 self.logger.error(str(e))
             except Exception as e:
                 stop_error = e
-                self.logger.error(f'T3 stops on an error. {type(e).__name__}: {e}\n{traceback.format_exc()}')
+                headline, trace = f'T3 stops on an error. {type(e).__name__}: {e}', traceback.format_exc()
+                if str(e) and self.logger.last_error.startswith(str(e)):  # It was logged where it was raised.
+                    headline = f'T3 stops on the error above, a {type(e).__name__}.'
+                    trace = trace.replace(str(e), '(see above)')
+                self.logger.error(f'{headline}\n{trace}')
 
             self.logger.log_species_summary(species_dict=self.species)
             self.logger.log_reactions_summary(reactions_dict=self.reactions)

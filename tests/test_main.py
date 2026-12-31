@@ -4428,7 +4428,8 @@ def test_without_sa_as_the_only_source_of_picks_t3_ends(minimal_project_director
     assert isinstance(run.error, SolverStalledError) and 'crawls after the ignition' in str(run.error)
     assert [network.atol_sensitivity for network in run.networks[2]] == [1e-6, 1e-4]
     assert list(run.sa_dict) == [1]
-    assert f'ERROR: T3 stops on an error. SolverStalledError: {run.error}' in run.log
+    assert 'ERROR: T3 stops on the error above, a SolverStalledError.' in run.log
+    assert run.log.count(str(run.error)) == 1
 
 
 @pytest.mark.parametrize('idt', [True, False], ids=['ignition too', 'only source'])

@@ -60,6 +60,7 @@ class Logger(object):
                                  ``None`` to avoid logging to file.
         t0 (datetime.datetime): Initial time when the project was spawned, stored as a datetime object.
         log_file (str): The path to the log file.
+        last_error (str): The text of the last error that was logged, empty if there was none.
     """
 
     def __init__(self,
@@ -74,6 +75,7 @@ class Logger(object):
         self.verbose = verbose
         self.t0 = t0
         self.log_file = os.path.join(self.project_directory, 't3.log')
+        self.last_error = ''
 
         if os.path.isfile(self.log_file):
             if not os.path.isdir(os.path.join(os.path.dirname(self.log_file), 'log_archive')):
@@ -103,6 +105,8 @@ class Logger(object):
             message = dict_to_str(message)
         elif not isinstance(message, str):
             message = str(message)
+        if level == 'error':
+            self.last_error = message
         message = prefix[level] + message + suffix[level] if level is not None else message
         if self.verbose is not None:
             if level == 'debug' and self.verbose <= 10 \

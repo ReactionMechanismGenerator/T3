@@ -13,6 +13,7 @@ import yaml
 import PES
 from t3.logger import Logger
 from t3.pdep import pes_loop
+from t3.utils.cantera_network import SolverStalledError
 from tests.test_main import _execute_with_sa, build_t3_for_loop
 
 PACKAGE = logging.getLogger('t3')
@@ -125,6 +126,20 @@ def test_messages_of_a_run_with_its_own_simulations(tmp_path, monkeypatch):
     assert run.error is None
     counts = {text: run.log.count(text) for text in ('SA completed: ', 'SA coefficients: ', 'Auto-selected IDT radical: ')}
     assert set(counts.values()) == {2}, counts
+
+
+def test_messages_of_an_error_that_was_logged_before_it_ended_t3(tmp_path, monkeypatch):
+    """
+    The simulation for the observables crawls in both tries, and nothing else could pick: its error is logged where it is
+    raised, and ends T3. The log has its text once, and then says that T3 stops on it, with the traceback.
+    """
+    run = _execute_with_sa(str(tmp_path), monkeypatch, bad_runs=2, idt=False)
+    assert isinstance(run.error, SolverStalledError)
+    assert run.log.count(str(run.error)) == 1
+    end = 'ERROR: T3 stops on the error above, a SolverStalledError.\nTraceback (most recent call last):\n'
+    assert run.log.count(end) == 1
+    assert run.log.index(str(run.error)) < run.log.index(end)
+    assert run.log.count('SolverStalledError: (see above)\n') == 1
 
 
 def test_messages_of_a_run_of_the_pes_executable(tmp_path, monkeypatch):
