@@ -15,6 +15,7 @@ import os
 import traceback
 from collections.abc import Callable
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
@@ -1288,7 +1289,10 @@ class CanteraIDT(SimulateAdapter):
         # per-species sizing, or a halved delta on retry).
         task_deltas: dict[tuple, float] = dict()
 
-        with self._sa_executor(max_workers) as executor:
+        # The future of each task that was submitted, in the first and in the second pass: (task, delta_h, delta_k).
+        future_to_task: dict[cf.Future, tuple] = dict()
+        retry_future_to_task: dict[cf.Future, tuple] = dict()
+        with self._sa_executor(max_workers) as executor, _cancel_on_error(future_to_task, retry_future_to_task):
             # Compute per-species adaptive delta_h if enabled
             adaptive_delta_h_map: dict[int, float] = dict()
             if self.adaptive_perturbation:
@@ -1320,7 +1324,6 @@ class CanteraIDT(SimulateAdapter):
                 except (OSError, EOFError, RuntimeError) as e:  # Of the pool only: a task's own is in its future.
                     raise self._pool_error(max_workers, e) from e
 
-            future_to_task = dict()
             for task in tasks:
                 kind, index = task
                 task_delta_h = adaptive_delta_h_map.get(index, delta_h) if kind == 'thermo' else delta_h
@@ -1345,7 +1348,6 @@ class CanteraIDT(SimulateAdapter):
                     to_retry.append((task, task_delta_h, task_delta_k))
 
             # Second pass: re-submit all failures at once, then harvest as they complete.
-            retry_future_to_task: dict = dict()
             for task, task_delta_h, task_delta_k in to_retry:
                 kind, _ = task
                 retry_delta_h = task_delta_h / 2 if kind == 'thermo' else task_delta_h
@@ -2405,6 +2407,24 @@ class _InProcessExecutor(cf.Executor):
         except Exception as e:
             future.set_exception(e)
         return future
+
+
+@contextmanager
+def _cancel_on_error(*submitted: dict[cf.Future, tuple]):
+    """
+    If anything leaves the block, also a ``SystemExit`` of a task or a Ctrl-C, cancel the tasks that no worker has yet,
+    and let it go on. A pool runs all its tasks before it closes, so without this T3 would stop only after the last one.
+
+    Args:
+        submitted (dict): Dictionaries with the futures of the tasks as keys. The block fills them.
+    """
+    try:
+        yield
+    except BaseException:
+        for futures in submitted:
+            for future in futures:
+                future.cancel()
+        raise
 
 
 def worker(task: tuple,
