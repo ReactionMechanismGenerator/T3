@@ -161,6 +161,7 @@ class CanteraPFR(CanteraBase):
         no results.
         """
         self.logger.info(f'Running a PFR chain-of-reactors simulation using {self.__class__.__name__}...')
+        self.report_mixture(self.initialconds)
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]

@@ -1415,7 +1415,8 @@ def test_ignition_time_has_a_tight_tolerance(tmp_path, networks, method, given, 
     adapter = _make_adapter(t3, method=method)
     adapter.simulate()
     assert [network.atol for network in networks] == [expected]
-    start, *others = _log_lines(t3, 'info', '')[-2 if given != expected else -1:]
+    lines = [line for line in _log_lines(t3, 'info', '') if not line.startswith('The mixture of this simulation')]
+    start, *others = lines[-2 if given != expected else -1:]
     assert start.startswith('Running a simulation') and method in start
     assert [f'atol = {expected:g}' in line and f'{given:g}' in line for line in others] == [True] * (given != expected)
     assert len(_log_lines(t3, 'info', 'atol')) == len(others)

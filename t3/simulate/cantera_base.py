@@ -489,6 +489,7 @@ class CanteraBase(SimulateAdapter):
         else:
             self.logger.info(f'Running a simulation using {self.__class__.__name__}...')
         self.report_atol()
+        self.report_mixture(self.initialconds)
 
         self.all_data, self.second_tries, self.sa_second_try = list(), dict(), None
         all_data, second_tries, sa_second_try = list(), dict(), None

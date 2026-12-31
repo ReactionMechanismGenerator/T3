@@ -13,11 +13,14 @@ import yaml
 import PES
 from t3.logger import Logger
 from t3.pdep import pes_loop
+from t3.simulate import cantera_pfr
 from t3.utils.cantera_network import SolverStalledError
 from tests.test_main import _execute_with_sa, build_t3_for_loop
+from tests.test_simulate.test_sensitivity_accuracy import H2_IGNITION_MIX, H2_MIX, H2_MODEL, _make_adapter, _make_t3
 
 PACKAGE = logging.getLogger('t3')
 MODULE = logging.getLogger('t3.simulate.cantera_idt')  # Any module of T3 that writes by Python's logging.
+MIXTURE = 'The mixture of this simulation'
 
 
 def _make_logger(folder, verbose=20) -> Logger:
@@ -140,6 +143,31 @@ def test_messages_of_an_error_that_was_logged_before_it_ended_t3(tmp_path, monke
     assert run.log.count(end) == 1
     assert run.log.index(str(run.error)) < run.log.index(end)
     assert run.log.count('SolverStalledError: (see above)\n') == 1
+
+
+@pytest.mark.parametrize('method, pfr', [('CanteraConstantUV', 'lagrangian'), ('CanteraConstantTP', 'lagrangian'),
+                                         ('CanteraPFR', 'lagrangian'), ('CanteraPFR', 'chain'),
+                                         ('CanteraJSR', 'lagrangian'), ('CanteraIDT', 'lagrangian')])
+def test_messages_on_the_mixture_of_a_simulation(tmp_path, monkeypatch, method, pfr):
+    """One line gives the mixture in mole fractions, by the names of the model, also if the input has other amounts."""
+    monkeypatch.setattr(cantera_pfr, 'METHOD', pfr)
+    mix = H2_IGNITION_MIX if method == 'CanteraIDT' else H2_MIX
+    t3 = _make_t3(tmp_path, H2_MODEL, {label: 3 * amount for label, amount in mix.items()}, T=1200, time=0.01)
+    _make_adapter(t3, method=method).simulate()
+    lines = [line for line in _read_log(tmp_path / 'project').splitlines() if line.startswith(MIXTURE)]
+    assert lines == [f'{MIXTURE}, in mole fractions: H2(1): 0.67, O2(2): 0.33']
+
+
+def test_messages_on_the_mixture_of_each_equivalence_ratio(tmp_path):
+    """An ignition run with two equivalence ratios has a line for each."""
+    t3 = _make_t3(tmp_path, H2_MODEL, H2_IGNITION_MIX, T=1200, time=0.01)
+    fuel, oxidizer = t3.rmg['species']
+    fuel.update({'role': 'fuel', 'equivalence_ratios': [0.5, 1.0], 'smiles': '[H][H]'})
+    oxidizer.update({'role': 'oxidizer', 'smiles': '[O][O]'})
+    _make_adapter(t3, method='CanteraIDT').simulate()
+    lines = [line for line in _read_log(tmp_path / 'project').splitlines() if line.startswith(MIXTURE)]
+    assert lines == [f'{MIXTURE} at the equivalence ratio 0.5, in mole fractions: H2(1): 0.5, O2(2): 0.5',
+                     f'{MIXTURE} at the equivalence ratio 1.0, in mole fractions: H2(1): 0.666667, O2(2): 0.333333']
 
 
 def test_messages_of_a_run_of_the_pes_executable(tmp_path, monkeypatch):

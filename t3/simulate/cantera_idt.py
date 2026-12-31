@@ -341,6 +341,12 @@ class CanteraIDT(SimulateAdapter):
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
         self.report_atol()
+        equivalence_ratios, mixtures = self.get_concentration_combinations()
+        if equivalence_ratios is None:
+            self.report_mixture(self._given_mixture())
+        else:
+            for equivalence_ratio, mixture in zip(equivalence_ratios, mixtures):
+                self.report_mixture(mixture, of=f' at the equivalence ratio {equivalence_ratio}')
         detections: dict[tuple, Detection] = dict()
         selection = dict() if any(top is not None for top in self.idt_sa_top_rop.values()) else None
         self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
@@ -578,6 +584,11 @@ class CanteraIDT(SimulateAdapter):
             reactor_idt_dict[r] = idt_dict
         return reactor_idt_dict, detections
 
+    def _given_mixture(self) -> dict:
+        """The amounts of the input, keyed by the Cantera species names."""
+        return {self._get_mixture_species_label(spc['label']): spc['concentration']
+                for spc in self.rmg['species'] if spc['concentration']}
+
     def _build_combinations(self,
                             r: int,
                             T_list: list[float],
@@ -595,8 +606,7 @@ class CanteraIDT(SimulateAdapter):
         that of the input amounts, keyed by the Cantera species names.
         """
         if equivalence_ratios is None or concentration_combinations is None:
-            x = {self._get_mixture_species_label(spc['label']): spc['concentration']
-                 for spc in self.rmg['species'] if spc['concentration']}
+            x = self._given_mixture()
             return [(r, T, P, x, None, infile, save_fig, energy, max_idt)
                     for T in T_list for P in P_list]
 
