@@ -849,6 +849,78 @@ def test_generate_reactors_keeps_supported_ranges(species, reactors, options, ex
     assert _expand_ranges(species, reactors, options) == expected
 
 
+ONE_POINT = [{'type': GAS, 'T': 1000, 'P': 1}]
+O2_RANGE = ('O2', (0.01, 0.03))
+PAIRS = {'together': [(0.1, 0.01), (0.2, 0.02), (0.3, 0.03)],
+         'reverse': [(0.1, 0.03), (0.2, 0.02), (0.3, 0.01)],
+         'combinations': [(x, y) for x in (0.1, 0.2, 0.3) for y in (0.01, 0.02, 0.03)]}
+MODES = {'together': None, 'reverse': {'modify_concentration_ranges_in_reverse': True},
+         'combinations': {'modify_concentration_ranges_together': False}}
+
+
+@pytest.mark.parametrize('reactor', [{'type': GAS, 'T': 1000, 'P': 1}, {'type': LIQUID, 'T': 300, 'V': 1}],
+                         ids=['gas', 'liquid'])
+def test_a_range_of_amounts_alone_is_split(reactor):
+    """At one temperature and one pressure or volume, each amount of a range should be a condition of its own."""
+    result = _expand_ranges([O2, FUEL, N2], [reactor])
+    assert result == _expected(*[(reactor['T'], reactor.get('P'), reactor.get('V'), {'O2': 0.2, 'fuel': x, 'N2': 0.4})
+                                 for x in (0.1, 0.2, 0.3)])
+
+
+@pytest.mark.parametrize('order', [(0, 1, 2), (2, 0, 1), (1, 2, 0)], ids=['ranged first', 'ranged last', 'ranged apart'])
+@pytest.mark.parametrize('mode', MODES)
+def test_two_ranges_of_amounts(mode, order):
+    """Two ranged species should be combined as the options say, wherever they stand in the input."""
+    species = [(FUEL, O2_RANGE, N2)[i] for i in order]
+    result = _expand_ranges(species, ONE_POINT, MODES[mode])
+    assert result == _expected(*[(1000, 1, None, {'fuel': x, 'O2': y, 'N2': 0.4}) for x, y in PAIRS[mode]])
+
+
+def test_a_non_reactive_species_with_a_range_is_listed_once():
+    """A species that does not react should have one amount in each condition."""
+    adapter = _make_adapter(observable_list=[])
+    adapter.rmg['species'] = [RMGSpecies(label='O2', concentration=0.2).model_dump(),
+                              RMGSpecies(label='Ar', concentration=(0.1, 0.3), reactive=False).model_dump()]
+    adapter.t3['options'] = T3Options().model_dump()
+    lists = adapter.get_species_concentration_lists_from_ranged_params()
+    assert [sorted(spc['label'] for spc in one) for one in lists] == [['Ar', 'O2']] * 3
+    amounts = [{spc['label']: spc['concentration'] for spc in one} for one in lists]
+    assert amounts == [{'Ar': pytest.approx(x), 'O2': 0.2} for x in (0.1, 0.2, 0.3)]
+
+
+@pytest.mark.parametrize('fuel, conditions', [(0.2, 1), ((0.1, 0.3), 3)], ids=['no range', 'range'])
+def test_which_species_without_an_amount_are_written(fuel, conditions):
+    """RMG should get a species that does not react also at an amount of 0, but no other species without an amount."""
+    adapter = _make_adapter(observable_list=[])
+    adapter.rmg['species'] = [RMGSpecies(label='Ar', concentration=0, reactive=False).model_dump(),
+                              RMGSpecies(label='OH', concentration=0).model_dump(),
+                              RMGSpecies(label='fuel', concentration=fuel).model_dump()]
+    adapter.t3['options'] = T3Options().model_dump()
+    lists = adapter.get_species_concentration_lists_from_ranged_params()
+    assert [sorted(spc['label'] for spc in one) for one in lists] == [['Ar', 'fuel']] * conditions
+
+
+@pytest.mark.parametrize('one_point, conditions', [(False, 12), (True, 2)], ids=['as it is', 'one T and one P'])
+def test_ranged_conditions_example_writes_no_range(tmp_path, one_point, conditions):
+    """The example on ranges should give an RMG input file with one reactor per condition and no range in it."""
+    input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'ranged_conditions', 'input.yml'))
+    if one_point:
+        input_dict['rmg']['reactors'][0].update(T=1000, P=1)
+    schema = InputBase(**input_dict).model_dump()
+    sa_input_path = tmp_path / 'SA' / 'input.py'
+    RMGConstantTP(t3=schema['t3'],
+                  rmg=schema['rmg'],
+                  paths={'SA': str(tmp_path / 'SA'), 'SA input': str(sa_input_path)},
+                  logger=mock.Mock(),
+                  observable_list=['OH'],
+                  )
+    content = sa_input_path.read_text()
+    assert content.count('simpleReactor(') == conditions
+    assert len(re.findall(r"'H2': [0-9.]+,", content)) == conditions
+    assert len(re.findall(r"temperature=\([0-9.]+, 'K'\)", content)) == conditions
+    assert len(re.findall(r"pressure=\([0-9.]+, 'bar'\)", content)) == conditions
+
+
 def test_liquid_phase_example_writes_one_reactor_per_temperature(tmp_path):
     """The liquid phase example (a T range, no V) should give an RMG input file with three liquid reactors."""
     input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'liquid_phase', 'input.yml'))

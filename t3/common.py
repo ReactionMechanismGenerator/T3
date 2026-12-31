@@ -4,6 +4,7 @@ t3 common module
 
 import re
 import datetime
+import itertools
 import os
 import string
 
@@ -288,6 +289,33 @@ def get_values_within_range(value_range: int | float | list | tuple,
     if num <= 2:
         return [min_val + (i + 1) * interval for i in range(num)]
     return [min_val + i * interval for i in range(num)]
+
+
+def expand_amounts(species: list[dict],
+                   options: dict,
+                   ) -> list[dict]:
+    """
+    Turn the amounts of the input species, some of which may be ranges, into the mixtures to simulate.
+
+    Args:
+        species (list[dict]): The input species, each with a ``label`` and a ``concentration``.
+        options (dict): The ``t3.options`` block, which says how many amounts a range has and how ranges are combined.
+
+    Returns:
+        list[dict]: One dictionary per mixture. Keys are the labels of all species in the order of the input,
+                    values are their amounts. Without a range there is one mixture.
+    """
+    amounts = {spc['label']: spc['concentration'] for spc in species}
+    ranges = {label: get_values_within_range(amount, num=options['num_sa_per_concentration_range'])
+              for label, amount in amounts.items() if isinstance(amount, (list, tuple))}
+    if len(ranges) == 2 and options['modify_concentration_ranges_in_reverse']:
+        first, second = ranges.values()
+        combinations = zip(first, second[::-1])
+    elif ranges and options['modify_concentration_ranges_together']:
+        combinations = zip(*ranges.values())
+    else:
+        combinations = itertools.product(*ranges.values())
+    return [{**amounts, **dict(zip(ranges, combination))} for combination in combinations]
 
 
 def get_interval(value_range: list | tuple,

@@ -4,7 +4,6 @@ Used to run mechanism analysis with RMG via subprocess execution.
 """
 
 import datetime
-import itertools
 import logging
 import os
 import numpy as np
@@ -12,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from arc.common import read_yaml_file
 
-from t3.common import SA_ATOL_RMG, get_values_within_range, time_lapse
+from t3.common import SA_ATOL_RMG, expand_amounts, get_values_within_range, time_lapse
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import register_simulate_adapter
 from t3.runners.rmg_runner import run_rmg_sa_incore
@@ -184,7 +183,7 @@ class RMGConstantTP(SimulateAdapter):
         """
         Turn all RMG ranged reactors into individual reactors.
         """
-        ranged_species = any(isinstance(spc['concentration'], list) for spc in self.rmg['species'])
+        ranged_species = any(isinstance(spc['concentration'], (list, tuple)) for spc in self.rmg['species'])
         ranged_t = any(isinstance(reactor['T'], list) for reactor in self.rmg['reactors'])
         ranged_p = any('P' in reactor.keys() and isinstance(reactor['P'], list) for reactor in self.rmg['reactors'])
         ranged_v = any('V' in reactor.keys() and isinstance(reactor['V'], list) for reactor in self.rmg['reactors'])
@@ -222,65 +221,16 @@ class RMGConstantTP(SimulateAdapter):
         """
         Get a list of species concentrations with specific values from a range of concentrations.
         """
-        species_lists = list()
-        spc_indices_w_ranges = [i for i, spc in enumerate(self.rmg['species'])
-                                if isinstance(spc['concentration'], (list, tuple))]
-        species_list = [{'label': spc['label'], 'concentration': spc['concentration']} for spc in self.rmg['species']
-                        if (isinstance(spc['concentration'], (float, int)) and spc['concentration'] > 0)
-                        or spc['balance'] or not spc['reactive']]
-        species_vals = [get_values_within_range(
-            value_range=self.rmg['species'][species_index]['concentration'],
-            num=self.t3['options']['num_sa_per_concentration_range'])
-                        for species_index in spc_indices_w_ranges]
-
-        # 1. No ranged concentrations
-        if len(spc_indices_w_ranges) == 0:
-            return [[{'label': spc['label'], 'concentration': spc['concentration']} for spc in self.rmg['species']
-                     if spc['concentration'] > 0 or spc['balance'] or not spc['reactive']]]
-
-        # 2. Only two ranged concentrations and modify_concentration_ranges_in_reverse is True
-        if len(spc_indices_w_ranges) == 2 and self.t3['options']['modify_concentration_ranges_in_reverse']:
-            spc_0_vals = get_values_within_range(
-                value_range=self.rmg['species'][spc_indices_w_ranges[0]]['concentration'],
-                num=self.t3['options']['num_sa_per_concentration_range'])
-            spc_1_vals = get_values_within_range(
-                value_range=self.rmg['species'][spc_indices_w_ranges[1]]['concentration'],
-                num=self.t3['options']['num_sa_per_concentration_range'])
-            for val_0, val_1 in zip(spc_0_vals, spc_1_vals[::-1]):
-                new_species_list = list(species_list)
-                new_species_list.append({'label': self.rmg['species'][spc_indices_w_ranges[0]]['label'],
-                                         'concentration': val_0})
-                new_species_list.append({'label': self.rmg['species'][spc_indices_w_ranges[1]]['label'],
-                                         'concentration': val_1})
-                species_lists.append(new_species_list)
-
-        # 3. No combinations, modify_concentration_ranges_together is True
-        elif self.t3['options']['modify_concentration_ranges_together']:
-            for point_number in range(self.t3['options']['num_sa_per_concentration_range']):
-                new_species_list = list(species_list)
-                for i, spc_index in enumerate(spc_indices_w_ranges):
-                    new_species_list.append({'label': self.rmg['species'][spc_index]['label'],
-                                             'concentration': species_vals[i][point_number]})
-                species_lists.append(new_species_list)
-
-        # 4. Combinations (products)
-        else:
-            for vals in itertools.product(*species_vals):
-                new_species_list = list(species_list)
-                for i, val in enumerate(vals):
-                    new_species_list.append({'label': self.rmg['species'][spc_indices_w_ranges[i]]['label'],
-                                             'concentration': val})
-                species_lists.append(new_species_list)
-
+        species_lists = [[{'label': spc['label'], 'concentration': mixture[spc['label']]} for spc in self.rmg['species']
+                          if mixture[spc['label']] > 0 or spc['balance'] or not spc['reactive']]
+                         for mixture in expand_amounts(self.rmg['species'], self.t3['options'])]
         for species_list in species_lists:
-            total = sum(s['concentration'] for s in species_list
-                        if isinstance(s['concentration'], (int, float)))
+            total = sum(s['concentration'] for s in species_list)
             if total > 1.0 or total <= 0:
                 logging.getLogger(__name__).warning(
                     f'Species concentrations sum to {total:.4f}, expected (0, 1]. '
                     f'Cantera will normalize mole fractions.')
-            species_list.sort(key=lambda spc: spc['concentration'][0] if isinstance(spc['concentration'], (tuple, list))
-            else spc['concentration'], reverse=True)
+            species_list.sort(key=lambda spc: spc['concentration'], reverse=True)
         return species_lists
 
 
