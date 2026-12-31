@@ -3439,16 +3439,21 @@ def _execute(t3: T3, monkeypatch) -> tuple[Exception | None, str]:
         return error, f.read()
 
 
-def _assert_logged_before_the_footer(error: Exception, log: str) -> None:
+def _assert_logged_before_the_footer(error: Exception, log: str, before: tuple[str, ...] = ()) -> None:
     """
     Check that an error is one ERROR line of the log, followed by the footer that ends every T3 run.
 
     Args:
         error (Exception): The error that left ``execute()``.
         log (str): The text of ``t3.log``.
+        before (tuple[str, ...], optional): The texts of all other errors of the log. Each is there once, before this one.
     """
     assert '\n' not in str(error)
-    assert log.count(f'\nERROR: {error}\n') == log.count('ERROR') == 1
+    assert log.count(f'\nERROR: {error}\n') == 1
+    assert log.count('ERROR') == 1 + len(before)
+    for text in before:
+        assert log.count(f'\nERROR: {text}\n') == 1
+        assert log.index(text) < log.index(str(error))
     assert log.index(str(error)) < log.index('T3 execution terminated on')
 
 
@@ -3468,7 +3473,7 @@ def test_t3_timeout_of_rmg_without_a_model_ends_t3(minimal_project_directory, tm
     assert error.rmg_folder == t3.paths['RMG']
     assert error.model_path == t3.paths['cantera annotated']
     assert t3.rmg_exceptions_counter == 0
-    _assert_logged_before_the_footer(error, log)
+    _assert_logged_before_the_footer(error, log, before=('RMG incore timed out after 2s',))
     assert re.search(r'stopped by T3 after \d+ s and wrote no model file \(chem_annotated.yaml\)', str(error))
     assert 'core size at the last save of RMG: 12 species and 34 reactions' in str(error)
     assert t3.paths['RMG'] in str(error)

@@ -2,6 +2,7 @@
 
 import os
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -94,6 +95,9 @@ class _RecordingLogger(object):
 
     def log_footer(self):
         pass
+
+    def module_messages(self):
+        return nullcontext()
 
 
 class TestVerbosity(object):

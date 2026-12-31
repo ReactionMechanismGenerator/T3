@@ -1054,7 +1054,7 @@ class CanteraIDT(SimulateAdapter):
                 best_peak = peak
                 best_label = label
         if best_label is not None:
-            py_logger.info(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
+            py_logger.debug(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
         return best_label
 
     def _radical_candidates(self) -> list[str]:

@@ -700,7 +700,8 @@ class T3:
         stop_error = None
         try:
             try:
-                self._execute_iterations()
+                with self.logger.module_messages():
+                    self._execute_iterations()
             except T3WalltimeExceeded:
                 self.logger.log_max_time_reached(max_time=self.t3['options']['max_T3_walltime'])
             except RMGStoppedWithoutModelError as e:

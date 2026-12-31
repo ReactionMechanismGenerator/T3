@@ -1,0 +1,145 @@
+"""
+Tests that t3.log has what T3 tells the user of a run, once: also what the modules of T3 write by Python's logging.
+"""
+
+import datetime
+import logging
+import os
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+import PES
+from t3.logger import Logger
+from t3.pdep import pes_loop
+from tests.test_main import _execute_with_sa, build_t3_for_loop
+
+PACKAGE = logging.getLogger('t3')
+MODULE = logging.getLogger('t3.simulate.cantera_idt')  # Any module of T3 that writes by Python's logging.
+
+
+def _make_logger(folder, verbose=20) -> Logger:
+    """A T3 logger that writes ``t3.log`` in ``folder``."""
+    return Logger(project='test', project_directory=str(folder), verbose=verbose, t0=datetime.datetime.now())
+
+
+def _read_log(folder) -> str:
+    """The text of ``t3.log`` in ``folder``."""
+    with open(os.path.join(folder, 't3.log')) as f:
+        return f.read()
+
+
+@pytest.mark.parametrize('level, form', [('error', '\n\n\nERROR: a text\n\n\n'),
+                                         ('warning', '\nWARNING: a text\n\n'),
+                                         ('info', '\na text\n')])
+def test_messages_of_a_module_are_logged_once_at_their_level(tmp_path, level, form):
+    """A message is in the log once, in the form of its level. A debug line is not, as T3 logs none by default."""
+    logger = _make_logger(tmp_path)
+    with logger.module_messages():
+        getattr(MODULE, level)('a %s', 'text')
+        MODULE.debug('a debug line')
+    log = _read_log(tmp_path)
+    assert log.count('a text') == 1
+    assert form in log
+    assert ('ERROR: ' in log, 'WARNING: ' in log) == (level == 'error', level == 'warning')
+    assert 'a debug line' not in log
+
+
+@pytest.mark.parametrize('name', ['arc', 'cantera', 'rmgpy', 'matplotlib', 't3_of_another', None])
+def test_messages_of_another_package_stay_out(tmp_path, name):
+    """An error of another package, or of the root logger, is not in the log; a warning of T3 beside it is."""
+    logger = _make_logger(tmp_path)
+    with logger.module_messages():
+        logging.getLogger(name).error('of another package')
+        MODULE.warning('of T3')
+    log = _read_log(tmp_path)
+    assert 'of another package' not in log
+    assert log.count('WARNING: of T3') == 1
+
+
+@pytest.mark.parametrize('ending', [None, ValueError('it ends'), KeyboardInterrupt()],
+                         ids=['normal', 'error', 'ctrl-c'])
+def test_messages_end_with_the_run(tmp_path, monkeypatch, ending):
+    """Of two runs in one process each log has its own warning alone, and T3 leaves nothing behind, however it ends."""
+    before = (list(PACKAGE.handlers), PACKAGE.level)
+    after = list()
+    for run in ('first', 'second'):
+        t3, _ = build_t3_for_loop(str(tmp_path / run))
+
+        def iterations(text=f'a warning of the {run} run'):
+            MODULE.warning(text)
+            if ending is not None:
+                raise ending
+
+        monkeypatch.setattr(t3, '_execute_iterations', iterations)
+        if ending is None:
+            t3.execute()
+        else:
+            with pytest.raises(type(ending)):
+                t3.execute()
+        after.append((list(PACKAGE.handlers), PACKAGE.level))
+        MODULE.warning('after the run')
+    assert after == [before, before]
+    for run, other in (('first', 'second'), ('second', 'first')):
+        log = _read_log(tmp_path / run)
+        assert log.count(f'WARNING: a warning of the {run} run') == 1
+        assert f'of the {other} run' not in log
+        assert 'after the run' not in log
+
+
+def test_messages_are_not_taken_in_if_t3_logs_nothing(tmp_path):
+    """With a ``verbose`` of ``None`` the logger of the package stays as it is."""
+    before = (list(PACKAGE.handlers), PACKAGE.level)
+    logger = _make_logger(tmp_path, verbose=None)
+    with logger.module_messages():
+        within = (list(PACKAGE.handlers), PACKAGE.level)
+    assert within == before
+
+
+def test_messages_of_the_pes_loop_are_logged_once(tmp_path):
+    """The PES loop has T3's logger and one of its own, and writes each message to one of them."""
+    logger = _make_logger(tmp_path)
+    with logger.module_messages():
+        pes_loop._warn('PES loop: a warning', logger)
+        diagram = pes_loop._draw_round_diagram(str(tmp_path / 'none.py'), str(tmp_path / 'none.png'), logger)
+    assert diagram is None
+    log = _read_log(tmp_path)
+    assert log.count('WARNING: PES loop: a warning') == log.count('PES loop: a warning') == 1
+    assert log.count('WARNING: PES loop: could not draw the diagram') == log.count('could not draw the diagram') == 1
+
+
+def test_messages_of_the_pes_loop_without_a_t3_logger(caplog):
+    """Without T3's logger, the PES loop writes to its own one."""
+    pes_loop._warn('PES loop: a warning', None)
+    assert [(record.name, record.getMessage()) for record in caplog.records] \
+        == [('t3.pdep.pes_loop', 'PES loop: a warning')]
+
+
+def test_messages_of_a_run_with_its_own_simulations(tmp_path, monkeypatch):
+    """
+    Two iterations of T3 with brute-force sensitivities: one line of each kind per iteration, and none for a rerun. The
+    T3 of this test logs debug lines too, so the line on the chosen radical is there.
+    """
+    run = _execute_with_sa(str(tmp_path), monkeypatch, bad_runs=0, idt_criterion='max_radical_dt')
+    assert run.error is None
+    counts = {text: run.log.count(text) for text in ('SA completed: ', 'SA coefficients: ', 'Auto-selected IDT radical: ')}
+    assert set(counts.values()) == {2}, counts
+
+
+def test_messages_of_a_run_of_the_pes_executable(tmp_path, monkeypatch):
+    """``PES.py`` runs its loop so that a warning of a module is in the log."""
+    (tmp_path / 'n.py').write_text('# a stand-in network file\n')
+    (tmp_path / 'input.yml').write_text(yaml.dump({'pes': {'network': 'n.py', 'source': ['HOCHO'],
+                                                           'bath_gas': {'N2': 1.0}}}))
+
+    def loop(*args, **kwargs):
+        logging.getLogger('t3.pdep.pes_qm').warning('of the loop')
+        return SimpleNamespace(status=pes_loop.PES_LOOP_CONVERGED, reason='', rounds=(), not_computed=(),
+                               final_network_path=None, final_diagram_path=None)
+
+    monkeypatch.setattr(PES, 'run_pes_loop', loop)
+    monkeypatch.setattr('sys.argv', ['PES.py', str(tmp_path / 'input.yml')])
+    PES.main()
+    log = _read_log(tmp_path)
+    assert log.count('WARNING: of the loop') == log.count('of the loop') == 1
