@@ -49,6 +49,16 @@ def reconcile_initial_conditions(reactor, species_map: dict[str, Any]) -> None:
             {species_map.get(spc.label, spc): val for spc, val in getattr(reactor, attribute).items()})
 
 
+def reconcile_termination(reactor, species_map: dict[str, Any]) -> None:
+    """
+    Replace the species of each conversion limit of a reactor with the species of the Chemkin model.
+    The other limits, a time or a rate ratio, name no species.
+    """
+    for term in reactor.termination:
+        if hasattr(term, 'species'):
+            term.species = species_map.get(term.species.label, term.species)
+
+
 def process_sa_csvs(output_dir: str) -> dict[str, list[dict[str, Any]]]:
     """
     Parse output CSVs to YAML dict.
@@ -174,6 +184,7 @@ def main():
         # 4. Initialize & Update Reactors
         for reactor in rmg.reaction_systems:
             reconcile_initial_conditions(reactor, species_map)
+            reconcile_termination(reactor, species_map)
 
             # Force Sensitivity from CLI if provided
             if sensitive_species:

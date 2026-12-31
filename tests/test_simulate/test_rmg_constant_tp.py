@@ -6,10 +6,9 @@ Comprehensive tests for the RMGConstantTP simulate adapter and the
 standalone RMG SA CSV parser.
 
 The RMG subprocess (run_rmg_sa_incore) requires the rmg_env conda
-environment.  Tests that exercise the full subprocess pipeline are
-marked with ``@pytest.mark.rmg_env`` and skipped when rmg_env is not
-available.  All other tests use synthetic CSV/YAML fixtures and mocked
-subprocesses.
+environment.  The tests named ``test_real_rmg_...`` run it, and fail
+where there is no rmg_env.  All other tests use synthetic CSV/YAML
+fixtures and mocked subprocesses.
 """
 
 import csv
@@ -245,7 +244,8 @@ def test_script_main_prepares_reactor(tmp_path, attribute):
     """The script should get through with a gas and with a liquid reactor, and keep the kind of its amounts."""
     script = _load_sa_script()
     input_species, unknown_species, model_species = _StandInSpecies('OH'), _StandInSpecies('X'), _StandInSpecies('OH')
-    reactor = SimpleNamespace(sensitive_species=[], initialize_model=mock.Mock(),
+    conversion, time = SimpleNamespace(species=input_species, conversion=0.9), SimpleNamespace(time=1.0)
+    reactor = SimpleNamespace(sensitive_species=[], initialize_model=mock.Mock(), termination=[conversion, time],
                               **{attribute: {input_species: 0.2, unknown_species: 0.8}})
     script.parse_arguments = lambda: SimpleNamespace(input=str(tmp_path / 'input.py'), chemkin='', dictionary='',
                                                      output=str(tmp_path / 'out.yml'), observables=[], threshold=0.1)
@@ -257,6 +257,63 @@ def test_script_main_prepares_reactor(tmp_path, attribute):
     reactor.initialize_model.assert_called_once()
     assert getattr(reactor, attribute) == {model_species: 0.2, unknown_species: 0.8}
     assert [name for name in INITIAL_ATTRIBUTES if hasattr(reactor, name)] == [attribute]
+    assert conversion.species is model_species
+
+
+def test_reconcile_termination():
+    """A conversion limit should get the species of the model, and the other limits should stay as they are."""
+    input_species, unknown_species, model_species = _StandInSpecies('OH'), _StandInSpecies('X'), _StandInSpecies('OH')
+    known = SimpleNamespace(species=input_species, conversion=0.9)
+    unknown = SimpleNamespace(species=unknown_species, conversion=0.5)
+    time, ratio = SimpleNamespace(time=1.0), SimpleNamespace(ratio=0.1)
+    reactor = SimpleNamespace(termination=[known, time, unknown, ratio])
+    _load_sa_script().reconcile_termination(reactor, {'OH': model_species})
+    assert reactor.termination == [known, time, unknown, ratio]
+    assert (known.species, known.conversion) == (model_species, 0.9)
+    assert (unknown.species, unknown.conversion) == (unknown_species, 0.5)
+    assert vars(time) == {'time': 1.0} and vars(ratio) == {'ratio': 0.1}
+
+
+# ===========================================================================
+# RMG itself runs the script. These tests need the rmg_env.
+# ===========================================================================
+
+def _sides(equation):
+    """The species of each side of a reaction, for a Chemkin line or for the header that RMG writes."""
+    return {tuple(sorted(side.replace('(+M)', '').replace('+M', '').split('+')))
+            for side in re.split('<=>|=>|=', equation)}
+
+
+@pytest.mark.parametrize('limit', [{'H2': 0.9}, None], ids=['conversion limit', 'time only'])
+def test_real_rmg_gives_the_number_of_each_reaction(tmp_path, limit):
+    """
+    RMG itself should run the minimal example, with and without a conversion limit, and each coefficient should reach
+    T3 under the place of its reaction in the Chemkin file. RMG prints the equation of the reaction beside the number.
+    """
+    shutil.copytree(os.path.join(TEST_DIR, 'iteration_0', 'RMG'), tmp_path / 'iteration_0' / 'RMG')
+    t3 = run_minimal(project_directory=str(tmp_path))
+    t3.set_paths()
+    t3.rmg['reactors'][0].update(termination_conversion=limit, termination_time=(1e-3, 's'))
+    adapter = RMGConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger, observable_list=['OH'])
+    adapter.simulate()
+    coefficients = adapter.get_sa_coefficients()
+    assert coefficients is not None, 'RMG gave no sensitivities'
+    (by_number,) = coefficients['kinetics']
+
+    with open(t3.paths['chem annotated']) as f:
+        equations = [line.split()[0] for line in f if '=' in line and not line.startswith('!')]
+    (sa_file,) = (tmp_path / 'iteration_0' / 'SA' / 'solver').glob('sensitivity_1_SPC_*.csv')
+    with open(sa_file, newline='') as f:
+        rows = list(csv.reader(f))
+    checked = 0
+    for column, header in enumerate(rows[0]):
+        match = re.fullmatch(r'dln\[OH\(\d+\)\]/dln\[k(\d+)\]: ?(.+)', header)
+        if match:
+            values = [float(row[column]) for row in rows[1:]]
+            (number,) = [n for n, given in by_number['OH'].items() if np.allclose(given, values, rtol=1e-9, atol=0)]
+            assert _sides(equations[number - 1]) == _sides(match.group(2))
+            checked += 1
+    assert checked == len(by_number['OH']) > 5
 
 
 # ===========================================================================
