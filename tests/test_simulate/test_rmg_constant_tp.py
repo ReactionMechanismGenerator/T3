@@ -246,6 +246,7 @@ def test_script_main_prepares_reactor(tmp_path, attribute):
     input_species, unknown_species, model_species = _StandInSpecies('OH'), _StandInSpecies('X'), _StandInSpecies('OH')
     conversion, time = SimpleNamespace(species=input_species, conversion=0.9), SimpleNamespace(time=1.0)
     reactor = SimpleNamespace(sensitive_species=[], initialize_model=mock.Mock(), termination=[conversion, time],
+                              const_spc_names=['OH'], get_const_spc_indices=mock.Mock(),
                               **{attribute: {input_species: 0.2, unknown_species: 0.8}})
     script.parse_arguments = lambda: SimpleNamespace(input=str(tmp_path / 'input.py'), chemkin='', dictionary='',
                                                      output=str(tmp_path / 'out.yml'), observables=[], threshold=0.1)
@@ -258,6 +259,7 @@ def test_script_main_prepares_reactor(tmp_path, attribute):
     assert getattr(reactor, attribute) == {model_species: 0.2, unknown_species: 0.8}
     assert [name for name in INITIAL_ATTRIBUTES if hasattr(reactor, name)] == [attribute]
     assert conversion.species is model_species
+    reactor.get_const_spc_indices.assert_called_once_with([model_species])
 
 
 def test_reconcile_termination():
@@ -314,6 +316,25 @@ def test_real_rmg_gives_the_number_of_each_reaction(tmp_path, limit):
             assert _sides(equations[number - 1]) == _sides(match.group(2))
             checked += 1
     assert checked == len(by_number['OH']) > 5
+
+
+def test_real_rmg_holds_a_constant_species(tmp_path):
+    """RMG itself should hold the amount of a species that the input sets constant, which moves the coefficients."""
+    largest = dict()
+    for constant in (False, True):
+        folder = tmp_path / str(constant)
+        shutil.copytree(os.path.join(TEST_DIR, 'iteration_0', 'RMG'), folder / 'iteration_0' / 'RMG')
+        t3 = run_minimal(project_directory=str(folder))
+        t3.set_paths()
+        t3.rmg['reactors'][0].update(T=1200.0, termination_conversion=None, termination_time=(0.1, 's'))
+        (oxygen,) = [spc for spc in t3.rmg['species'] if spc['label'] == 'O2']
+        oxygen['constant'] = constant
+        adapter = RMGConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger, observable_list=['OH'])
+        adapter.simulate()
+        coefficients = adapter.get_sa_coefficients()
+        assert coefficients is not None, 'RMG gave no sensitivities'
+        largest[constant] = max(abs(values[-1]) for values in coefficients['kinetics'][0]['OH'].values())
+    assert largest[True] != pytest.approx(largest[False], rel=1e-2)
 
 
 # ===========================================================================

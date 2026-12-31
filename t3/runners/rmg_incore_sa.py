@@ -185,6 +185,9 @@ def main():
         for reactor in rmg.reaction_systems:
             reconcile_initial_conditions(reactor, species_map)
             reconcile_termination(reactor, species_map)
+            if reactor.const_spc_names:
+                # RMG holds the amounts of these species only after it has looked up their places in the model.
+                reactor.get_const_spc_indices(species_list)
 
             # Force Sensitivity from CLI if provided
             if sensitive_species:
