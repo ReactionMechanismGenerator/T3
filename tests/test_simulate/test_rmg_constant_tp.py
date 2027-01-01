@@ -30,7 +30,7 @@ from t3.common import EXAMPLES_BASE_PATH, t3_path
 from t3.common import (SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH,
                         sa_dict_to_yaml, sa_dict_from_yaml, save_yaml_file)
 from t3.main import get_reaction_by_index
-from t3.schema import InputBase, RMGReactor, RMGSpecies, T3Options
+from t3.schema import InputBase, RMGReactor, RMGSpecies, T3Options, T3Sensitivity
 from tests.common import run_minimal
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.rmg_constant_tp import RMGConstantTP
@@ -1001,6 +1001,28 @@ def test_ranged_conditions_example_writes_no_range(tmp_path, one_point, conditio
     assert len(re.findall(r"pressure=\([0-9.]+, 'bar'\)", content)) == conditions
 
 
+@pytest.mark.parametrize('temperature, pressure, conditions', [
+    (1000, 1, [('1000.0', '1.0')]),
+    ([800, 1200], [1, 100], [(t, p) for t in ('800.0', '1000.0', '1200.0') for p in ('1.0', '10.0', '100.0')])],
+    ids=['one point', 'ranges'])
+def test_the_reactors_are_written_without_a_sensitivity_block(tmp_path, temperature, pressure, conditions):
+    """Without a sensitivity block and without observables, the conditions of the reactor should be written."""
+    input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
+    input_dict['t3'].pop('sensitivity', None)
+    input_dict['rmg']['reactors'][0].update(T=temperature, P=pressure)
+    schema = InputBase(**input_dict).model_dump()
+    assert schema['t3']['sensitivity'] is None
+    rmg_input_path = tmp_path / 'input.py'
+    RMGConstantTP(t3=schema['t3'],
+                  rmg=schema['rmg'],
+                  paths={'RMG input': str(rmg_input_path)},
+                  logger=mock.Mock(),
+                  observable_list=[],
+                  )
+    written = re.findall(r"temperature=\((.+), 'K'\),\s+pressure=\((.+), 'bar'\)", rmg_input_path.read_text())
+    assert written == conditions
+
+
 def test_liquid_phase_example_writes_one_reactor_per_temperature(tmp_path):
     """The liquid phase example (a T range, no V) should give an RMG input file with three liquid reactors."""
     input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'liquid_phase', 'input.yml'))
@@ -1027,11 +1049,12 @@ def test_liquid_phase_example_writes_one_reactor_per_temperature(tmp_path):
 # Adapter — the temperatures and pressures that are run
 # ===========================================================================
 
-def _run_points(reactors):
+def _run_points(reactors, **sensitivity):
     """Get the (T, P, V) of each condition in the order of the run, and the warnings of the adapter."""
     adapter = _make_adapter(observable_list=[])
     adapter.logger = mock.Mock()
     adapter.t3['options'] = T3Options().model_dump()
+    adapter.t3['sensitivity'] = T3Sensitivity(**sensitivity).model_dump()
     adapter.rmg['species'] = [RMGSpecies(label='O2', concentration=0.2).model_dump()]
     adapter.rmg['reactors'] = [RMGReactor(**reactor).model_dump() for reactor in reactors]
     conditions = adapter.generate_rmg_reactors_for_simulation()['reactors']
@@ -1055,12 +1078,51 @@ def test_each_value_of_a_longer_list_is_run(reactor, expected):
     assert points == expected
 
 
-def _run_rmg(folder, pressure):
+@pytest.mark.parametrize('reactor, own_t, own_p', [
+    ({'T': 1000, 'P': 3}, [1000], [3]),
+    ({'T': [800, 1200], 'P': [1, 10]}, [800, 1000, 1200], [1, 10 ** 0.5, 10])], ids=['one point', 'ranges'])
+@pytest.mark.parametrize('lists', [
+    {'T_list': [900, 1100]}, {'P_list': [2, 4]}, {'T_list': [900, 1100], 'P_list': [2, 4]}], ids=['T', 'P', 'both'])
+def test_the_lists_take_the_place_of_the_values_of_the_reactor(reactor, own_t, own_p, lists):
+    """Two values in a list are two points. Where no list is given, the values of the reactor should stay."""
+    points, _ = _run_points([{'type': GAS, **reactor}], **lists)
+    expected = [(t, p) for t in lists.get('T_list', own_t) for p in lists.get('P_list', own_p)]
+    assert [t for t, _, _ in points] == pytest.approx([t for t, _ in expected])
+    assert [p for _, p, _ in points] == pytest.approx([p for _, p in expected])
+
+
+def test_reactors_that_a_list_makes_equal_run_once():
+    """Two reactors that differ in their temperature alone are the same with a T_list."""
+    points, _ = _run_points([{'type': GAS, 'T': t, 'P': 1} for t in (800, 1200)], T_list=[900, 1100])
+    assert points == [(900, 1, None), (1100, 1, None)]
+
+
+@pytest.mark.parametrize('lists, words', [
+    ({'T_list': [700, 900, 1300]}, ['T_list', '[700.0, 1300.0]', '800.0 to 1200.0']),
+    ({'P_list': [2, 20]}, ['P_list', '[20.0]', '1.0 to 10.0']),
+    ({'T_list': [800, 1200], 'P_list': [1, 10]}, [])], ids=['T', 'P', 'at the ends'])
+def test_points_outside_of_the_reactors_are_named(lists, words):
+    """Points for which the model was not generated should be named, and the ends of a range are not outside."""
+    _, warnings = _run_points([{'type': GAS, 'T': [800, 1200], 'P': [1, 10]}], **lists)
+    assert len(warnings) == bool(words)
+    assert all(word in warnings[0] for word in words)
+
+
+def test_a_list_of_pressures_that_no_reactor_can_use_is_named():
+    """A liquid reactor has no pressure, so it should keep its own condition, with a warning."""
+    points, warnings = _run_points([{'type': LIQUID, 'T': 300, 'V': 1}], P_list=[1, 10])
+    assert points == [(300, None, 1)]
+    assert len(warnings) == 1
+    assert 'P_list' in warnings[0]
+
+
+def _run_rmg(folder, pressure, **sensitivity):
     """Run RMG's own simulation on the small H2 model at 1200 K, and get the last coefficients of OH per condition."""
     shutil.copytree(os.path.join(TEST_DIR, 'iteration_0', 'RMG'), folder / 'iteration_0' / 'RMG')
     t3 = run_minimal(project_directory=str(folder))
     t3.set_paths()
     t3.rmg['reactors'][0].update(T=1200.0, P=pressure, termination_conversion=None, termination_time=(0.01, 's'))
+    t3.t3['sensitivity'].update(sensitivity)
     adapter = RMGConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger, observable_list=['OH'])
     adapter.simulate()
     coefficients = adapter.get_sa_coefficients()
@@ -1070,11 +1132,14 @@ def _run_rmg(folder, pressure):
 
 
 def test_real_rmg_runs_each_pressure(tmp_path):
-    """Each point of a pressure range should have the coefficients of a run at this pressure alone."""
+    """Each point of a range and of a P_list should have the coefficients of a run at this pressure alone."""
     of_range = _run_rmg(tmp_path / 'range', [2.0, 8.0])
+    of_list = _run_rmg(tmp_path / 'list', 1.0, P_list=[2.0, 8.0])
     singles = [_run_rmg(tmp_path / str(pressure), pressure)[0] for pressure in (2.0, 4.0, 8.0)]
     assert len(of_range) == 3
     for found, single in zip(of_range, singles, strict=True):
+        assert found == pytest.approx(single, rel=1e-6)
+    for found, single in zip(of_list, [singles[0], singles[2]], strict=True):
         assert found == pytest.approx(single, rel=1e-6)
     assert max(singles[0].values()) != pytest.approx(max(singles[2].values()), rel=1e-2)
 

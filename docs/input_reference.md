@@ -194,10 +194,12 @@ t3:
                         # adapter (one perturbation per worker), default: 24.
                         # 1 runs them one by one in T3's own process, without a process pool
                         # (for a container or sandbox that refuses one)
-    T_list: [800, 1000, 1200]  # optional, explicit temperature list for SA runs (overrides
-                               # range-based generation), Units: K, default: None
-    P_list: [1, 10]  # optional, explicit pressure list for SA runs (overrides range-based
-                     # generation), Units: bar, default: None
+    T_list: [800, 1000, 1200]  # optional, explicit temperature list for SA runs, Units: K, default: None.
+                               # Only for 'RMGConstantTP' (the Cantera adapters do not read it): these
+                               # points take the place of the temperatures of all reactors. T3 warns of
+                               # points outside of these temperatures, for which the model was generated
+    P_list: [1, 10]  # optional, explicit pressure list for SA runs, Units: bar, default: None.
+                     # As T_list, for the pressures. Two values are two points here, and no range
 
     # IDT-specific SA options (only apply when adapter is CanteraIDT or CanteraRCM):
     idt_criterion: max_dOHdt  # optional, how to define the ignition delay time.
