@@ -167,8 +167,8 @@ a grid of conditions and runs SA at each point:
 ```yaml
 t3:
   options:
-    num_sa_per_temperature_range: 3   # number of T points in the range, for RMGConstantTP
-    num_sa_per_pressure_range: 3      # number of P points in the range, for RMGConstantTP
+    num_sa_per_temperature_range: 3   # number of T points in the range
+    num_sa_per_pressure_range: 3      # number of P points in the range
 rmg:
   reactors:
     - type: gas batch constant T P
@@ -176,16 +176,17 @@ rmg:
       P: [1, 10]        # P range in bar
 ```
 
-The Cantera adapters choose the number of T and P points themselves, see the
+If the input has several reactors, each of them is simulated. The ignition delay adapters
+(`CanteraIDT` and `CanteraRCM`) choose the number of T and P points themselves, see the
 [input reference](input_reference.md).
 
-With the `RMGConstantTP` adapter you can also specify explicit T and P lists for SA. They take the
-place of the temperatures and pressures of all reactors:
+You can also specify explicit T and P lists for SA. They take the place of the temperatures and
+pressures of all reactors (the ignition delay adapters do not read them):
 
 ```yaml
 t3:
   sensitivity:
-    adapter: RMGConstantTP
+    adapter: CanteraConstantTP
     T_list: [800, 1000, 1200]  # explicit temperatures for SA
     P_list: [1, 10]            # explicit pressures for SA
 ```

@@ -417,7 +417,7 @@ def test_nh3_thermo_sa_keys_not_none():
 # Reactor T / P given as lists
 # ---------------------------------------------------------------------------
 
-RANGE_800_900_K = [800.0, 810.0, 820.2532, 830.7692, 841.5584, 852.6316, 864.0, 875.6757, 887.6712, 900.0]
+RANGE_800_900_K = [800.0, 850.0, 900.0]
 
 
 def _condition_tps(adapter):
@@ -438,7 +438,7 @@ def test_conditions_length_one_lists():
 
 
 def test_conditions_length_two_t_is_a_range():
-    """A length-2 T list is a (min, max) range, interpolated linearly in 1/T."""
+    """A length-2 T list is a (min, max) range, with three evenly spaced points by default."""
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[800, 900], P=1)
     tps = _condition_tps(adapter)
     assert [p for _, p in tps] == [1e5] * len(RANGE_800_900_K)
@@ -446,7 +446,7 @@ def test_conditions_length_two_t_is_a_range():
 
 
 def test_conditions_length_two_p_is_a_range():
-    """A length-2 P list is a (min, max) range, log-spaced over three points."""
+    """A length-2 P list is a (min, max) range, with three points even in log P by default."""
     adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=[1, 100])
     tps = _condition_tps(adapter)
     assert [t for t, _ in tps] == [1000.0] * 3

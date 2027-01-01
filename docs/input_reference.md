@@ -68,18 +68,20 @@ t3:
     num_sa_per_temperature_range: 3  # optional, if a range of temperatures is given this argument
                                      # specifies how many equally distributed points to generate for
                                      # local SA runs, default: 3. Three or more points include both ends,
-                                     # one or two lie inside of the range. Only for 'RMGConstantTP': the
-                                     # Cantera adapters take one point per 10 K, evenly in 1/T, but at
-                                     # least 2 and at most 25 ('CanteraIDT' and 'CanteraRCM' with
-                                     # idt_mode: row take the two values as they are)
+                                     # one or two lie inside of the range. Not for 'CanteraIDT' and
+                                     # 'CanteraRCM': they take one point per 10 K, evenly in 1/T, but at
+                                     # least 2 and at most 25, and with idt_mode: row the two values as
+                                     # they are. The other Cantera adapters took these points too before:
+                                     # to get them again, give them as a T_list. With this option alone
+                                     # the points are as many as it says, but evenly spaced, not in 1/T
     num_sa_per_pressure_range: 3  # optional, same as above for pressures, but evenly in the logarithm: two
                                   # or more points include both ends, one lies in the middle, default: 3.
-                                  # Only for 'RMGConstantTP': the Cantera adapters take three points,
-                                  # evenly in the logarithm (idt_mode: row as for temperatures)
+                                  # Not for 'CanteraIDT' and 'CanteraRCM': they take three points, evenly
+                                  # in the logarithm (idt_mode: row as for temperatures)
     num_sa_per_volume_range: 3  # optional, as for temperatures, for volumes, default: 3. Has no effect
                                 # today, since no reactor type takes a range of volumes
     num_sa_per_concentration_range: 3  # optional, as for temperatures, for species concentrations,
-                                       # default: 3. Only for 'RMGConstantTP'
+                                       # default: 3. Not for 'CanteraIDT' and 'CanteraRCM'
     modify_concentration_ranges_together: true  # optional, if species concentration is given as a
                                                 # range, whether to vary them together (True) or create
                                                 # combinations (False). Warning: False may result in
@@ -207,9 +209,10 @@ t3:
                         # 1 runs them one by one in T3's own process, without a process pool
                         # (for a container or sandbox that refuses one)
     T_list: [800, 1000, 1200]  # optional, explicit temperature list for SA runs, Units: K, default: None.
-                               # Only for 'RMGConstantTP' (the Cantera adapters do not read it): these
-                               # points take the place of the temperatures of all reactors. T3 warns of
-                               # points outside of these temperatures, for which the model was generated
+                               # These points take the place of the temperatures of all reactors. T3 warns
+                               # of points outside of these temperatures, for which the model was
+                               # generated. 'CanteraIDT' and 'CanteraRCM' do not read the list, they keep
+                               # the temperatures of the reactors, and T3 warns of it
     P_list: [1, 10]  # optional, explicit pressure list for SA runs, Units: bar, default: None.
                      # As T_list, for the pressures. Two values are two points here, and no range
 
@@ -419,10 +422,11 @@ rmg:
         2 N u0 p1 c0 {1,T}
       concentration: 13.16  # mole fraction (e.g., 3.5 * 3.76 for air)
       balance: true  # optional, only for gas phase simulations, default: False
-                     # RMGConstantTP does not adjust the amount of this species: if another species has a
-                     # range, each mixture has the amount given here, and RMG divides all by their sum,
-                     # over 1 (T3 warns of it) and under 1 (T3 does not)
+                     # The simulations of the sensitivities do not adjust the amount of this species: if
+                     # another species has a range, each mixture has the amount given here, and all are
+                     # divided by their sum, over 1 (T3 warns of it) and under 1 (T3 does not)
       # note: 'constant' is only allowed in liquid phase simulations
+      # note: no Cantera adapter holds a species constant, and T3 warns of it
       # note: 'solvent' is only allowed in liquid phase simulations
 
   # fuel / oxidizer / diluent roles (used by the IDT adapter and the equivalence-ratio sweep)

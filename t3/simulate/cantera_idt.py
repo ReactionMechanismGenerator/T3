@@ -341,6 +341,11 @@ class CanteraIDT(SimulateAdapter):
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
         self.report_atol()
+        self.warn_of_constant_species()
+        unused = [key for key in ('T_list', 'P_list') if (self.t3.get('sensitivity') or dict()).get(key)]
+        if unused and self.logger is not None:
+            self.logger.warning(f'The ignition times are computed at the temperatures and pressures of the reactors, '
+                                f'and not at the {" and the ".join(unused)} of the sensitivity block.')
         equivalence_ratios, mixtures = self.get_concentration_combinations()
         if equivalence_ratios is None:
             self.report_mixture(self._given_mixture())

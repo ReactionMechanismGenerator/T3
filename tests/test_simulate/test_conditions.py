@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+
+"""
+t3 tests test_conditions module
+
+The conditions that the simulations run for the ranges, the lists and the reactors of the input.
+"""
+
+import os
+from unittest import mock
+
+import pytest
+
+from t3.common import SIMULATE_TEST_DATA_BASE_PATH
+from t3.schema import RMGReactor, T3Options
+from t3.simulate import cantera_pfr
+from t3.simulate.cantera_constant_hp import CanteraConstantHP
+from t3.simulate.cantera_constant_tp import CanteraConstantTP
+from t3.simulate.cantera_constant_uv import CanteraConstantUV
+from t3.simulate.cantera_idt import CanteraIDT
+from t3.simulate.cantera_jsr import CanteraJSR
+from t3.simulate.cantera_pfr import CanteraPFR
+from t3.simulate.cantera_pfr_t_profile import CanteraPFRTProfile
+from t3.simulate.rmg_constant_tp import RMGConstantTP
+from tests.common import run_minimal
+
+TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
+GAS, LIQUID = 'gas batch constant T P', 'liquid batch constant T V'
+BATCH = [CanteraConstantTP, CanteraConstantHP, CanteraConstantUV, CanteraJSR, CanteraPFR, CanteraPFRTProfile]
+pytestmark = pytest.mark.usefixtures('own_folders')
+
+
+def _make(adapter_class, *reactors, options=None, amounts=None, constant=(), observables=None, **sensitivity):
+    """An adapter on the minimal model for the given reactors, with a logger that keeps its calls."""
+    t3 = run_minimal(project_directory=TEST_DIR)
+    t3.set_paths()
+    t3.t3['options'] = T3Options(**(options or dict())).model_dump()
+    t3.t3['sensitivity'].update(sensitivity)
+    t3.rmg['reactors'] = [RMGReactor(**{'type': GAS, 'termination_time': (1e-4, 's'), **reactor}).model_dump()
+                          for reactor in reactors]
+    for spc in t3.rmg['species']:
+        spc['concentration'] = (amounts or dict()).get(spc['label'], spc['concentration'])
+        spc['constant'] = spc['label'] in constant
+    return adapter_class(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=mock.Mock(),
+                         observable_list=observables or list())
+
+
+def _points(adapter):
+    """The (T in K, P in bar) of each condition, in order."""
+    return [(pytest.approx(condition.T0.value_si), pytest.approx(condition.P0.value_si / 1e5))
+            for condition in adapter.conditions]
+
+
+def _lines(adapter, level):
+    """The lines that the adapter wrote into the log of T3 at the given level."""
+    return [call.args[0] for call in getattr(adapter.logger, level).call_args_list]
+
+
+# ---------------------------------------------------------------------------
+# The conditions of the input
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('adapter_class', BATCH)
+@pytest.mark.parametrize('options, expected', [
+    (dict(), [(t, p) for t in (800, 1150, 1500) for p in (1, 10 ** 0.5, 10)]),
+    (dict(num_sa_per_temperature_range=5, num_sa_per_pressure_range=1),
+     [(t, 10 ** 0.5) for t in (800, 975, 1150, 1325, 1500)]),
+], ids=['default', 'given'])
+def test_the_options_give_the_number_of_conditions(adapter_class, options, expected):
+    """A range has three points by default, else as many as the options say: even in T, and in the logarithm of P."""
+    adapter = _make(adapter_class, dict(T=[800, 1500], P=[1, 10]), options=options)
+    assert _points(adapter) == expected
+
+
+@pytest.mark.parametrize('adapter_class', BATCH)
+def test_each_reactor_of_the_input_is_simulated_to_its_own_time(adapter_class):
+    """All reactors of the input are simulated, and not the first one alone."""
+    adapter = _make(adapter_class, dict(T=1000, P=1), dict(T=1200, P=10, termination_time=(2, 'ms')))
+    assert _points(adapter) == [(1000, 1), (1200, 10)]
+    assert [condition.reaction_time.value_si for condition in adapter.conditions] == pytest.approx([1e-4, 2e-3])
+
+
+@pytest.mark.parametrize('adapter_class', BATCH)
+def test_the_lists_of_the_sensitivity_block_are_the_points(adapter_class):
+    """Two values of a list are two points and no range. The point outside of the range of the reactor is named."""
+    adapter = _make(adapter_class, dict(T=[800, 1500], P=[1, 10]), T_list=[900, 1100], P_list=[2, 20])
+    assert _points(adapter) == [(t, p) for t in (900, 1100) for p in (2, 20)]
+    (warning,) = _lines(adapter, 'warning')
+    assert 'P_list' in warning and '[20' in warning
+
+
+@pytest.mark.parametrize('temperatures, sensitivity, expected', [
+    ((1000, 1200), dict(T_list=[900.0]), [(900, 1)]),
+    ((1000, 1000), dict(), [(1000, 1), (1000, 1)]),
+], ids=['made equal by a list', 'equal in the input'])
+def test_two_reactors_that_a_list_makes_equal_are_one(temperatures, sensitivity, expected):
+    """Reactors that a list makes equal run once. Two that the user wrote as equal run twice, as with RMGConstantTP."""
+    adapter = _make(CanteraConstantTP, *(dict(T=temperature, P=1) for temperature in temperatures), **sensitivity)
+    assert _points(adapter) == expected
+
+
+def test_a_pressure_list_is_not_used_where_no_reactor_has_a_pressure():
+    """A liquid reactor keeps its volume, and the log says that the list is not used."""
+    adapter = _make(RMGConstantTP, dict(type=LIQUID, T=[300, 400], P=None, V=1), P_list=[2, 20])
+    reactors = adapter.generate_rmg_reactors_for_simulation()['reactors']
+    assert [(reactor['T'], reactor['V'], 'P' in reactor) for reactor in reactors] == [
+        (temperature, 1, False) for temperature in (300, 350, 400)]
+    assert any('P_list' in line and 'not used' in line for line in _lines(adapter, 'warning'))
+
+
+@pytest.mark.parametrize('together, expected', [
+    (True, [(0.3, 0.2), (0.6, 0.3)]),
+    (False, [(0.3, 0.2), (0.3, 0.3), (0.6, 0.2), (0.6, 0.3)]),
+], ids=['together', 'each'])
+def test_a_range_of_amounts_gives_its_mixtures(together, expected):
+    """Ranges of H2 and O2 with two points each, which lie inside of the range (see get_interval())."""
+    adapter = _make(CanteraConstantTP, dict(T=1000, P=1), amounts={'H2': (0.0, 0.9), 'O2': (0.1, 0.4)},
+                    options=dict(num_sa_per_concentration_range=2, modify_concentration_ranges_together=together))
+    found = [(condition.mol_frac['H2(1)'], condition.mol_frac['O2(2)']) for condition in adapter.conditions]
+    assert found == [pytest.approx(pair) for pair in expected]
+
+
+@pytest.mark.parametrize('adapter_class', [*BATCH, 'chain'], ids=lambda c: c if isinstance(c, str) else c.__name__)
+def test_each_mixture_of_a_range_gives_the_state_of_its_own_run(adapter_class, monkeypatch):
+    """A range of H2 gives the same mole fractions at the end as three inputs with one amount each."""
+    if adapter_class == 'chain':
+        monkeypatch.setattr(cantera_pfr, 'METHOD', 'chain')
+        adapter_class = CanteraPFR
+    reactor, h2 = dict(T=1300, P=1, termination_time=(1e-3, 's')), (0.3, 0.45, 0.6)
+
+    def last_states(amount):
+        adapter = _make(adapter_class, reactor, amounts={'H2': amount})
+        adapter.simulate()
+        return [[species.data[-1] for species in data[2:]] for _, data, _, _ in adapter.all_data]
+
+    of_range = last_states((h2[0], h2[-1]))
+    singles = [last_states(amount)[0] for amount in h2]
+    assert len(of_range) == 3
+    for found, single in zip(of_range, singles):
+        assert found == pytest.approx(single, rel=1e-6, abs=1e-15)
+    assert singles[0] != pytest.approx(singles[2], rel=1e-2)
+
+
+def test_each_mixture_of_a_range_gives_its_own_sensitivities():
+    """The coefficients of OH for a range of H2 are those of three inputs with one amount each."""
+    def coefficients(amount):
+        adapter = _make(CanteraConstantTP, dict(T=1300, P=1), amounts={'H2': amount}, observables=['OH'])
+        adapter.simulate()
+        return [{key: values[-1] for key, values in condition['OH(4)'].items()}
+                for condition in adapter.get_sa_coefficients()['kinetics']]
+
+    of_range = coefficients((0.3, 0.6))
+    singles = [coefficients(amount)[0] for amount in (0.3, 0.45, 0.6)]
+    assert of_range == [pytest.approx(single, rel=1e-3, abs=1e-9) for single in singles]
+
+
+def test_all_batch_simulations_have_the_conditions_of_rmgs(caplog):
+    """
+    Two reactors, one with ranges and one with a list of temperatures: the same conditions in the same order. Amounts
+    that are relative to each other are not warned of, since there is no range of them.
+    """
+    reactors, amounts = [dict(T=[800, 1500], P=[2, 10]), dict(T=[900, 1000, 1100], P=1)], {'H2': 1, 'O2': 3.5}
+    of_rmg = _make(RMGConstantTP, *reactors, amounts=amounts).generate_rmg_reactors_for_simulation()['reactors']
+    of_cantera = _make(CanteraConstantTP, *reactors, amounts=amounts)
+    assert _points(of_cantera) == [(reactor['T'], reactor['P']) for reactor in of_rmg]
+    assert len(of_rmg) == 12
+    assert not [record for record in caplog.records if 'sum to' in record.getMessage()]
+
+
+def test_a_condition_is_named_with_its_mixture_if_they_differ():
+    """With a range of amounts the temperature and the pressure do not tell two conditions apart."""
+    adapter = _make(CanteraConstantTP, dict(T=1000, P=1), amounts={'H2': (0.3, 0.6)})
+    texts = [adapter._describe_condition(condition) for condition in adapter.conditions]
+    assert len(set(texts)) == 3 and all('H2(1)' in text for text in texts)
+    adapter = _make(CanteraConstantTP, dict(T=1000, P=1))
+    assert adapter._describe_condition(adapter.conditions[0]) == 'T = 1000 K, P = 1 bar'
+
+
+def test_a_condition_with_a_pressure_and_a_volume_is_refused():
+    """Two of T, P and V give the state. With all three, the pressure would be dropped."""
+    adapter = _make(CanteraConstantTP, dict(T=1000, P=1))
+    with pytest.raises(ValueError, match='not both'):
+        adapter.generate_conditions(['IdealGasReactor'], ([1], 's'), [{'H2(1)': 1}],
+                                    ([1000], 'K'), ([1e5], 'Pa'), ([1], 'm^3/kg'))
+
+
+# ---------------------------------------------------------------------------
+# What the log says
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('adapter_class', [CanteraConstantTP, CanteraIDT])
+@pytest.mark.parametrize('constant', [(), ('O2',)])
+def test_a_constant_species_is_named(adapter_class, constant):
+    """One warning names the adapter and the species that the input holds constant, which reacts in the simulation."""
+    adapter = _make(adapter_class, dict(T=1300, P=1), constant=constant)
+    adapter.simulate()
+    warnings = [line for line in _lines(adapter, 'warning') if 'constant' in line]
+    assert len(warnings) == len(constant)
+    assert all('O2' in line and adapter_class.__name__ in line for line in warnings)
+
+
+@pytest.mark.parametrize('lists', [dict(), dict(T_list=[900, 1100]), dict(T_list=[900], P_list=[2])])
+def test_the_ignition_times_name_the_lists_that_they_do_not_use(lists):
+    """The points are those of the reactors, and one warning names each list of the input."""
+    adapter = _make(CanteraIDT, dict(T=1300, P=1), **lists)
+    adapter.simulate()
+    points = [(p, t) for by_p in adapter.reactor_idt_dict[0].values() for p, by_t in by_p.items() for t in by_t]
+    assert points == [(1, 1300)]
+    warnings = [line for line in _lines(adapter, 'warning') if '_list' in line]
+    assert len(warnings) == bool(lists)
+    assert all(key in line for line in warnings for key in lists)
+
+
+def test_a_plug_flow_with_a_temperature_profile_names_its_mixture():
+    """The log has the mixture once, as for the other adapters."""
+    adapter = _make(CanteraPFRTProfile, dict(T=1000, P=1))
+    adapter.simulate()
+    assert sum('mixture of this simulation' in line for line in _lines(adapter, 'info')) == 1

@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
-from t3.schema import ExperimentalIDTFile
+from t3.schema import ExperimentalIDTFile, T3Options
 from t3.simulate.cantera_idt import CanteraIDT, compute_source_defined_idt, perturb_enthalpy, worker
 from t3.simulate.factory import simulate_factory
 from t3.utils.cantera_network import load_model
@@ -92,7 +92,8 @@ def _write_model(folder, thermo):
 def _make_adapter(model, iteration_folder, method='CanteraIDT', logger=None):
     """An adapter as T3 makes it, on a model file of an iteration."""
     return simulate_factory(
-        simulate_method=method, t3={'sensitivity': dict()}, logger=logger or _Log(), atol=1e-16, rtol=1e-8,
+        simulate_method=method, t3={'sensitivity': dict(), 'options': T3Options().model_dump()},
+        logger=logger or _Log(), atol=1e-16, rtol=1e-8,
         rmg={'species': list(), 'reactors': [{'T': 1000.0, 'P': 1.0, 'termination_time': [1.0, 's']}]},
         paths={'cantera annotated': model, 'iteration': str(iteration_folder), 'figs': str(iteration_folder / 'Figures')})
 

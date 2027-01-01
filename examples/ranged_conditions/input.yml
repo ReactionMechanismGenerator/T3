@@ -5,8 +5,7 @@
 # as ranges rather than single values. T3 generates equally distributed
 # points within each range and runs SA at every combination.
 #
-# Use num_sa_per_*_range to control grid density. These numbers are read by the adapter
-# RMGConstantTP; the Cantera adapters choose the number of temperatures and pressures themselves.
+# Use num_sa_per_*_range to control grid density.
 # Use modify_concentration_ranges_together to control whether species
 # concentrations are varied together or in full combinatorial fashion.
 
@@ -16,9 +15,9 @@ t3:
   options:
     max_T3_iterations: 5
     max_RMG_walltime: '00:00:15:00'
-    num_sa_per_temperature_range: 3    # 3 temperatures in [800, 1500] K, with RMGConstantTP
-    num_sa_per_pressure_range: 2       # 2 pressures in [1, 10] bar, with RMGConstantTP
-    num_sa_per_concentration_range: 2  # 2 concentrations per ranged species, with RMGConstantTP
+    num_sa_per_temperature_range: 3    # 3 temperatures in [800, 1500] K
+    num_sa_per_pressure_range: 2       # 2 pressures in [1, 10] bar
+    num_sa_per_concentration_range: 2  # 2 concentrations per ranged species
     modify_concentration_ranges_together: true  # vary fuel and oxidizer together (not combinatorial)
   sensitivity:
     adapter: CanteraConstantTP
