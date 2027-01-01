@@ -1148,19 +1148,21 @@ def test_real_rmg_runs_each_pressure(tmp_path):
     assert max(singles[0].values()) != pytest.approx(max(singles[2].values()), rel=1e-2)
 
 
-def test_real_rmg_divides_the_amounts_by_their_sum(tmp_path, caplog):
-    """The H2 of the range is 0.8. The balance species O2 keeps its 0.4, and is not lowered to 0.2."""
-    of_range = _run_rmg(tmp_path / 'range', 1.0, amounts={'H2': (0.7, 0.9), 'O2': 0.4})
+@pytest.mark.parametrize('h2_range, h2, total, words', [
+    ((0.7, 0.9), 0.8, 1.2, ['1.2000', 'divides each by this sum']),
+    ((0.3, 0.5), 0.4, 0.8, [])], ids=['over 1', 'under 1'])
+def test_real_rmg_divides_the_amounts_by_their_sum(tmp_path, caplog, h2_range, h2, total, words):
+    """The balance species O2 keeps its 0.4, and is not made the rest of 1. T3 should warn of a sum over 1 alone."""
+    of_range = _run_rmg(tmp_path / 'range', 1.0, amounts={'H2': h2_range, 'O2': 0.4})
     warnings = [record.getMessage() for record in caplog.records if 'sum to' in record.getMessage()]
-    divided = _run_rmg(tmp_path / 'divided', 1.0, amounts={'H2': 0.8 / 1.2, 'O2': 0.4 / 1.2})[0]
-    rest = _run_rmg(tmp_path / 'rest', 1.0, amounts={'H2': 0.8, 'O2': 0.2})[0]
+    divided = _run_rmg(tmp_path / 'divided', 1.0, amounts={'H2': h2 / total, 'O2': 0.4 / total})[0]
+    rest = _run_rmg(tmp_path / 'rest', 1.0, amounts={'H2': h2, 'O2': 1 - h2})[0]
     assert len(of_range) == 1
     assert of_range[0] == pytest.approx(divided, rel=1e-6)
-    assert max(of_range[0].values()) != pytest.approx(max(rest.values()), rel=1e-2)
-    assert len(warnings) == 1
-    assert '1.2000' in warnings[0]
-    assert 'divides each by this sum' in warnings[0]
-    assert 'Cantera' not in warnings[0]
+    assert of_range[0] != pytest.approx(rest, rel=1e-2)
+    assert len(warnings) == bool(words)
+    assert all(word in warnings[0] for word in words)
+    assert not any('Cantera' in warning for warning in warnings)
 
 
 # ===========================================================================

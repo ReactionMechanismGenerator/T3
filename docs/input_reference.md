@@ -408,7 +408,8 @@ rmg:
       concentration: 13.16  # mole fraction (e.g., 3.5 * 3.76 for air)
       balance: true  # optional, only for gas phase simulations, default: False
                      # RMGConstantTP does not adjust the amount of this species: if another species has a
-                     # range, each mixture has the amount given here, and RMG divides all by their sum
+                     # range, each mixture has the amount given here, and RMG divides all by their sum,
+                     # over 1 (T3 warns of it) and under 1 (T3 does not)
       # note: 'constant' is only allowed in liquid phase simulations
       # note: 'solvent' is only allowed in liquid phase simulations
 
@@ -460,7 +461,7 @@ rmg:
   reactors:
     - type: gas batch constant T P
       T: [800, 1750]  # float (single T) or list of two (T range), Units: K. The SA runs each value of a
-                      # longer list as it is, but RMG-Py accepts only a range of two values
+                      # longer list as it is; for the model give one value or two
       P: 1e0  # float (single P) or list of two (P range), Units: bar. A longer list: see T
       termination_conversion:
         ethane: 0.2
