@@ -4,6 +4,7 @@ t3 common module
 
 import re
 import datetime
+import itertools
 import os
 import string
 
@@ -290,6 +291,33 @@ def get_values_within_range(value_range: int | float | list | tuple,
     return [min_val + i * interval for i in range(num)]
 
 
+def expand_amounts(species: list[dict],
+                   options: dict,
+                   ) -> list[dict]:
+    """
+    Turn the amounts of the input species, some of which may be ranges, into the mixtures to simulate.
+
+    Args:
+        species (list[dict]): The input species, each with a ``label`` and a ``concentration``.
+        options (dict): The ``t3.options`` block, which says how many amounts a range has and how ranges are combined.
+
+    Returns:
+        list[dict]: One dictionary per mixture. Keys are the labels of all species in the order of the input,
+                    values are their amounts. Without a range there is one mixture.
+    """
+    amounts = {spc['label']: spc['concentration'] for spc in species}
+    ranges = {label: get_values_within_range(amount, num=options['num_sa_per_concentration_range'])
+              for label, amount in amounts.items() if isinstance(amount, (list, tuple))}
+    if len(ranges) == 2 and options['modify_concentration_ranges_in_reverse']:
+        first, second = ranges.values()
+        combinations = zip(first, second[::-1])
+    elif ranges and options['modify_concentration_ranges_together']:
+        combinations = zip(*ranges.values())
+    else:
+        combinations = itertools.product(*ranges.values())
+    return [{**amounts, **dict(zip(ranges, combination))} for combination in combinations]
+
+
 def get_interval(value_range: list | tuple,
                  num: int,
                  ) -> int:
@@ -310,50 +338,6 @@ def get_interval(value_range: list | tuple,
     """
     num_of_intervals = num + 1 if num <= 2 else num - 1
     return (max(value_range) - min(value_range)) / num_of_intervals
-
-
-def get_chem_to_rmg_rxn_index_map(chem_annotated_path: str) -> dict[int, int]:
-    """
-    Get a dictionary that maps "Chemkin" reaction indices to "RMG" reaction indices.
-    A Chemkin file counts duplicate reactions by design, while RMG treats duplicate reactions as a single reaction
-    with two rate coefficients (or more) that are summed up.
-    When T3 reads the reactions from an RMG run, it gets N reactions, N being the number of reactions by the RMG count.
-    However, when RMG performs SA, it gives the Chemkin reaction index to each rate coefficient it perturbs
-    (it actually perturbs each of the duplicate reaction rate coefficients).
-
-    An example Chemkin file that highlights the different indexing:
-
-        ! Reaction index: Chemkin #4; RMG #4
-        ! Library reaction: primaryH2O2
-        ! Flux pairs: O2(2), HO2(8); H2(5), HO2(8); O2(2), HO2(8);
-        O2(2)+O2(2)+H2(5)=HO2(8)+HO2(8)                     2.000000e+17 0.000     25.830
-
-        ! Reaction index: Chemkin #5; RMG #5
-        ! Library reaction: primaryH2O2
-        HO2(8)+HO2(8)=O2(2)+H2O2(9)                         1.030000e+14 0.000     11.040
-        DUPLICATE
-        ! Reaction index: Chemkin #6; RMG #5
-        ! Library reaction: primaryH2O2
-        HO2(8)+HO2(8)=O2(2)+H2O2(9)                         1.940000e+11 0.000     -1.409
-        DUPLICATE
-
-        ! Reaction index: Chemkin #7; RMG #6
-        ! Library reaction: primaryH2O2
-        ! Flux pairs: HO2(8), O2(2); OH(10), H2O(6);
-        OH(10)+HO2(8)=O2(2)+H2O(6)                          2.140000e+06 1.650     2.180
-
-    Returns:
-        Dict[int, int]: A map between Chemkin to RMG reaction indices.
-    """
-    rxn_map = dict()
-    if os.path.isfile(chem_annotated_path):
-        with open(chem_annotated_path) as f:
-            lines = f.readlines()
-        for line in lines:
-            if 'Reaction index:' in line:
-                splits = line.split()
-                rxn_map[int(splits[4].split('#')[1].split(';')[0])] = int(splits[-1].split('#')[1])
-    return rxn_map
 
 
 def get_observable_label_from_header(header: str) -> str:
