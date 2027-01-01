@@ -6,7 +6,7 @@ RMG, RMS, or Cantera.
 
 from abc import ABC, abstractmethod
 
-from t3.common import ATOL_ENERGY_ON
+from t3.common import ATOL_ENERGY_ON, format_mixture
 
 
 class SimulateAdapter(ABC):
@@ -46,6 +46,24 @@ class SimulateAdapter(ABC):
         if self.atol != self.given_atol and self.logger is not None:
             self.logger.info(f'The solver runs with atol = {self.atol:g}, since an ignition needs a tighter one than the '
                              f'{self.given_atol:g} of the model block.')
+
+    def report_mixture(self, amounts: dict, of: str = '') -> None:
+        """
+        Say in the log which mixture a simulation starts from, in mole fractions. Call it where a run starts.
+
+        Args:
+            amounts (dict): Keys are the names of the species, values are their amounts, on any scale.
+            of (str, optional): What this mixture belongs to, if the simulation has more than one.
+        """
+        if self.logger is None:
+            return
+        amounts = {label: amount for label, amount in amounts.items() if amount}
+        if any(isinstance(amount, (list, tuple)) for amount in amounts.values()):
+            self.logger.info(f'The mixture of this simulation{of}, as it was given: {format_mixture(amounts)}')
+            return
+        total = sum(amounts.values())
+        fractions = {label: amount / total for label, amount in amounts.items()}
+        self.logger.info(f'The mixture of this simulation{of}, in mole fractions: {format_mixture(fractions)}')
 
     @abstractmethod
     def set_up(self):

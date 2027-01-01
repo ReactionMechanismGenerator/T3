@@ -341,6 +341,12 @@ class CanteraIDT(SimulateAdapter):
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
         self.report_atol()
+        equivalence_ratios, mixtures = self.get_concentration_combinations()
+        if equivalence_ratios is None:
+            self.report_mixture(self._given_mixture())
+        else:
+            for equivalence_ratio, mixture in zip(equivalence_ratios, mixtures):
+                self.report_mixture(mixture, of=f' at the equivalence ratio {equivalence_ratio}')
         detections: dict[tuple, Detection] = dict()
         selection = dict() if any(top is not None for top in self.idt_sa_top_rop.values()) else None
         self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
@@ -351,7 +357,7 @@ class CanteraIDT(SimulateAdapter):
         self.partial_ignition_summary = self._summarize_partial_ignitions()
         for summary in (self.refusal_summary, self.partial_ignition_summary):
             if summary is not None:
-                # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
+                # T3's logger writes t3.log, the log a user reads; py_logger reaches it only while T3 runs.
                 (self.logger or py_logger).warning(summary)
 
     @property
@@ -578,6 +584,11 @@ class CanteraIDT(SimulateAdapter):
             reactor_idt_dict[r] = idt_dict
         return reactor_idt_dict, detections
 
+    def _given_mixture(self) -> dict:
+        """The amounts of the input, keyed by the Cantera species names."""
+        return {self._get_mixture_species_label(spc['label']): spc['concentration']
+                for spc in self.rmg['species'] if spc['concentration']}
+
     def _build_combinations(self,
                             r: int,
                             T_list: list[float],
@@ -595,8 +606,7 @@ class CanteraIDT(SimulateAdapter):
         that of the input amounts, keyed by the Cantera species names.
         """
         if equivalence_ratios is None or concentration_combinations is None:
-            x = {self._get_mixture_species_label(spc['label']): spc['concentration']
-                 for spc in self.rmg['species'] if spc['concentration']}
+            x = self._given_mixture()
             return [(r, T, P, x, None, infile, save_fig, energy, max_idt)
                     for T in T_list for P in P_list]
 
@@ -1054,7 +1064,7 @@ class CanteraIDT(SimulateAdapter):
                 best_peak = peak
                 best_label = label
         if best_label is not None:
-            py_logger.info(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
+            py_logger.debug(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
         return best_label
 
     def _radical_candidates(self) -> list[str]:
@@ -3071,7 +3081,7 @@ def detect_idt(time_history: ct.SolutionArray,
             fig, ax = plt.subplots()
             try:
                 ax.plot(times, T_data)
-                ax.plot(times[idt_index], T_data[idt_index], 'o')
+                ax.plot(idt, np.interp(idt, times, T_data), 'o')
                 ax.set_xlabel('Time (s)')
                 ax.set_ylabel('Temperature (K)')
                 ax.set_title(f'IDT = {idt:.2e} s (max dT/dt)')
@@ -3092,7 +3102,7 @@ def detect_idt(time_history: ct.SolutionArray,
         fig, ax = plt.subplots()
         try:
             ax.plot(times, concentration)
-            ax.plot(times[idt_index_dc_dt], concentration[idt_index_dc_dt], 'o')
+            ax.plot(idt, np.interp(idt, times, concentration), 'o')
             ax.set_xlabel('Time (s)')
             ax.set_ylabel(f'[{radical_label}]')
             ax.set_title(f'IDT = {idt:.2e} s')

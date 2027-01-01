@@ -192,7 +192,8 @@ def main():
     # and draws its diagram, and stops there. That is the only way to smoke-test an input file
     # without submitting real ARC jobs to a cluster.
     qm_runner = None if args.diagram_only else arc_qm_runner
-    result = run_pes_loop(config, project_directory, qm_runner=qm_runner, logger=logger)
+    with logger.module_messages():
+        result = run_pes_loop(config, project_directory, qm_runner=qm_runner, logger=logger)
 
     logger.log(f'\n\nThe PES exploration loop terminated with status {result.status!r} '
                f'after {len(result.rounds)} round(s).', level='always')

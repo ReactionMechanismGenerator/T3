@@ -5,9 +5,12 @@ Using a custom logger to avoid interference with RMG's / ARC's loggers.
 """
 
 import datetime
+import logging
 import os
 import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import arc
 from arc.common import get_git_branch, get_git_commit
@@ -15,6 +18,28 @@ from arc.common import get_git_branch, get_git_commit
 from t3.common import dict_to_str, t3_path, time_lapse
 from t3.version import __version__ as VERSION
 from t3.chem import T3Species, T3Reaction, T3Status
+
+
+class _ModuleMessages(logging.Handler):
+    """
+    Gives a T3 :class:`Logger` what the modules of T3 write by Python's logging, each message at its level.
+
+    Args:
+        logger (Logger): The T3 logger.
+    """
+
+    def __init__(self, logger: 'Logger'):
+        super().__init__()
+        self.logger = logger
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Log one message."""
+        levels = ((logging.ERROR, 'error'), (logging.WARNING, 'warning'), (logging.INFO, 'info'))
+        level = next((name for number, name in levels if record.levelno >= number), 'debug')
+        try:
+            self.logger.log(record.getMessage(), level=level)
+        except Exception:  # As every handler of Python's logging does: a message that cannot be logged ends no run.
+            self.handleError(record)
 
 
 class Logger(object):
@@ -35,6 +60,7 @@ class Logger(object):
                                  ``None`` to avoid logging to file.
         t0 (datetime.datetime): Initial time when the project was spawned, stored as a datetime object.
         log_file (str): The path to the log file.
+        last_error (str): The text of the last error that was logged, empty if there was none.
     """
 
     def __init__(self,
@@ -49,6 +75,7 @@ class Logger(object):
         self.verbose = verbose
         self.t0 = t0
         self.log_file = os.path.join(self.project_directory, 't3.log')
+        self.last_error = ''
 
         if os.path.isfile(self.log_file):
             if not os.path.isdir(os.path.join(os.path.dirname(self.log_file), 'log_archive')):
@@ -78,6 +105,8 @@ class Logger(object):
             message = dict_to_str(message)
         elif not isinstance(message, str):
             message = str(message)
+        if level == 'error':
+            self.last_error = message
         message = prefix[level] + message + suffix[level] if level is not None else message
         if self.verbose is not None:
             if level == 'debug' and self.verbose <= 10 \
@@ -92,6 +121,26 @@ class Logger(object):
                     # log to file
                     with open(self.log_file, 'a') as f:
                         f.write(message + '\n')
+
+    @contextmanager
+    def module_messages(self) -> Iterator[None]:
+        """
+        Within this context, also log what the modules of T3 write by Python's logging. Without it, such a warning is
+        printed to the error stream only, and an info line nowhere. A message of another package is not taken in.
+        With a ``verbose`` of ``None`` nothing is taken in, since nothing would be logged.
+        """
+        if self.verbose is None:
+            yield
+            return
+        package = logging.getLogger('t3')
+        handler, level = _ModuleMessages(self), package.level
+        package.addHandler(handler)
+        package.setLevel(min(level, self.verbose) if level else self.verbose)
+        try:
+            yield
+        finally:
+            package.removeHandler(handler)
+            package.setLevel(level)
 
     def debug(self, message: str):
         """

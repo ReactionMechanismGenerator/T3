@@ -693,6 +693,10 @@ class T3:
         observables and of the IDT points that were refused or ran to a later end, and what was not refined, are logged
         in each of these cases.
 
+        Execute one T3 at a time in a process: what the modules of T3 write goes to the log of each T3 that runs, so
+        two in threads of one process would have each other's messages. T3 runs in processes of their own do not touch
+        each other.
+
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
             Exception: Any other error that ended the iterations.
@@ -700,7 +704,8 @@ class T3:
         stop_error = None
         try:
             try:
-                self._execute_iterations()
+                with self.logger.module_messages():
+                    self._execute_iterations()
             except T3WalltimeExceeded:
                 self.logger.log_max_time_reached(max_time=self.t3['options']['max_T3_walltime'])
             except RMGStoppedWithoutModelError as e:
@@ -708,7 +713,11 @@ class T3:
                 self.logger.error(str(e))
             except Exception as e:
                 stop_error = e
-                self.logger.error(f'T3 stops on an error. {type(e).__name__}: {e}\n{traceback.format_exc()}')
+                headline, trace = f'T3 stops on an error. {type(e).__name__}: {e}', traceback.format_exc()
+                if str(e) and self.logger.last_error.startswith(str(e)):  # It was logged where it was raised.
+                    headline = f'T3 stops on the error above, a {type(e).__name__}.'
+                    trace = trace.replace(str(e), '(see above)')
+                self.logger.error(f'{headline}\n{trace}')
 
             self.logger.log_species_summary(species_dict=self.species)
             self.logger.log_reactions_summary(reactions_dict=self.reactions)
