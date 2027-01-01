@@ -54,7 +54,13 @@ t3:
     max_T3_walltime: '01:00:00:00'  # optional, format is 'DD:HH:MM:SS', default: None
     max_rmg_processes: null  # optional, maximum number of processes for RMG multiprocessing,
                              # default: None
-    max_rmg_iterations: null  # optional, maximum number of internal RMG iterations, default: None
+    max_rmg_iterations: null  # optional, maximum number of internal RMG iterations, default: None.
+                              # T3 takes an RMG run as finished if the log of RMG has the line of a
+                              # completed model, or if RMG stopped at its own wall time. T3 does not yet
+                              # take a stop at this limit as the end of a run: after an 'incore' run it
+                              # goes on with the model that RMG left, and runs RMG again if T3 is
+                              # restarted. A 'local' (queue) run is submitted again, five times in all,
+                              # and then T3 reports a failure
     library_name: T3lib  # optional, name of the RMG libraries T3 creates and saves as output,
                          # default: 'T3lib'. If ARC computes the thermo of a species twice, the first
                          # value stays there, unless ARC marked it as not reliable and the later value
