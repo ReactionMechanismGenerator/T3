@@ -152,8 +152,12 @@ t3:
                               # At a given temperature, a rate coefficient changes by 1 % and an enthalpy
                               # by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes
                               # are smaller, since 1 % moves an ignition by more than its width, and all
-                              # values are divided by the leading one before they are compared, so an error
-                              # that all of them have in common is not seen.
+                              # values are divided by the leading one of their condition before they are
+                              # compared, so an error that all of them have in common is not seen. The leading
+                              # one of each condition at which T3 takes a parameter is compared too, also if
+                              # T3 does not take it there, and so is the next one if the leading one would be
+                              # alone. One that still has no other to be compared with is counted as not
+                              # checked.
                               # A parameter whose own run fails is counted as not checked.
                               # Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and
                               # 'RMGConstantTP'.
@@ -187,9 +191,17 @@ t3:
                                 # any combination of 'CSE', 'RS', 'MSC', default: ['CSE', 'MSC'].
                                 # Case-insensitive; entries are normalized to upper case, which is
                                 # the spelling used for the per-method output sub-directory.
-    top_SA_species: 10  # optional, used per observable to determine thermo to calculate, default: 10
+    top_SA_species: 10  # optional, used per observable to determine thermo to calculate, default: 10.
+                        # With several temperatures or pressures a species takes one place for an observable, by
+                        # its largest coefficient over all conditions (at equal values, that of the first
+                        # condition): a species that matters at one of the conditions is worth computing.
+                        # For ignition times this number is taken at each condition, so over all conditions
+                        # there can be more different species.
     top_SA_reactions: 10  # optional, used per observable to determine rates to calculate as well as
-                          # thermo of species participating in these reactions, default: 10
+                          # thermo of species participating in these reactions, default: 10.
+                          # With several temperatures or pressures a reaction takes one place for an
+                          # observable, by the same rule as a species above. For ignition times this number
+                          # is taken at each condition, so there can be more different reactions.
     max_sa_workers: 24  # optional, max worker processes for brute-force SA in the Cantera IDT
                         # adapter (one perturbation per worker), default: 24.
                         # 1 runs them one by one in T3's own process, without a process pool
