@@ -1629,6 +1629,51 @@ class TestSelectionList(object):
         with pytest.raises(ValueError, match='[Cc]opy'):
             _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1'], 'network': own})
 
+    @pytest.mark.parametrize('where', ['network1_1/../network1_1/round_0', 'link/round_0', 'to_the_round',
+                                       'network1_1/round_12'])
+    def test_an_own_round_is_refused_by_any_path_to_it(self, tmp_path, monkeypatch, where):
+        for number in (0, 12):
+            (tmp_path / 'network1_1' / f'round_{number}').mkdir(parents=True)
+        (tmp_path / 'link').symlink_to(tmp_path / 'network1_1')
+        (tmp_path / 'to_the_round').symlink_to(tmp_path / 'network1_1' / 'round_0')
+        with pytest.raises(ValueError, match='[Cc]opy'):
+            _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1'],
+                                                  'network': os.path.join(tmp_path, where, 'network0_reduced.py')})
+
+    @pytest.mark.parametrize('ignores_case', [True, False])
+    def test_another_letter_case_is_the_own_round_only_where_case_is_ignored(self, tmp_path, monkeypatch, ignores_case):
+        """A stand-in for the file system: ``samefile`` answers as one that ignores case would, or not."""
+        own, other = tmp_path / 'network1_1' / 'round_0', tmp_path / 'network1_1' / 'Round_0'
+        own.mkdir(parents=True)
+        other.mkdir(exist_ok=True)
+        monkeypatch.setattr('pathlib.Path.samefile', lambda *folders: ignores_case)
+        selection = {'transition_states': ['TS1'], 'network': str(other / 'network0_reduced.py')}
+        if ignores_case:
+            with pytest.raises(ValueError, match='[Cc]opy'):
+                _selected_run(monkeypatch, tmp_path, selection)
+        else:
+            _, offered, _ = _selected_run(monkeypatch, tmp_path, selection)
+            assert _labels(offered) == [('TS1',)]
+
+    @pytest.mark.parametrize('folder', [
+        'network1_1/round_0_copy', 'network1_1/round_backup', 'network1_1/round_', 'network1_1/round_00',
+        'network1_1/my_round_0', 'network2_1/round_0', 'round_0'])
+    def test_a_folder_that_no_run_of_this_network_writes_is_read(self, tmp_path, monkeypatch, folder):
+        """The user copied the file there, as the error asks for."""
+        (tmp_path / 'network1_1' / 'round_0').mkdir(parents=True)
+        (tmp_path / folder).mkdir(parents=True, exist_ok=True)
+        selection = {'transition_states': ['TS1'], 'network': str(tmp_path / folder / 'network0_reduced.py')}
+        _, offered, _ = _selected_run(monkeypatch, tmp_path, selection)
+        assert _labels(offered) == [('TS1',)]
+
+    def test_a_round_of_another_project_is_read(self, tmp_path, monkeypatch):
+        """Also before this run has made a round."""
+        other = tmp_path / 'other' / 'network1_1' / 'round_0'
+        other.mkdir(parents=True)
+        selection = {'transition_states': ['TS1'], 'network': str(other / 'network0_reduced.py')}
+        _, offered, _ = _selected_run(monkeypatch, tmp_path, selection)
+        assert _labels(offered) == [('TS1',)]
+
     def test_a_selected_entry_the_exploration_does_not_hold_fails_before_qm(self, tmp_path, monkeypatch):
         result, offered, _ = _selected_run(monkeypatch, tmp_path, {'transition_states': ['TS1', 'TS4']},
                                            without={'explored_round0': ('TS4',)})

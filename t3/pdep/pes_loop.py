@@ -51,6 +51,7 @@ file: everything at that boundary flows through ``t3.pdep.parser`` (``ast.parse`
 
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -377,6 +378,32 @@ def _record_round(rounds: list, record: RoundRecord, paths: RoundPaths, logger, 
         (logger or _logger).warning(message)
 
 
+def _is_in_own_round(path: str, project_directory: str, network_id: str) -> bool:
+    """
+    Whether a file is in one of the ``round_<number>`` folders that a run of this network writes.
+
+    A folder such as ``round_0_copy`` is the user's own. Where the file system ignores the case of letters, ``Round_0``
+    is the folder ``round_0``.
+
+    Args:
+        path (str): The path to the file, which need not exist.
+        project_directory (str): The loop's project directory.
+        network_id (str): The stable network identifier.
+
+    Returns:
+        bool: Whether the file is in such a folder.
+    """
+    network_directory = Path(os.path.realpath(project_directory), network_id)
+    for folder in Path(os.path.realpath(path)).parents:
+        number = re.fullmatch('round_(0|[1-9][0-9]*)', folder.name.lower())
+        if number is None:
+            continue
+        own_round = network_directory / f'round_{number[1]}'
+        if folder == own_round or (folder.exists() and own_round.exists() and folder.samefile(own_round)):
+            return True
+    return False
+
+
 def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                  adopted_ts_labels: frozenset | None = None, logger=None) -> PESLoopResult:
     """
@@ -536,8 +563,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
     cap = config.qm.max_transition_states_per_round
     tracker = SelectionTracker() if config.selection == 'all' else None
     if config.selection not in (None, 'all'):
-        own_rounds = os.path.join(os.path.realpath(project_directory), network_id, 'round_')
-        if config.selection.network and os.path.realpath(config.selection.network).startswith(own_rounds):
+        if config.selection.network and _is_in_own_round(config.selection.network, project_directory, network_id):
             raise ValueError(f'Refusing to read the labels of the PES selection in '
                              f'{config.selection.network!r}: this run overwrites that file and may '
                              f'number it anew. Copy it out of the project first.')
