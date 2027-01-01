@@ -249,6 +249,8 @@ class CanteraBase(SimulateAdapter):
     """
 
     cantera_reactor_type: str = ''
+    gas_only = True
+    needs_termination_time = True
 
     def __init__(self,
                  t3: dict,

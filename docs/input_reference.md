@@ -81,7 +81,12 @@ t3:
     num_sa_per_volume_range: 3  # optional, as for temperatures, for volumes, default: 3. Has no effect
                                 # today, since no reactor type takes a range of volumes
     num_sa_per_concentration_range: 3  # optional, as for temperatures, for species concentrations,
-                                       # default: 3. Not for 'CanteraIDT' and 'CanteraRCM'
+                                       # default: 3. An ignition delay time takes no range of them: T3 refuses
+                                       # the input. Use equivalence_ratios for it: they give the amounts of
+                                       # the species with a role, which may then have ranges for RMG.
+                                       # With equivalence_ratios, an ignition delay time takes the mean of a
+                                       # range of the fuel, and does not use a range of an oxidizer or a
+                                       # diluent. T3 warns of it
     modify_concentration_ranges_together: true  # optional, if species concentration is given as a
                                                 # range, whether to vary them together (True) or create
                                                 # combinations (False). Warning: False may result in
@@ -95,7 +100,8 @@ t3:
     adapter: CanteraConstantTP  # *required* (this is how SA is requested)
                                 # Available adapters: 'CanteraConstantTP', 'CanteraConstantHP',
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
-                                # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'
+                                # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'.
+                                # Liquid phase reactors: only 'RMGConstantTP', T3 refuses the others
     atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
                 # at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',
                 # 'CanteraJSR') can pick other species and reactions than before, and can take longer.
@@ -472,7 +478,8 @@ rmg:
   # reactors (List[dict]) (a required block)
   # reactor type: 'gas batch constant T P' or 'liquid batch constant T V'
   # at least one termination criterion must be given per reactor
-  # having a termination_time is recommended (also used for SA simulations)
+  # having a termination_time is recommended. The SA with a Cantera adapter needs one for each reactor, T3
+  # refuses the input otherwise ('CanteraIDT' and 'CanteraRCM' need none, they run up to max_idt)
   # users may specify multiple reactors, but all must be the same phase
   reactors:
     - type: gas batch constant T P
@@ -484,9 +491,10 @@ rmg:
       termination_time: [5, 's']  # allowed units: 'micro-s', 'ms', 's', 'hours', 'days'
       termination_rate_ratio: 0.01
       conditions_per_iteration: 12  # optional, default: 12 (nSims in RMG)
-      idt_mode: matrix  # optional, only used by the Cantera IDT adapter, default: 'matrix'
-                        # 'matrix' = full T_list x P_list x phi_list cartesian product
-                        # 'row'    = zip(T_list, P_list, phi_list) (lists must be same length)
+      idt_mode: matrix  # optional, only used by 'CanteraIDT' and 'CanteraRCM', default: 'matrix'. T and P
+                        # are those of this reactor, and not the T_list and P_list of the SA
+                        # 'matrix' = full T x P x phi cartesian product
+                        # 'row'    = zip(T, P, phi) (lists must be same length)
 
   # model (a required block)
   model:

@@ -1553,6 +1553,7 @@ class InputBase(BaseModel):
             else:
                 if solvents:
                     raise ValueError(f'No solvent species are allowed for gas phase reactors, got: {solvents}')
+            self._check_simulations(is_liquid)
             if self.rmg.model and self.rmg.model.core_tolerance \
                     and self.t3.options and self.t3.options.max_T3_iterations:
                 core_tol = self.rmg.model.core_tolerance
@@ -1563,3 +1564,41 @@ class InputBase(BaseModel):
                                          f'cannot be greater than the max number of T3 iterations '
                                          f'({max_iter}).')
         return self
+
+    def _check_simulations(self, is_liquid: bool) -> None:
+        """
+        Refuse, before RMG runs, an input that the simulations of the sensitivity block cannot run.
+
+        Args:
+            is_liquid (bool): Whether the input has a liquid phase reactor.
+
+        Raises:
+            ValueError: If a simulation takes gas phase reactors only and one is a liquid, if it needs a termination
+                time and a reactor has none, or if ignition delay times are asked for with a range of amounts.
+        """
+        sensitivity = self.t3.sensitivity
+        if sensitivity is None:
+            return
+        adapters = list()
+        # The adapter of the block runs only if there is an observable.
+        if sensitivity.adapter is not None and any(spc.observable or spc.SA_observable for spc in self.rmg.species):
+            adapters.append(sensitivity.adapter)
+        if any(observable.lower() == 'idt' for observable in sensitivity.global_observables or list()):
+            adapters.append('CanteraIDT')
+        # Equivalence ratios give the amounts of the species with a role, see CanteraIDT.
+        from_ratios = any(spc.equivalence_ratios for spc in self.rmg.species)
+        ranged = [spc.label for spc in self.rmg.species
+                  if isinstance(spc.concentration, tuple) and not (from_ratios and spc.role is not None)]
+        no_time = any(reactor.termination_time is None for reactor in self.rmg.reactors)
+        for name in adapters:
+            adapter = _registered_simulate_adapters[name]
+            if is_liquid and adapter.gas_only:
+                raise ValueError(f'The simulation adapter {name} simulates gas phase reactors only, and a reactor of '
+                                 f'the input is a liquid. For a liquid, use RMGConstantTP.')
+            if no_time and adapter.needs_termination_time:
+                raise ValueError(f'The simulation adapter {name} runs each reactor up to its termination_time, and a '
+                                 f'reactor of the input has none.')
+            if ranged and not adapter.takes_ranged_amounts:
+                raise ValueError(f'The simulation adapter {name} computes ignition delay times for given mixtures, and '
+                                 f'not for a range of amounts, got a range for: {", ".join(ranged)}. Give the amounts, '
+                                 f'or the roles and the equivalence_ratios.')

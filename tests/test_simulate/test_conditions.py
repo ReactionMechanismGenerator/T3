@@ -4,7 +4,8 @@
 """
 t3 tests test_conditions module
 
-The conditions that the simulations run for the ranges, the lists and the reactors of the input.
+The conditions that the simulations run for the ranges, the lists and the reactors of the input, and the inputs that
+are refused before RMG runs, since a simulation or RMG cannot run them.
 """
 
 import os
@@ -12,8 +13,10 @@ from unittest import mock
 
 import pytest
 
-from t3.common import SIMULATE_TEST_DATA_BASE_PATH
-from t3.schema import RMGReactor, T3Options
+from arc.common import read_yaml_file
+
+from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH
+from t3.schema import InputBase, RMGReactor, T3Options
 from t3.simulate import cantera_pfr
 from t3.simulate.cantera_constant_hp import CanteraConstantHP
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
@@ -217,3 +220,72 @@ def test_a_plug_flow_with_a_temperature_profile_names_its_mixture():
     adapter = _make(CanteraPFRTProfile, dict(T=1000, P=1))
     adapter.simulate()
     assert sum('mixture of this simulation' in line for line in _lines(adapter, 'info')) == 1
+
+
+# ---------------------------------------------------------------------------
+# Inputs that the simulations or RMG cannot run
+# ---------------------------------------------------------------------------
+
+def _input(example, change):
+    """The validated input of an example of T3 after a change."""
+    content = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, example, 'input.yml'))
+    change(content)
+    return InputBase(**content)
+
+
+def _set(sensitivity=None, reactor=None, species=None, drop=()):
+    """A change of the sensitivity block, of the first reactor, without the keys to drop, and of the first species."""
+    def change(content):
+        content['t3']['sensitivity'].update(sensitivity or dict())
+        content['rmg']['reactors'][0].update(reactor or dict())
+        for key in drop:
+            del content['rmg']['reactors'][0][key]
+        content['rmg']['species'][0].update(species or dict())
+    return change
+
+
+def _with_ratios(ar=3.76):
+    """H2 / O2 by equivalence ratios, with a range for the amount of H2 in RMG, and argon with an amount of its own."""
+    def change(content):
+        content['t3']['sensitivity']['global_observables'] = ['IDT']
+        by_label = {spc['label']: spc for spc in content['rmg']['species']}
+        by_label['H2'].update(role='fuel', equivalence_ratios=[0.5, 1.0], concentration=[0.3, 0.6])
+        by_label['O2'].update(role='oxidizer')
+        content['rmg']['species'].append(dict(label='Ar', smiles='[Ar]', reactive=False, concentration=ar))
+    return change
+
+
+H2_RANGE = dict(concentration=[0.3, 0.6])
+BY_CONVERSION = dict(termination_conversion={'H2': 0.5})
+
+
+@pytest.mark.parametrize('example, change, words', [
+    ('liquid_phase', _set(dict(adapter='CanteraConstantTP')), ['CanteraConstantTP', 'liquid', 'RMGConstantTP']),
+    ('liquid_phase', _set(dict(adapter='CanteraIDT')), ['CanteraIDT', 'liquid']),
+    ('liquid_phase', _set(dict(global_observables=['IDT'])), ['CanteraIDT', 'liquid']),
+    ('minimal', _set(dict(adapter='CanteraJSR'), BY_CONVERSION, drop=['termination_time']),
+     ['CanteraJSR', 'termination_time']),
+    ('minimal', _set(dict(global_observables=['IDT']), species=H2_RANGE), ['CanteraIDT', 'H2', 'equivalence_ratios']),
+    ('minimal', _set(dict(adapter='CanteraIDT'), species=H2_RANGE), ['CanteraIDT', 'H2', 'equivalence_ratios']),
+    ('minimal', _set(dict(adapter='CanteraRCM'), species=H2_RANGE), ['CanteraRCM', 'H2', 'equivalence_ratios']),
+    ('minimal', _with_ratios(ar=[1, 2]), ['CanteraIDT', 'range for: Ar.']),
+], ids=['liquid', 'liquid IDT', 'liquid IDT too', 'no time', 'range for IDT', 'range, IDT adapter',
+        'range, RCM adapter', 'range beside the roles'])
+def test_an_input_that_a_simulation_cannot_run_is_refused(example, change, words):
+    """The error names the adapter and what is wrong."""
+    with pytest.raises(ValueError) as e:
+        _input(example, change)
+    assert all(word in str(e.value) for word in words)
+
+
+@pytest.mark.parametrize('example, change', [
+    ('liquid_phase', _set()),
+    ('minimal', _set(dict(adapter='RMGConstantTP'), BY_CONVERSION, drop=['termination_time'])),
+    ('minimal', _set(dict(adapter='CanteraIDT'), BY_CONVERSION, drop=['termination_time'])),
+    ('minimal', _set(species=H2_RANGE)),
+    ('ranged_conditions', _set()),
+    ('minimal', _with_ratios()),
+], ids=['liquid', 'no time, RMG', 'no time, IDT', 'range', 'example', 'range of a species with a role'])
+def test_an_input_that_the_simulations_can_run_is_accepted(example, change):
+    """A limit of one adapter does not stop an input for another one."""
+    assert _input(example, change).rmg.reactors

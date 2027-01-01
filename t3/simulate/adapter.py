@@ -23,6 +23,10 @@ class SimulateAdapter(ABC):
             a given temperature.
         supports_sa_check (bool): Whether T3 can check the coefficients of this adapter against finite differences. Such an
             adapter has ``get_mole_fractions()``, see :class:`t3.simulate.cantera_base.CanteraBase`.
+        gas_only (bool): Whether the adapter simulates gas phase reactors only. This and the next two are checked when
+            the input is read, before RMG runs.
+        needs_termination_time (bool): Whether each reactor needs a termination time.
+        takes_ranged_amounts (bool): Whether the amounts of the species may be ranges.
         sa_second_try (dict, optional): ``None`` if all coefficients of the last simulation have the first absolute
             tolerance. Else the looser one (``atol``), the first one (``first_atol``), the first condition with the
             looser one (``from_condition``), and how many conditions had it (``conditions``).
@@ -32,6 +36,9 @@ class SimulateAdapter(ABC):
     sa_atol_may_crawl: float = 0.0
     energy_on: bool = False
     supports_sa_check: bool = False
+    gas_only: bool = False
+    needs_termination_time: bool = False
+    takes_ranged_amounts: bool = True
     sa_second_try: dict | None = None
 
     def resolve_sa_atol(self, sa_atol: float | None) -> float:

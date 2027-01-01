@@ -227,6 +227,8 @@ class CanteraIDT(SimulateAdapter):
     default_sa_atol = SA_ATOL_ENERGY_ON
     sa_atol_may_crawl = SA_ATOL_ENERGY_ON_MAY_CRAWL
     energy_on = True
+    gas_only = True
+    takes_ranged_amounts = False
 
     def __init__(self,
                  t3: dict,

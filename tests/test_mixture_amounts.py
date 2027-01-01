@@ -14,10 +14,13 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from t3.common import determine_concentrations_by_equivalence_ratios, t3_path
+from t3.common import SIMULATE_TEST_DATA_BASE_PATH, determine_concentrations_by_equivalence_ratios, t3_path
 from t3.main import T3
 from t3.schema import RMG, InputBase
+from t3.simulate.cantera_idt import CanteraIDT
 
+METHANE_MODEL = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_idt_test', 'iteration_4', 'RMG', 'cantera_from_ck',
+                             'chem_annotated.yaml')
 
 # Per molecule of n-octane, stoichiometric combustion takes 12.5 O2, and air brings 3.76 N2 per O2.
 AMOUNTS_PHI_HALF = {'n_octane': 1, 'O2': 25, 'N2': 94}
@@ -147,19 +150,65 @@ def test_amounts_that_fit_no_ratio_give_one_warning(tmp_path):
     assert LINE_PHI_ONE in warning
 
 
-@pytest.mark.parametrize('fuel_smiles, oxygen, reason', [
-    ('CCCCCCCC', [12.5, 25], 'range'),
-    ('CCS', 12.5, 'not C/H/N/O'),
+@pytest.mark.parametrize('fuel_smiles, oxygen, reason, warnings', [
+    ('CCCCCCCC', [12.5, 25], 'range', 1),
+    ('CCS', 12.5, 'not C/H/N/O', 0),
 ], ids=['range', 'no_stoichiometry'])
-def test_amounts_that_cannot_be_compared_are_reported(tmp_path, fuel_smiles, oxygen, reason):
-    """Test that T3 says in one info line that it compared nothing"""
+def test_amounts_that_cannot_be_compared_are_reported(tmp_path, fuel_smiles, oxygen, reason, warnings):
+    """Test that T3 says in one info line that it compared nothing. Of a range it warns too, see the next test"""
     species = get_species({**AMOUNTS_PHI_ONE, 'O2': oxygen})
     species[0]['smiles'] = fuel_smiles
     log = run_t3_init(str(tmp_path), species, ['IDT'])
-    assert 'WARNING' not in log
+    assert log.count('WARNING') == warnings
     lines = [line for line in log.splitlines() if 'were not compared' in line]
     assert len(lines) == 1
     assert reason in lines[0]
+
+
+MEAN = 'For n_octane the mean of its range is taken, 1.5.'
+NOT_USED = ('is not used: the amount follows from the fuel, the equivalence ratio and, for a diluent, its '
+            'diluent_to_oxidizer_ratio.')
+
+
+@pytest.mark.parametrize('ranges, sensitivity, words', [
+    ({'n_octane': [1, 2]}, {'global_observables': ['IDT']}, [MEAN]),
+    ({'O2': [12.5, 25], 'N2': [47, 94]}, {'global_observables': ['IDT']}, [f'The range of O2, N2 {NOT_USED}']),
+    ({'n_octane': [1, 2], 'O2': [12.5, 25]}, {'global_observables': ['IDT']}, [MEAN, f'The range of O2 {NOT_USED}']),
+    ({'n_octane': [1, 2]}, {'adapter': 'CanteraIDT'}, [MEAN]),
+    ({'n_octane': [1, 2]}, {'adapter': 'CanteraRCM'}, [MEAN]),
+    ({'n_octane': [1, 2]}, {'adapter': 'CanteraConstantTP'}, []),
+    ({'n_octane': [1, 2]}, {'global_observables': None}, []),
+], ids=['fuel', 'oxidizer_and_diluent', 'fuel_and_oxidizer', 'by_idt', 'by_rcm', 'by_constant_tp', 'no_ignition'])
+def test_a_range_that_the_ignition_times_do_not_use_is_named(tmp_path, ranges, sensitivity, words):
+    """Test that one warning says what the ignition delay times take in the place of each range, if they are computed"""
+    species = get_species({**AMOUNTS_PHI_ONE, **ranges}) + [{'label': 'OH', 'smiles': '[OH]', 'observable': True}]
+    rmg = get_rmg(species)
+    T3(project='mixture_amounts', project_directory=str(tmp_path), t3={'sensitivity': sensitivity}, rmg=rmg)
+    with open(os.path.join(str(tmp_path), 't3.log')) as f:
+        warnings = f.read().split('WARNING')[1:]
+    assert len(warnings) == bool(words)
+    if words:
+        line = warnings[0].splitlines()[0]
+        assert all(word in line for word in words)
+        assert ('mean' in line, 'not used' in line) == (MEAN in words, words[-1] != MEAN)
+
+
+def test_the_ignition_times_take_what_the_warning_says(tmp_path):
+    """Test that CanteraIDT takes the mean that the warning names for the fuel, and nothing of the other two ranges"""
+    species = [{'label': 'methane', 'smiles': 'C', 'role': 'fuel', 'equivalence_ratios': [0.5, 1.0],
+                'concentration': [1, 2]},
+               {'label': 'O2', 'smiles': '[O][O]', 'role': 'oxidizer', 'concentration': [3, 9]},
+               {'label': 'N2', 'smiles': 'N#N', 'role': 'diluent', 'concentration': [7, 30], 'reactive': False,
+                'diluent_to_oxidizer_ratio': 2}]
+    t3 = T3(project='mixture_amounts', project_directory=str(tmp_path),
+            t3={'sensitivity': {'global_observables': ['IDT']}}, rmg=get_rmg(species))
+    with open(os.path.join(str(tmp_path), 't3.log')) as f:
+        log = f.read()
+    assert 'For methane the mean of its range is taken, 1.5. The range of O2, N2 is not used' in log
+    adapter = CanteraIDT(t3=t3.t3, rmg=t3.rmg, logger=t3.logger, atol=1e-16, rtol=1e-8,
+                         paths={'cantera annotated': METHANE_MODEL, 'figs': str(tmp_path)})
+    assert adapter.get_concentration_combinations() == ([0.5, 1.0], [
+        {'methane(1)': 1.5, 'O2(2)': 6.0, 'N2': 12.0}, {'methane(1)': 1.5, 'O2(2)': 3.0, 'N2': 6.0}])
 
 
 def test_nothing_is_compared_without_an_ignition_delay(tmp_path):
