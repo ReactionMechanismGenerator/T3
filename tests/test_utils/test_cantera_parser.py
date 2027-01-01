@@ -97,23 +97,29 @@ def test_load_species_thermo_comments():
         path=os.path.join(TEST_DATA_BASE_PATH, 'determine_species', 'iteration_2', 'RMG', 'cantera_from_ck', 'chem_annotated.yaml'),
         species_dict_path=os.path.join(TEST_DATA_BASE_PATH, 'determine_species', 'iteration_2', 'RMG', 'chemkin', 'species_dictionary.txt'))
 
+    checked = list()
     for species in species_list:
-        if species.label == 'H2(1)':
+        if species.label == 'H2[1]':
+            checked.append(species.label)
             assert species.thermo_method == ThermoMethod.LIBRARY
             assert species.thermo_source == 'primaryThermoLibrary'
             assert species.thermo_comment == 'Thermo library: primaryThermoLibrary'
-        if species.label == 'H2O(7)':
+        if species.label == 'H2O[7]':
+            checked.append(species.label)
             assert species.thermo_method == ThermoMethod.LIBRARY
             assert species.thermo_source == 'primaryThermoLibrary'
             assert species.thermo_comment == 'Thermo library: primaryThermoLibrary'
-        if species.label == 'HO2(6)':
+        if species.label == 'HO2[6]':
+            checked.append(species.label)
             assert species.thermo_method == ThermoMethod.GAV
             assert species.thermo_source == 'group(O2s-OsH) + group(O2s-OsH) + radical(HOOJ)'
             assert species.thermo_comment == 'Thermo group additivity estimation: group(O2s-OsH) + group(O2s-OsH) + radical(HOOJ)'
-        if species.label == 'OH(4)':
+        if species.label == 'OH[4]':
+            checked.append(species.label)
             assert species.thermo_method == ThermoMethod.GAV
             assert species.thermo_source == 'primaryThermoLibrary + radical(HOJ)'
             assert species.thermo_comment == 'Thermo library: primaryThermoLibrary + radical(HOJ)'
+    assert sorted(checked) == ['H2O[7]', 'H2[1]', 'HO2[6]', 'OH[4]']
 
 
 def test_load_cantera_yaml_file_nonexistent():
