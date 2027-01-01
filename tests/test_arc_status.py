@@ -214,6 +214,38 @@ def test_thermo_marks_all_at_once(tmp_path):
     assert unread is None
 
 
+# The text is typed out, since a text taken from the module would follow every change of it.
+NO_THERMO_NO_CAUSE = "ARC computed no thermo, cause unknown: ARC's log may name it"
+
+
+@pytest.mark.parametrize('fields, expected', [
+    pytest.param({'converged': True, 'thermo': None}, {'s1': NO_THERMO_NO_CAUSE}, id='no cause'),
+    pytest.param({'converged': True, 'thermo': None, 'statmech_failure': {'step': 'thermo', 'cause': 'Arkane failed'}},
+                 {'s1': 'ARC computed no thermo: Arkane failed'}, id='a cause'),
+    pytest.param({'converged': True, 'thermo': None, 'statmech_failure': {'step': 'e0', 'cause': 'Arkane failed'}},
+                 {'s1': NO_THERMO_NO_CAUSE}, id='a cause of another step'),
+    pytest.param({'converged': False, 'thermo': None}, dict(), id='not converged'),
+    pytest.param({'thermo': None}, dict(), id='convergence not said'),
+    pytest.param({'converged': True, 'thermo': {'h298_kj_mol': 1.0}}, dict(), id='thermo with a value'),
+    pytest.param({'converged': True}, dict(), id='thermo not said'),
+])
+def test_no_thermo_is_named(tmp_path, fields, expected):
+    """Test that a species that converged and has a thermo of null is named, with the cause that ARC recorded, if any"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'species': [arc_output_record('s1', **fields)]})
+    assert read_arc_thermo_marks(path=path) == (dict(), expected, None)
+
+
+def test_no_thermo_is_named_in_a_record_without_the_marks(tmp_path):
+    """Test the record of an older ARC, which writes neither the marks nor a cause"""
+    path = os.path.join(tmp_path, 'output.yml')
+    save_yaml_file(path=path, content={'species': [{'label': 's1', 'converged': True, 'thermo': None}]})
+    marks, thermo_failures, unread = read_arc_thermo_marks(path=path)
+    assert marks == dict()
+    assert thermo_failures == {'s1': NO_THERMO_NO_CAUSE}
+    assert 'lack aec_method_mismatch, conformer_verified, conformer_change_pending.' in unread
+
+
 def test_arc_verdict_rate_failures(tmp_path):
     """Test that only a reaction whose record says that it has no rate is named, also beside malformed records"""
     path = os.path.join(tmp_path, 'output.yml')

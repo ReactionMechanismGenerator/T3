@@ -4,11 +4,13 @@
 t3 tests test_main module
 """
 
+import copy
 import datetime
 import os
 import shutil
 import re
 import subprocess
+from types import SimpleNamespace
 from unittest import mock
 
 import cantera as ct
@@ -16,14 +18,19 @@ import numpy as np
 import pytest
 import yaml
 
-from arc.common import read_yaml_file, save_yaml_file
+from arc import scheduler as arc_scheduler
+from arc.common import initialize_job_types, read_yaml_file, save_yaml_file
+from arc.level import Level
 from arc.molecule.molecule import Molecule
+from arc.reaction import ARCReaction
+from arc.species.converter import str_to_xyz
+from arc.species.species import ARCSpecies
 
 from t3.chem import T3_SPECIES_METADATA_KEYS, T3Reaction, T3Species, T3Status, ThermoMethod
 from t3.common import TEST_DATA_BASE_PATH, EXAMPLES_BASE_PATH
 from t3.pdep.cache import write_sa_cache_metadata
 from t3.pdep.join import JOIN_STATUS_NOT_QUEUED, JOIN_STATUS_QUEUED
-from tests.common import run_minimal
+from tests.common import pass_as_arcs_scheduler, run_minimal
 from tests.test_pdep._wiring_helpers import (NETWORK_NAME,
                                              build_pdep_rxns_to_explore,
                                              build_sa_dict,
@@ -31,6 +38,7 @@ from tests.test_pdep._wiring_helpers import (NETWORK_NAME,
                                              candidate_sa_path,
                                              network_path,
                                              )
+from tests.test_simulate.test_sensitivity_accuracy import CrawlingNetwork, StandingNetwork
 import t3.main as t3_main
 from t3.main import (T3,
                      RMGRunStatus,
@@ -41,8 +49,10 @@ from t3.main import (T3,
                      get_reaction_by_index,
                      get_species_label_by_structure)
 from t3.runners import rmg_runner as rmg_runner_module
+from t3.simulate import sa_check
 from t3.simulate.factory import simulate_factory
 from t3.utils.arc_status import NOTHING_RECORDED
+from t3.utils.cantera_network import SolverStalledError
 from t3.utils.rmg_shim import (Arrhenius,
                                Entry,
                                Library,
@@ -84,12 +94,15 @@ t3_minimal = {'options': {'all_core_reactions': False,
                               'SA_threshold': 0.01,
                               'adapter': 'CanteraConstantTP',
                               'adaptive_perturbation': False,
-                              'atol': 1e-06,
+                              'atol': None,
+                              'atol_second_try_factor': 100,
+                              'check_coefficients': True,
                               'delta_h': 0.1,
                               'delta_k': 0.05,
                               'experimental_idt_path': None,
                               'global_observables': None,
                               'idt_criterion': 'max_dOHdt',
+                              'idt_sa_end_slope': 0.1,
                               'idt_sa_method': 'brute_force',
                               'idt_sa_top_rop_reactions': None,
                               'idt_sa_top_rop_species': None,
@@ -673,6 +686,83 @@ def test_process_arc_run(copy_test_data):
             os.remove(t3.paths['ARC finalization marker'])
 
 
+class StoppedARC:
+    """A stand-in for ARC that breaks before it writes anything."""
+    def __init__(self, **kwargs):
+        pass
+
+    def as_dict(self) -> dict:
+        """What T3 writes as ARC's input file."""
+        return dict()
+
+    def execute(self):
+        """Break at the start of the run."""
+        raise RuntimeError('ARC was stopped')
+
+
+def _t3_with_a_complete_arc_run(copy_test_data, monkeypatch) -> tuple[T3, list[str]]:
+    """Return a T3 object whose ARC run of iteration 2 is complete and processed, and the list that its log goes to."""
+    t3 = run_minimal(project='T3', project_directory=copy_test_data('process_arc'), iteration=2, set_paths=True)
+    t3.species = {0: T3Species(label='imipramine_ol_2_ket_4', qm_label='imipramine_ol_2_ket_4', smiles='C',
+                               reasons=['reason 1'], t3_status=T3Status.PENDING, t3_index=0, created_at_iteration=1)}
+    t3.process_arc_run()
+    assert t3.species[0].is_converged is True
+    assert os.path.isfile(t3.paths['ARC info']) and os.path.isfile(t3.paths['ARC finalization marker'])
+    messages = list()
+    monkeypatch.setattr(t3.logger, 'log', lambda message, level='info': messages.append(message))
+    monkeypatch.setattr(t3_main, 'ARC', StoppedARC)
+    return t3, messages
+
+
+def test_a_new_arc_run_does_not_leave_the_results_of_the_old_one(copy_test_data, monkeypatch):
+    """ARC ran to its end, is started anew, and breaks before it writes anything: a restart does not take the old results."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    info_path = t3.paths['ARC info']
+    t3.species[0].t3_status = T3Status.PENDING
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(arc_kwargs={'project': 'T3', 'species': list()})
+    with pytest.raises(ValueError, match='ARC did not save a project_info.yml'):
+        t3.handle_arc_finalization_restart(2)
+    assert t3.species[0].t3_status is T3Status.PENDING
+    assert len([message for message in messages if info_path in message and 'Removed' in message]) == 1
+
+
+def test_arc_restarted_from_its_own_file_keeps_its_info_file(copy_test_data, monkeypatch):
+    """A restart of ARC from its restart file goes on with the same run, so the info file stays, and nothing is logged on it."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'T3', 'species': list()})
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    assert os.path.isfile(t3.paths['ARC info'])
+    assert not any('Removed' in message for message in messages)
+
+
+@pytest.mark.parametrize('written, is_its_own', [('as a relative path', True), ('through a link to its folder', True),
+                                                 ('through a link to the file', True), ('as a file elsewhere', False)])
+def test_last_round_arc_restarted_by_another_path(copy_test_data, monkeypatch, tmp_path, written, is_its_own):
+    """The info file stays if ARC goes on from its own restart file, and goes for a file of the same name elsewhere."""
+    t3, messages = _t3_with_a_complete_arc_run(copy_test_data, monkeypatch)
+    own_path, info_path = t3.paths['ARC restart'], t3.paths['ARC info']
+    save_yaml_file(path=own_path, content={'project': 'T3', 'species': list()})
+    elsewhere = str(tmp_path / 'elsewhere')
+    path = os.path.join(elsewhere, os.path.basename(own_path))
+    if written == 'as a relative path':
+        path = os.path.relpath(own_path)
+    elif written == 'through a link to its folder':
+        os.symlink(os.path.dirname(own_path), elsewhere)
+    else:
+        os.makedirs(elsewhere)
+        if is_its_own:
+            os.symlink(own_path, path)
+        else:
+            shutil.copy(own_path, path)
+    assert path != own_path and os.path.isfile(path)
+    with pytest.raises(RuntimeError, match='ARC was stopped'):
+        t3.run_arc(input_file_path=path)
+    assert os.path.isfile(info_path) == is_its_own
+    assert any('Removed' in message and info_path in message for message in messages) != is_its_own
+
+
 def run_process_arc_and_capture_log(copy_test_data, monkeypatch, status_content: str | None) -> list[str]:
     """
     Run the real ``process_arc_run()`` on a copy of the ``process_arc`` fixture and return the log.
@@ -758,14 +848,15 @@ def arc_thermo_record(label: str, **fields) -> dict:
             'conformer_change_pending': None, 'statmech_failure': None, **fields}
 
 
-def write_thermo_library(path: str, entries: dict[str, str]):
-    """Write an RMG thermo library with one entry per label, from a {label: SMILES} table."""
+def write_thermo_library(path: str, entries: dict[str, str], h298: dict[str, float] | None = None):
+    """Write an RMG thermo library with one entry per label, from a {label: SMILES} table and, if given, one of H298."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     library = Library(name='lib', longDesc='levels of theory')
     for i, (label, smiles) in enumerate(entries.items()):
         library.entries.append(Entry(index=i + 1, label=label, molecule=Molecule(smiles=smiles).to_adjacency_list(),
                                      thermo=ThermoData(Tdata=([300.0, 1000.0], 'K'), Cpdata=([3.0, 10.0], 'cal/(mol*K)'),
-                                                       H298=(-20.0 - i, 'kcal/mol'), S298=(50.0, 'cal/(mol*K)'))))
+                                                       H298=((h298 or dict()).get(label, -20.0 - i), 'kcal/mol'),
+                                                       S298=(50.0, 'cal/(mol*K)'))))
     with open(path, 'w') as f:
         f.write(write_library_to_string(library))
 
@@ -931,6 +1022,33 @@ def test_refined_thermo_left_out_without_a_known_cause(tmp_path):
     assert_other_species_is_refined(t3)
 
 
+# What T3 says if ARC's output has a thermo of null for a species that converged, and no cause.
+NO_THERMO_NO_CAUSE = "ARC computed no thermo, cause unknown: ARC's log may name it"
+
+
+def test_no_thermo_is_told_to_the_user(tmp_path):
+    """Test that T3 says that ARC computed no thermo if ARC's output shows it, in the warning and in the stored cause"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, converged=True, thermo=None),
+                                             arc_thermo_record(OTHER, converged=True, thermo={'h298_kj_mol': 1.0})],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    assert_left_out(t3, f'({NO_THERMO_NO_CAUSE})')
+    assert t3.species[0].status_cause == NO_THERMO_NO_CAUSE
+    assert_other_species_is_refined(t3)
+
+
+def test_no_thermo_is_told_after_a_mark(tmp_path):
+    """Test that a mark on the thermo stands before the fact that there is none"""
+    t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, converged=True, thermo=None, **MISMATCH),
+                                             arc_thermo_record(OTHER)],
+                          entries={OTHER: OTHER_SMILES})
+    t3.process_arc_run()
+    cause = f'the energy and the atom energies are of two methods: gfn2 and cbs-qb3; {NO_THERMO_NO_CAUSE}'
+    assert_left_out(t3, f'({cause})')
+    assert t3.species[0].status_cause == cause
+    assert_other_species_is_refined(t3)
+
+
 def test_refined_thermo_without_a_library_file(tmp_path):
     """Test an ARC run that left every species out and wrote no thermo library"""
     t3 = build_thermo_run(tmp_path, records=[arc_thermo_record(JUDGED, **MISMATCH), arc_thermo_record(OTHER, **UNVERIFIED)],
@@ -1085,6 +1203,481 @@ def test_refined_thermo_no_mark(tmp_path, fields):
     assert thermo_warnings(t3) == []
     assert_other_species_is_refined(t3)
     assert JUDGED in read_thermo_library(t3.paths['shared T3 thermo lib'])
+
+
+# A species that ARC computes in two iterations of one project. The two values and the two marks differ, so that a test
+# can tell from which run a value or a cause is.
+FIRST_VALUE, SECOND_VALUE, OTHER_VALUE = -11.0, -22.0, -5.0
+RESULT_MARKS = {1: MISMATCH, 2: UNVERIFIED}
+MARK_CAUSES = {1: 'the energy and the atom energies are of two methods: gfn2 and cbs-qb3',
+               2: 'a lower conformer is known and was not reached: the opt job of conformer 3 failed'}
+MARKED_CAUSES = {run: f"ARC marked its thermo, which is in this project's library: {cause}"
+                 for run, cause in MARK_CAUSES.items()}
+OTHER_LABEL = 's7_CH4O'
+
+
+def write_thermo_result(t3: T3, result: str, entry_label: str = JUDGED):
+    """
+    Write the files of the ARC run of the present iteration, 1 or 2, which computed the judged species and the other one.
+    The other species always has a clean value, a new one in each iteration.
+
+    Args:
+        t3 (T3): The T3 object, with its species, iteration and paths set.
+        result (str): What ARC has for the judged species: 'clean', 'marked' (an entry with a mark), 'left out' (no
+                      entry, for a mark) or 'failed' (no success and no entry).
+        entry_label (str): The label of the judged species in ARC's thermo library and of its record with the mark.
+    """
+    mark = RESULT_MARKS[t3.iteration] if result in ('marked', 'left out') else dict()
+    records = [arc_thermo_record(label, **(mark if label == entry_label else dict()))
+               for label in dict.fromkeys([entry_label, JUDGED, OTHER])]
+    write_arc_thermo_run(t3, records=records, entries={})
+    judged_entry = {entry_label: JUDGED_SMILES} if result in ('clean', 'marked') else dict()
+    write_thermo_library(path=t3.paths['ARC thermo lib'], entries={**judged_entry, OTHER: OTHER_SMILES},
+                         h298={entry_label: FIRST_VALUE if t3.iteration == 1 else SECOND_VALUE,
+                               OTHER: OTHER_VALUE - t3.iteration + 1})
+    if result == 'failed':
+        info = read_yaml_file(t3.paths['ARC info'])
+        info['species'][0]['success'] = False
+        save_yaml_file(path=t3.paths['ARC info'], content=info)
+        save_yaml_file(path=t3.paths['ARC status'],
+                       content={JUDGED: {'job_types': {'opt': False}, 'errors': f'no luck in iteration {t3.iteration}'}})
+
+
+def take_first_result(tmp_path, result: str, entry_label: str = JUDGED, **judged_kwargs) -> T3:
+    """Return a T3 object that took a first result for the judged species, and that is now in iteration 2."""
+    t3 = build_thermo_run(tmp_path, records=None, entries={}, **judged_kwargs)
+    write_thermo_result(t3, result, entry_label=entry_label)
+    t3.process_arc_run()
+    t3.iteration = 2
+    t3.set_paths()
+    return t3
+
+
+def read_values(path: str) -> dict[str, float]:
+    """Return H298 of each entry of a thermo library by its label, in the order of the file; empty without a file."""
+    if not os.path.isfile(path):
+        return dict()
+    with open(path) as f:
+        return {entry.label: entry.thermo.H298[0] for entry in parse_rmg_library(f.read()).entries}
+
+
+def take_results(t3: T3) -> str:
+    """Let T3 take the results of the ARC run of the present iteration, and return what it logged meanwhile."""
+    log = read_t3_log(t3)
+    t3.process_arc_run()
+    return read_t3_log(t3)[len(log):]
+
+
+def lines_on_two_results(log: str) -> list[str]:
+    """Return the lines of a log on a species whose thermo is not refined, or that has a value of an earlier iteration."""
+    return [line for line in log.splitlines() if line.startswith('WARNING: The thermo of species ') or 'earlier iteration' in line]
+
+
+REPLACED_LINE = f'The thermo of {JUDGED} takes the place of the value of an earlier iteration, which ARC had marked as not ' \
+                f'reliable.'
+KEPT_LINE = f'ARC has no reliable thermo of species {JUDGED} this time. Its value of an earlier iteration stays in the ' \
+            f'library of this project.'
+NOT_IN_LINE = f'WARNING: The thermo of species {JUDGED} is still not refined: the value that ARC computed this time did ' \
+              f'not get into the library of this project. The cause from before stays: {MARKED_CAUSES[1]}.'
+MARKED_LINE = f'WARNING: The thermo of species {JUDGED} is not counted as refined: ARC marked it in its thermo library ' \
+              f"({MARK_CAUSES[2]}). It is kept in this project's library only, not in the shared library."
+LEFT_OUT_LINE = f'WARNING: The thermo of species {JUDGED} is not refined: ARC left it out of its thermo library ' \
+                f'({MARK_CAUSES[2]}). RMG will use its own estimate.'
+RESULTS = ['clean', 'marked', 'left out', 'failed']
+
+
+@pytest.mark.parametrize('first, second, status, cause, own, shared, lines', [
+    pytest.param(*row, id=f'{row[0]} then {row[1]}') for row in [
+        ('marked', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, [REPLACED_LINE]),
+        ('marked', 'marked', T3Status.SKIPPED, MARKED_CAUSES[1], FIRST_VALUE, None, [KEPT_LINE]),
+        ('marked', 'left out', T3Status.SKIPPED, MARKED_CAUSES[1], FIRST_VALUE, None, [KEPT_LINE]),
+        ('marked', 'failed', T3Status.SKIPPED, MARKED_CAUSES[1], FIRST_VALUE, None, [KEPT_LINE]),
+        ('clean', 'clean', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, []),
+        ('clean', 'marked', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, [KEPT_LINE]),
+        ('clean', 'left out', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, [KEPT_LINE]),
+        ('clean', 'failed', T3Status.CONVERGED, None, FIRST_VALUE, FIRST_VALUE, [KEPT_LINE]),
+        ('left out', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, []),
+        ('left out', 'marked', T3Status.SKIPPED, MARKED_CAUSES[2], SECOND_VALUE, None, [MARKED_LINE]),
+        ('failed', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, []),
+        ('failed', 'marked', T3Status.SKIPPED, MARKED_CAUSES[2], SECOND_VALUE, None, [MARKED_LINE]),
+    ]])
+def test_second_result_state_and_value(tmp_path, first, second, status, cause, own, shared, lines):
+    """The state of a species that ARC computed twice agrees with its value in the project's own library."""
+    t3 = take_first_result(tmp_path, first)
+    write_thermo_result(t3, second)
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (status, cause)
+    own_values, shared_values = read_values(t3.paths['T3 thermo lib']), read_values(t3.paths['shared T3 thermo lib'])
+    assert (own_values.get(JUDGED), shared_values.get(JUDGED)) == (own, shared)
+    assert lines_on_two_results(log) == lines
+    failed_lines = [line for line in log.splitlines() if line.startswith(f'0: {JUDGED} ')]
+    assert len(failed_lines) == (1 if second == 'failed' else 0)
+    assert all('status: Failed' in line and 'no luck in iteration 2' in line for line in failed_lines)
+    # The other species of the two runs keeps its first value.
+    assert (t3.species[1].t3_status, t3.species[1].status_cause) == (T3Status.CONVERGED, None)
+    assert own_values[OTHER] == shared_values[OTHER] == OTHER_VALUE
+    assert set(own_values) == {JUDGED, OTHER}
+
+
+@pytest.mark.parametrize('marked_beside', [False, True], ids=['clean entry alone', 'marked entry of ARC beside it'])
+def test_second_result_under_another_label(tmp_path, marked_beside):
+    """A clean value takes the place of a marked one of the same structure that has another label."""
+    t3 = take_first_result(tmp_path, 'marked', entry_label=OTHER_LABEL)
+    assert read_values(t3.paths['T3 thermo lib']) == {OTHER_LABEL: FIRST_VALUE, OTHER: OTHER_VALUE}
+    write_thermo_result(t3, 'clean')
+    if marked_beside:
+        output_path = os.path.join(t3.paths['ARC'], 'output', 'output.yml')
+        output = read_yaml_file(output_path)
+        output['species'].append(arc_thermo_record(OTHER_LABEL, **UNVERIFIED))
+        save_yaml_file(path=output_path, content=output)
+        write_thermo_library(path=t3.paths['ARC thermo lib'],
+                             entries={OTHER_LABEL: JUDGED_SMILES, JUDGED: JUDGED_SMILES, OTHER: OTHER_SMILES},
+                             h298={OTHER_LABEL: -33.0, JUDGED: SECOND_VALUE})
+    log = take_results(t3)
+    values = read_values(t3.paths['T3 thermo lib'])
+    assert values == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+    assert list(values) == [JUDGED, OTHER]
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert read_values(t3.paths['shared T3 thermo lib']) == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+    assert lines_on_two_results(log) == [REPLACED_LINE]
+
+
+def read_file(path: str) -> bytes | None:
+    """Return the content of a file, ``None`` if there is none."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+@pytest.mark.parametrize('states_were_stored', [True, False], ids=['died before the end marker', 'died before the states'])
+@pytest.mark.parametrize('second', RESULTS)
+@pytest.mark.parametrize('first', RESULTS)
+def test_second_result_taken_twice(tmp_path, first, second, states_were_stored):
+    """T3 died after it wrote the libraries of the second run. The next T3 takes the same results, and nothing moves."""
+    t3 = take_first_result(tmp_path, first)
+    store_path = os.path.join(t3.project_directory, 'species.yml')
+    store_before = read_file(store_path)
+    write_thermo_result(t3, second)
+    take_results(t3)
+
+    def read_all(project: T3) -> tuple:
+        return [(species.t3_status, species.status_cause) for species in project.species.values()], \
+            read_file(project.paths['T3 thermo lib']), read_file(project.paths['shared T3 thermo lib'])
+
+    after_the_first_time = read_all(t3)
+    os.remove(t3.paths['ARC finalization marker'])
+    if not states_were_stored:
+        with open(store_path, 'wb') as f:
+            f.write(store_before)
+    restarted = open_thermo_project(tmp_path, iteration=2)
+    restarted.species = dict()
+    restarted.load_species_and_reactions()
+    log = take_results(restarted)
+    assert read_all(restarted) == after_the_first_time
+    assert read_values(restarted.paths['T3 thermo lib'])[OTHER] == OTHER_VALUE
+    has_an_earlier_value = first in ('clean', 'marked') and second != 'clean'
+    assert [line for line in lines_on_two_results(log) if 'earlier iteration' in line] == \
+        ([KEPT_LINE] if has_an_earlier_value else [])
+
+
+def test_second_result_after_a_run_that_was_not_asked_for_thermo(tmp_path):
+    """A species is converged without an entry if its thermo was not needed. That is no value that could stay."""
+    t3 = take_first_result(tmp_path, 'left out', reasons=['(i 1) no need to compute thermo'])
+    assert t3.species[0].t3_status == T3Status.CONVERGED
+    assert read_values(t3.paths['T3 thermo lib']) == {OTHER: OTHER_VALUE}
+    t3.species[0].reasons.append('(i 2) All core species')
+    write_thermo_result(t3, 'left out')
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARK_CAUSES[2])
+    assert lines_on_two_results(log) == [LEFT_OUT_LINE]
+
+
+def test_second_result_over_the_end_marker_of_an_older_t3(tmp_path):
+    """The states that an older T3 stored with its end marker are those of this same run: ARC's mark counts."""
+    t3 = take_first_result(tmp_path, 'clean')
+    write_thermo_result(t3, 'marked')
+    with open(t3.paths['ARC finalization marker'], 'w') as f:
+        f.write('ARC finalization completed (v3) at 2026-12-01T00:00:00\n')
+    assert [species.t3_status for species in t3.species.values()] == [T3Status.CONVERGED, T3Status.CONVERGED]
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARKED_CAUSES[2])
+    assert lines_on_two_results(log) == [MARKED_LINE]
+
+
+def test_second_result_of_a_run_whose_mark_was_not_seen(tmp_path):
+    """
+    An older T3 stored the species as converged and died before its end marker, and ARC marked the thermo in this run.
+    The entry in the library is of this same run, so it is no proof of a reliable value.
+    """
+    t3 = take_first_result(tmp_path, 'failed')
+    write_thermo_result(t3, 'marked')
+    t3.process_arc_run()
+    assert read_values(t3.paths['T3 thermo lib']) == {OTHER: OTHER_VALUE, JUDGED: SECOND_VALUE}
+    t3.species[0].t3_status, t3.species[0].status_cause = T3Status.CONVERGED, None
+    os.remove(t3.paths['ARC finalization marker'])
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARKED_CAUSES[2])
+    assert lines_on_two_results(log) == [MARKED_LINE]
+
+
+def test_second_result_is_asked_for_as_a_partner_in_a_reaction(tmp_path, monkeypatch):
+    """T3 hands ARC a species that was skipped for a mark again, inside a reaction, with its thermo asked for."""
+    t3 = take_first_result(tmp_path, 'marked')
+    assert t3.species[0].t3_status == T3Status.SKIPPED
+    t3.species[0].label = 'CH4O'  # T3 makes the label for ARC, s0_CH4O, from this one.
+    r_species = [T3Species(label='OH', smiles='[OH]'), T3Species(label='CH3OH', smiles=JUDGED_SMILES)]
+    p_species = [T3Species(label='H2O', smiles='O'), T3Species(label='CH2OH', smiles='[CH2]O')]
+    t3.add_reaction(T3Reaction(r_species=r_species, p_species=p_species), reasons='(i 2) the most sensitive reaction')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    partners = {species.label: species for species in got['reactions'][0].r_species}
+    assert partners[JUDGED].compute_thermo is True and partners[JUDGED].include_in_thermo_lib is True
+    # ARC computes the reaction from the species on its list only: it is there, once.
+    assert [species.label for species in got['species']].count(JUDGED) == 1
+
+
+def take_the_structure_out_of_arcs_entry(t3: T3):
+    """Leave the judged species an entry in ARC's thermo library that has its label and its thermo, but no structure."""
+    with open(t3.paths['ARC thermo lib']) as f:
+        library = parse_rmg_library(f.read())
+    next(entry for entry in library.entries if entry.label == JUDGED).molecule = None
+    with open(t3.paths['ARC thermo lib'], 'w') as f:
+        f.write(write_library_to_string(library))
+
+
+def break_the_projects_library(t3: T3):
+    """Leave the project a thermo library that cannot be parsed."""
+    with open(t3.paths['T3 thermo lib'], 'a') as f:
+        f.write('\nentry(\n')
+
+
+NOT_GETTING_IN = [pytest.param(take_the_structure_out_of_arcs_entry, id='no structure'),
+                  pytest.param(break_the_projects_library, id='own library cannot be parsed')]
+
+
+@pytest.mark.parametrize('damage', NOT_GETTING_IN)
+def test_second_result_that_does_not_get_in(tmp_path, damage):
+    """A species is not converged by a clean value that did not get into the project's own library."""
+    t3 = take_first_result(tmp_path, 'marked')
+    write_thermo_result(t3, 'clean')
+    damage(t3)
+    library = read_file(t3.paths['T3 thermo lib'])
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.SKIPPED, MARKED_CAUSES[1])
+    assert lines_on_two_results(log) == [NOT_IN_LINE]
+    assert read_file(t3.paths['T3 thermo lib']) == library
+
+
+@pytest.mark.parametrize('second, damage, stands', [
+    pytest.param('clean', None, False, id='marked then clean'),
+    pytest.param('marked', None, True, id='marked then marked'),
+    pytest.param('left out', None, True, id='marked then left out'),
+    pytest.param('failed', None, True, id='marked then failed'),
+    pytest.param('clean', take_the_structure_out_of_arcs_entry, True, id='no structure'),
+    pytest.param('clean', break_the_projects_library, True, id='own library cannot be parsed'),
+])
+def test_second_result_in_the_end_report(tmp_path, second, damage, stands):
+    """T3 ends with a report that calls no species converged while its marked value stands in the project's library."""
+    t3 = take_first_result(tmp_path, 'marked')
+    write_thermo_result(t3, second)
+    if damage is not None:
+        damage(t3)
+    take_results(t3)
+    log = read_t3_log(t3)
+    t3.logger.log_species_summary(species_dict=t3.species)
+    t3.logger.log_refinement_outcome(species_dict=t3.species, reactions_dict=t3.reactions)
+    report = [line for line in read_t3_log(t3)[len(log):].splitlines() if line]
+    state = 'Skipped' if stands else 'Converged'
+    outcome = ['Not refined (1); RMG uses its own estimate unless the cause says otherwise:',
+               f'{JUDGED} (status: Skipped, cause: {MARKED_CAUSES[1]})'] if stands else \
+        ['All 2 species and 0 reactions that T3 asked for were refined.']
+    assert report == ['Species Summary:', '----------------', f'0: {JUDGED} "CO" (status: {state})',
+                      f'1: {OTHER} "CC" (status: Converged)', *outcome]
+    # What the report says is true of the library.
+    marked_value_stands = f'H298=({FIRST_VALUE}, ' in read_file(t3.paths['T3 thermo lib']).decode()
+    assert marked_value_stands is stands
+
+
+# Two ways to a species that is converged while a value that ARC marked, or may have marked, stands in the project's library.
+NOT_ASKED_FOR = {'thermo of a library': {'thermo_method': 'Library'},
+                 'no need of thermo': {'reasons': ['(i 1) no need to compute thermo']}}
+FAILED_BEFORE_LINE = f'The thermo of {JUDGED} takes the place of the value of an earlier iteration. T3 had stored this species ' \
+                     f'as failed, so it is not known whether ARC had marked that value.'
+
+
+def not_wanted_line(run: int, entry_label: str = JUDGED) -> str:
+    """Return the line of the log on a marked value that T3 did not ask for, by the ARC run that gave it."""
+    return f'ARC marked the thermo of {entry_label} as not reliable ({MARK_CAUSES[run]}). T3 did not ask for it, and leaves it ' \
+           f'out of its libraries.'
+
+
+def take_first_result_as_an_older_t3(tmp_path, result: str) -> T3:
+    """Take a first result, and store the species as failed although it may have a value, as an older T3 did."""
+    t3 = take_first_result(tmp_path, result)
+    t3.species[0].t3_status, t3.species[0].status_cause = T3Status.FAILED, 'the jobs of an older T3'
+    return t3
+
+
+@pytest.mark.parametrize('entry_label', [JUDGED, OTHER_LABEL], ids=['own label', 'another label'])
+@pytest.mark.parametrize('judged_kwargs', NOT_ASKED_FOR.values(), ids=NOT_ASKED_FOR.keys())
+@pytest.mark.parametrize('results, value', [
+    pytest.param(results, value, id=' then '.join(results)) for results, value in [
+        (['marked'], None),
+        (['clean'], FIRST_VALUE),
+        (['left out'], None),
+        (['left out', 'marked'], None),
+        (['clean', 'marked'], FIRST_VALUE),
+        (['marked', 'clean'], SECOND_VALUE),
+    ]])
+def test_marked_value_that_nobody_asked_for(tmp_path, results, value, judged_kwargs, entry_label):
+    """A marked value of a species whose thermo T3 did not ask for gets into no library, and a clean one into both."""
+    t3 = take_first_result(tmp_path, results[0], entry_label=entry_label, **judged_kwargs)
+    if len(results) == 2:
+        write_thermo_result(t3, results[1], entry_label=entry_label)
+        t3.process_arc_run()
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    values = {OTHER: OTHER_VALUE} if value is None else {entry_label: value, OTHER: OTHER_VALUE}
+    assert read_values(t3.paths['T3 thermo lib']) == values
+    assert read_values(t3.paths['shared T3 thermo lib']) == values
+    assert [line for line in read_t3_log(t3).splitlines() if line.startswith('ARC marked the thermo of ')] == \
+        [not_wanted_line(run, entry_label) for run, result in enumerate(results, start=1) if result == 'marked']
+    assert thermo_warnings(t3) == []
+
+
+@pytest.mark.parametrize('first, second, status, cause, own, shared, lines', [
+    pytest.param(*row, id=f'{row[0]} then {row[1]}') for row in [
+        ('marked', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, SECOND_VALUE, [FAILED_BEFORE_LINE]),
+        ('marked', 'marked', T3Status.SKIPPED, MARKED_CAUSES[2], FIRST_VALUE, None, [MARKED_LINE]),
+        ('marked', 'left out', T3Status.SKIPPED, MARK_CAUSES[2], FIRST_VALUE, None, [LEFT_OUT_LINE]),
+        ('marked', 'failed', T3Status.FAILED, 'no luck in iteration 2', FIRST_VALUE, None, []),
+        ('clean', 'clean', T3Status.CONVERGED, None, SECOND_VALUE, FIRST_VALUE, [FAILED_BEFORE_LINE]),
+        ('clean', 'marked', T3Status.SKIPPED, MARKED_CAUSES[2], FIRST_VALUE, FIRST_VALUE, [MARKED_LINE]),
+        ('clean', 'left out', T3Status.SKIPPED, MARK_CAUSES[2], FIRST_VALUE, FIRST_VALUE, [LEFT_OUT_LINE]),
+        ('clean', 'failed', T3Status.FAILED, 'no luck in iteration 2', FIRST_VALUE, FIRST_VALUE, []),
+    ]])
+def test_marked_value_of_a_species_that_an_older_t3_stored_as_failed(tmp_path, first, second, status, cause, own, shared, lines):
+    """A clean value takes the place of the old one, of which T3 does not know whether ARC marked it. No other result does."""
+    t3 = take_first_result_as_an_older_t3(tmp_path, first)
+    write_thermo_result(t3, second)
+    log = take_results(t3)
+    assert t3.species[0].t3_status == status
+    if second == 'failed':
+        assert cause in t3.species[0].status_cause
+    else:
+        assert t3.species[0].status_cause == cause
+    with open(t3.paths['T3 thermo lib']) as f:
+        entries = parse_rmg_library(f.read()).entries
+    assert [(entry.index, entry.label, entry.thermo.H298[0]) for entry in entries] == [(1, JUDGED, own), (2, OTHER, OTHER_VALUE)]
+    assert read_values(t3.paths['shared T3 thermo lib']) == \
+        ({OTHER: OTHER_VALUE} if shared is None else {JUDGED: shared, OTHER: OTHER_VALUE})
+    assert lines_on_two_results(log) == lines
+
+
+@pytest.mark.parametrize('first', ['marked', 'clean'])
+@pytest.mark.parametrize('damage', NOT_GETTING_IN)
+def test_review_a_failed_species_whose_new_value_does_not_get_in(tmp_path, damage, first):
+    """The old value still stands in the project's library, so the species is failed as before, and T3 says so."""
+    t3 = take_first_result_as_an_older_t3(tmp_path, first)
+    write_thermo_result(t3, 'clean')
+    damage(t3)
+    library = read_file(t3.paths['T3 thermo lib'])
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.FAILED, 'the jobs of an older T3')
+    assert lines_on_two_results(log) == [NOT_IN_LINE.replace(MARKED_CAUSES[1], 'the jobs of an older T3')]
+    assert read_file(t3.paths['T3 thermo lib']) == library
+
+
+@pytest.mark.parametrize('judged_kwargs', NOT_ASKED_FOR.values(), ids=NOT_ASKED_FOR.keys())
+def test_review_a_failed_species_whose_thermo_nobody_asked_for(tmp_path, judged_kwargs):
+    """ARC computes it this time and has no entry of it. No value was asked for, so none is missing."""
+    t3 = take_first_result(tmp_path, 'failed', **judged_kwargs)
+    assert t3.species[0].t3_status == T3Status.FAILED
+    write_thermo_result(t3, 'left out')
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert lines_on_two_results(log) == []
+
+
+def test_review_a_failed_species_whose_new_value_gets_in(tmp_path):
+    """The new value stands in the project's library, so the species is converged."""
+    t3 = take_first_result_as_an_older_t3(tmp_path, 'marked')
+    assert read_values(t3.paths['T3 thermo lib'])[JUDGED] == FIRST_VALUE
+    write_thermo_result(t3, 'clean')
+    log = take_results(t3)
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert read_values(t3.paths['T3 thermo lib']) == {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+    assert lines_on_two_results(log) == [FAILED_BEFORE_LINE]
+
+
+def test_marked_value_that_covers_two_species(tmp_path):
+    """
+    One marked value covers two species, and T3 asked for the thermo of one. It does not replace a clean value.
+    The second species is put into the store by hand, since no way is known by which T3 makes one.
+    """
+    t3 = take_first_result(tmp_path, 'clean')
+    t3.species[2] = T3Species(label='methanol', key=2, qm_label='s2_CH4O', smiles=JUDGED_SMILES,
+                              thermo_method='Library', reasons=['(i 1) a partner in a reaction'])
+    t3.species[2].t3_status, t3.species[2].status_cause = T3Status.FAILED, 'no luck in iteration 1'
+    write_thermo_result(t3, 'marked')
+    t3.process_arc_run()
+    assert read_values(t3.paths['T3 thermo lib']) == {JUDGED: FIRST_VALUE, OTHER: OTHER_VALUE}
+    states = [(species.t3_status, species.status_cause) for species in t3.species.values()]
+    assert states == [(T3Status.CONVERGED, None)] * 3
+
+
+@pytest.mark.parametrize('states_were_stored', [True, False], ids=['died before the end marker', 'died before the states'])
+@pytest.mark.parametrize('way, first, second', [
+    *[pytest.param(way, 'left out', second, id=f'{way}, {second}') for way in NOT_ASKED_FOR for second in RESULTS[:3]],
+    *[pytest.param(None, first, second, id=f'{first}, stored as failed, {second}') for first in RESULTS[:2] for second in RESULTS],
+])
+def test_marked_value_taken_twice(tmp_path, way, first, second, states_were_stored):
+    """T3 died after it wrote the libraries. The next T3 takes the same results, and no state and no value moves."""
+    t3 = take_first_result(tmp_path, first, **NOT_ASKED_FOR[way]) if way is not None else \
+        take_first_result_as_an_older_t3(tmp_path, first)
+    t3.dump_species_and_reactions()
+    store_path = os.path.join(t3.project_directory, 'species.yml')
+    store_before = read_file(store_path)
+    write_thermo_result(t3, second)
+    take_results(t3)
+
+    def read_all(project: T3) -> tuple:
+        return [(species.t3_status, species.status_cause) for species in project.species.values()], \
+            read_file(project.paths['T3 thermo lib']), read_file(project.paths['shared T3 thermo lib'])
+
+    after_the_first_time = read_all(t3)
+    stands = read_values(t3.paths['T3 thermo lib']).get(JUDGED)
+    if second == 'clean':
+        assert stands == SECOND_VALUE
+    else:
+        assert stands == (None if way is not None else FIRST_VALUE)
+    os.remove(t3.paths['ARC finalization marker'])
+    if not states_were_stored:
+        with open(store_path, 'wb') as f:
+            f.write(store_before)
+    restarted = open_thermo_project(tmp_path, iteration=2)
+    restarted.species = dict()
+    restarted.load_species_and_reactions()
+    log = take_results(restarted)
+    assert read_all(restarted) == after_the_first_time
+    assert 'takes the place' not in log
+
+
+@pytest.mark.parametrize('nobody_asked', [True, False], ids=['nobody asked for it', 'stored as failed'])
+def test_marked_value_in_the_end_report(tmp_path, nobody_asked):
+    """The report at the end calls the species converged, and the marked value of its first result is in no library."""
+    if nobody_asked:
+        t3, values = take_first_result(tmp_path, 'marked', thermo_method='Library'), {OTHER: OTHER_VALUE}
+    else:
+        t3, values = take_first_result_as_an_older_t3(tmp_path, 'marked'), {JUDGED: SECOND_VALUE, OTHER: OTHER_VALUE}
+        write_thermo_result(t3, 'clean')
+        t3.process_arc_run()
+    log = read_t3_log(t3)
+    t3.logger.log_species_summary(species_dict=t3.species)
+    t3.logger.log_refinement_outcome(species_dict=t3.species, reactions_dict=t3.reactions)
+    assert [line for line in read_t3_log(t3)[len(log):].splitlines() if line] == \
+        ['Species Summary:', '----------------', f'0: {JUDGED} "CO" (status: Converged)', f'1: {OTHER} "CC" (status: Converged)',
+         'All 2 species and 0 reactions that T3 asked for were refined.']
+    assert read_values(t3.paths['T3 thermo lib']) == read_values(t3.paths['shared T3 thermo lib']) == values
 
 
 def test_get_current_rmg_tol(minimal_project_directory):
@@ -2077,6 +2670,319 @@ def test_add_reaction_qm_label_round_trip(copy_test_data):
     assert t3.get_reaction_key(label=arc_reported_label) == rxn_key
 
 
+# A reaction of a later iteration in which species of an earlier one take part.
+PARTNER_SMILES = {'OH': '[OH]', 'CH4O': 'CO', 'H2O': 'O', 'CH2OH': '[CH2]O', 'H': '[H]', 'H2': '[H][H]', 'CH3O': 'C[O]',
+                  'O': '[O]', 'HO2': 'O[O]', 'CH4': 'C'}
+FIRST_RXN, SECOND_RXN = 'OH + CH4O <=> H2O + CH2OH', 'H + CH4O <=> H2 + CH2OH'
+HYDROXYL_XYZ = 'O 0.0 0.0 0.0\nH 0.0 0.0 0.97'
+
+
+def make_partner(label: str, **kwargs) -> T3Species:
+    """Return a species of ``PARTNER_SMILES``, with an estimated thermo unless ``kwargs`` says otherwise."""
+    return T3Species(label=label, smiles=PARTNER_SMILES[label], **{'thermo_method': 'GAV', **kwargs})
+
+
+def add_partner_reaction(t3: T3, label: str, **species_kwargs):
+    """Let T3 ask for a new reaction of species of ``PARTNER_SMILES``."""
+    r_species, p_species = ([make_partner(spc, **species_kwargs) for spc in side.split(' + ')]
+                            for side in label.split(' <=> '))
+    reaction = T3Reaction(r_species=r_species, p_species=p_species)
+    key = t3.add_reaction(reaction, reasons=f'(i {t3.iteration}) the most sensitive reaction')
+    assert key is not None
+
+
+def begin_iteration(t3: T3, iteration: int):
+    """Bring T3 to a later iteration, after it took the results of ARC: nothing is queued."""
+    t3.iteration = iteration
+    t3.set_paths()
+    t3.qm['species'], t3.qm['reactions'] = list(), list()
+
+
+def open_partner_project(project_directory, iteration: int = 1) -> T3:
+    """Return a T3 object that has read its store from the disk, and that has nothing queued."""
+    t3 = open_thermo_project(project_directory, iteration=iteration)
+    t3.species, t3.reactions = dict(), dict()
+    t3.load_species_and_reactions()
+    begin_iteration(t3, iteration)
+    return t3
+
+
+def settle(t3: T3, status: T3Status = T3Status.CONVERGED):
+    """Give each species and reaction in the store a state, and a cause if it is not converged."""
+    for entry in list(t3.species.values()) + list(t3.reactions.values()):
+        entry.t3_status = status
+        entry.status_cause = None if status == T3Status.CONVERGED else f'a cause of {entry.qm_label}'
+
+
+def go_to_iteration_2(t3: T3, restarted: bool) -> T3:
+    """Return a T3 object in iteration 2: the same one, or a new one that read the store of the first from the disk."""
+    if not restarted:
+        begin_iteration(t3, 2)
+        return t3
+    t3.dump_species_and_reactions()
+    return open_partner_project(t3.project_directory, iteration=2)
+
+
+def take_first_partner_reaction(project_directory, status: T3Status = T3Status.CONVERGED, restarted: bool = False,
+                                also: str | None = None) -> T3:
+    """
+    Return a T3 object in iteration 2, after ARC had ``FIRST_RXN`` and its four species in iteration 1, and one more
+    reaction with its species if ``also`` names one.
+    """
+    t3 = open_partner_project(project_directory)
+    add_partner_reaction(t3, FIRST_RXN)
+    assert [species.qm_label for species in t3.species.values()] == ['s0_OH', 's1_CH4O', 's2_H2O', 's3_CH2OH']
+    if also is not None:
+        add_partner_reaction(t3, also)
+    settle(t3, status)
+    return go_to_iteration_2(t3, restarted)
+
+
+def read_store(t3: T3) -> dict[int, dict]:
+    """Return all that T3 stores of each species, by its key."""
+    return copy.deepcopy({key: species.as_dict() for key, species in t3.species.items()})
+
+
+def given_again_lines(log: str) -> list[str]:
+    """Return the lines of a log on species that are given to ARC again."""
+    return [line for line in log.splitlines() if 'given to ARC again' in line]
+
+
+def given_again_line(label: str) -> str:
+    """Return the line of the log on one species that is given to ARC again."""
+    return f'Species {label} was given to ARC before. It is given to ARC again, for a reaction in which it takes part.'
+
+
+def check_partners_of_second_reaction(t3: T3, monkeypatch):
+    """Let T3 ask for ``SECOND_RXN``, and check what ARC gets, what T3 stores and what it logs."""
+    before, log = read_store(t3), read_t3_log(t3)
+    add_partner_reaction(t3, SECOND_RXN)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s4_H', 's1_CH4O'], ['s5_H2', 's3_CH2OH'])]
+    assert sorted(species.label for species in got['species']) == ['s1_CH4O', 's3_CH2OH', 's4_H', 's5_H2']
+    after = read_store(t3)
+    assert list(after) == [0, 1, 2, 3, 4, 5]
+    assert {key: after[key] for key in before} == before
+    assert given_again_lines(read_t3_log(t3)[len(log):]) == [given_again_line('s1_CH4O'), given_again_line('s3_CH2OH')]
+
+
+@pytest.mark.parametrize('status', list(T3Status))
+def test_old_partner_in_each_state(tmp_path, monkeypatch, status):
+    """ARC finds each species of the reaction on its list, whatever became of the old ones, and T3's store stays."""
+    t3 = take_first_partner_reaction(tmp_path, status=status)
+    check_partners_of_second_reaction(t3, monkeypatch)
+    assert {species.t3_status for key, species in t3.species.items() if key < 4} == {status}
+
+
+@pytest.mark.parametrize('also, label, sides, given_again', [
+    pytest.param(None, 'OH + CH4O <=> HO2 + CH4', (['s0_OH', 's1_CH4O'], ['s4_HO2', 's5_CH4']),
+                 ['s0_OH', 's1_CH4O'], id='all reactants are old'),
+    pytest.param(None, 'HO2 + CH4 <=> OH + CH4O', (['s4_HO2', 's5_CH4'], ['s0_OH', 's1_CH4O']),
+                 ['s0_OH', 's1_CH4O'], id='all products are old'),
+    pytest.param(SECOND_RXN, 'H + H2O <=> OH + H2', (['s4_H', 's2_H2O'], ['s0_OH', 's5_H2']),
+                 ['s4_H', 's2_H2O', 's0_OH', 's5_H2'], id='all are old'),
+])
+def test_old_partner_on_a_whole_side(tmp_path, monkeypatch, also, label, sides, given_again):
+    """ARC would go on with a reaction that has an empty side: its check looks only at a side that has a species."""
+    t3 = take_first_partner_reaction(tmp_path, also=also)
+    log = read_t3_log(t3)
+    add_partner_reaction(t3, label)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [sides]
+    assert given_again_lines(read_t3_log(t3)[len(log):]) == [given_again_line(spc) for spc in given_again]
+
+
+def test_old_partner_in_three_reactions(tmp_path, monkeypatch):
+    """Three new reactions of one iteration share old species, and one has old species only: each is on the list once."""
+    t3 = take_first_partner_reaction(tmp_path, also=SECOND_RXN)
+    log = read_t3_log(t3)
+    for label in ('OH + CH4O <=> H2O + CH3O', 'H + CH4O <=> H2 + CH3O', 'H + H2O <=> OH + H2'):
+        add_partner_reaction(t3, label)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert len(pass_as_arcs_scheduler(got['species'], got['reactions'])) == 3
+    old = ['s0_OH', 's1_CH4O', 's2_H2O', 's4_H', 's5_H2']
+    assert sorted(species.label for species in got['species']) == old + ['s6_CH3O']
+    assert sorted(given_again_lines(read_t3_log(t3)[len(log):])) == [given_again_line(label) for label in old]
+
+
+def test_old_partner_twice_on_one_side(tmp_path, monkeypatch):
+    """The label of the reaction keeps both of two equal old reactants, and the species is on the list once."""
+    t3 = take_first_partner_reaction(tmp_path)
+    add_partner_reaction(t3, 'OH + OH <=> H2O + O')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert got['reactions'][0].label == 's0_OH + s0_OH <=> s2_H2O + s4_O'
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s0_OH'], ['s2_H2O', 's4_O'])]
+    assert sorted(species.label for species in got['species']) == ['s0_OH', 's2_H2O', 's4_O']
+
+
+def test_old_partner_after_a_new_start_of_t3(tmp_path, monkeypatch):
+    """T3 was started again between the two iterations and read its store from the disk."""
+    check_partners_of_second_reaction(take_first_partner_reaction(tmp_path, restarted=True), monkeypatch)
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['one start', 'new start'])
+@pytest.mark.parametrize('method, reasons, include, compute', [
+    pytest.param('GAV', None, True, True, id='group additivity'),
+    pytest.param('Library', None, False, True, id='library'),
+    pytest.param('GAV', '(i 1) no need to compute thermo', True, False, id='no need')])
+def test_old_partner_asks_for_thermo_as_at_its_first_time(tmp_path, monkeypatch, method, reasons, include, compute, restarted):
+    """The two switches of a species that say what ARC does with its thermo are the same at both times."""
+    t3 = open_partner_project(tmp_path)
+    if reasons is not None:
+        t3.add_species(make_partner('CH4O'), reasons=reasons)
+    add_partner_reaction(t3, FIRST_RXN, thermo_method=method)
+
+    def read_switches() -> tuple[bool, bool]:
+        got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+        found = [species for species in got['species'] if species.label.endswith('_CH4O')]
+        assert len(found) == 1
+        return found[0].include_in_thermo_lib, found[0].compute_thermo
+
+    assert read_switches() == (include, compute)
+    settle(t3)
+    t3 = go_to_iteration_2(t3, restarted)
+    add_partner_reaction(t3, SECOND_RXN, thermo_method=method)
+    assert read_switches() == (include, compute)
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['one start', 'new start'])
+def test_old_partner_keeps_the_geometry_of_the_rmg_block(tmp_path, monkeypatch, restarted):
+    """The geometry that the user gave in the rmg block goes to ARC the second time too, and not into T3's store."""
+    def give_geometry(project: T3):
+        next(species for species in project.rmg['species'] if species['label'] == 'OH')['xyz'] = [HYDROXYL_XYZ]
+
+    def read_geometry(label: str) -> list[dict]:
+        add_partner_reaction(t3, label)
+        got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+        found = [species for species in got['species'] if species.label == 's0_OH']
+        assert len(found) == 1
+        return found[0].conformers
+
+    t3 = open_partner_project(tmp_path)
+    give_geometry(t3)
+    assert read_geometry(FIRST_RXN) == [str_to_xyz(HYDROXYL_XYZ)]
+    settle(t3)
+    t3 = go_to_iteration_2(t3, restarted)
+    give_geometry(t3)
+    before = read_store(t3)[0]
+    assert read_geometry('OH + CH4O <=> H2O + CH3O') == [str_to_xyz(HYDROXYL_XYZ)]
+    assert read_store(t3)[0] == before
+
+
+@pytest.mark.parametrize('asked', [['CH4'], ['OH', 'CH4'], ['OH', 'CH4', 'H2O', 'CH3']],
+                         ids=['one partner', 'both reactants', 'all four'])
+def test_old_partner_of_the_qm_block(minimal_project_directory, monkeypatch, asked):
+    """Species that the qm block asked for in iteration 0 take part in a reaction of iteration 1."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=[{'label': label, 'smiles': RATE_SMILES[label]} for label in asked])
+    assert len(get_queue_of_iteration_0(t3)) == len(asked)
+    del t3.run_arc  # The stand-in of get_queue_of_iteration_0().
+    settle(t3)
+    begin_iteration(t3, 1)
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='(i 1) the most sensitive reaction')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    (reactants, products), = pass_as_arcs_scheduler(got['species'], got['reactions'])
+    assert [sorted(label.split('_')[1] for label in side) for side in (reactants, products)] == [['CH4', 'OH'], ['CH3', 'H2O']]
+    labels = [species.label for species in got['species']]
+    assert sorted(labels) == sorted(species.qm_label for species in t3.species.values()) and len(labels) == 4
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['one start', 'new start'])
+def test_review_the_wish_holds_for_a_partner_in_a_later_reaction(minimal_project_directory, monkeypatch, restarted):
+    """The user wanted no entry of OH in iteration 0. ARC gets it again in a reaction, and is asked for none again."""
+    t3, _, _, _ = build_t3_with_input_species(
+        minimal_project_directory, monkeypatch,
+        species=[{'label': 'OH', 'smiles': '[OH]', 'include_in_thermo_lib': False}, {'label': 'CH4', 'smiles': 'C'}])
+    assert len(get_queue_of_iteration_0(t3)) == 2
+    del t3.run_arc  # The stand-in of get_queue_of_iteration_0().
+    settle(t3)
+    if restarted:
+        t3.dump_species_and_reactions()
+        t3 = open_partner_project(minimal_project_directory)
+        assert len(t3.species) == 2
+    begin_iteration(t3, 1)
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='(i 1) the most sensitive reaction')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    switches = {species.label.split('_')[1]: (species.compute_thermo, species.include_in_thermo_lib)
+                for species in got['species']}
+    # The other two are here for the first time.
+    assert set(switches) == {'OH', 'CH4', 'H2O', 'CH3'}
+    assert (switches['OH'], switches['CH4']) == ((True, False), (True, True))
+
+
+def test_old_partner_is_not_a_species_of_the_same_iteration(tmp_path, monkeypatch):
+    """A species that is new and that was put on the list earlier in this iteration is there once, without a word."""
+    t3 = open_partner_project(tmp_path)
+    t3.add_species(make_partner('CH4O'), reasons='(i 1) All core species')
+    add_partner_reaction(t3, FIRST_RXN)
+    add_partner_reaction(t3, SECOND_RXN)
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert len(pass_as_arcs_scheduler(got['species'], got['reactions'])) == 2
+    assert [species.label for species in got['species']] == ['s0_CH4O', 's1_OH', 's2_H2O', 's3_CH2OH', 's4_H', 's5_H2']
+    assert given_again_lines(read_t3_log(t3)) == []
+
+
+def test_old_partner_beside_entries_that_t3_did_not_read_yet(tmp_path):
+    """Before T3 is executed, its list for ARC may still hold the entries of the user, which are dictionaries."""
+    t3 = open_partner_project(tmp_path)
+    t3.qm['species'] = [{'label': 'hydroperoxyl', 'smiles': 'O[O]'}]
+    add_partner_reaction(t3, FIRST_RXN)
+    add_partner_reaction(t3, SECOND_RXN)
+    assert [species.label for species in t3.qm['species'][1:]] == ['s0_OH', 's1_CH4O', 's2_H2O', 's3_CH2OH', 's4_H', 's5_H2']
+
+
+@pytest.mark.parametrize('first, second, value', [('marked', 'clean', 'second'), ('clean', 'clean', 'first'),
+                                                  ('clean', 'failed', 'first')])
+def test_old_partner_from_its_first_result_to_its_second(tmp_path, monkeypatch, first, second, value):
+    """A species has a result, comes back as a partner in a reaction, reaches ARC, and has a second result."""
+    t3 = take_first_result(tmp_path, first)
+    t3.species[0].label = 'CH4O'  # T3 makes the label for ARC, s0_CH4O, from this one.
+    state = t3.species[0].t3_status, t3.species[0].status_cause
+    add_partner_reaction(t3, FIRST_RXN, thermo_method='Library')
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+    assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s2_OH', JUDGED], ['s3_H2O', 's4_CH2OH'])]
+    judged, = [species for species in got['species'] if species.label == JUDGED]
+    assert judged.compute_thermo is True and judged.include_in_thermo_lib is True
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == state
+
+    write_thermo_result(t3, second)
+    # ARC says nothing about the species that it did not get.
+    info = read_yaml_file(t3.paths['ARC info'])
+    info['species'] = [entry for entry in info['species'] if entry['label'] in [species.label for species in got['species']]]
+    assert len(info['species']) == 4
+    save_yaml_file(path=t3.paths['ARC info'], content=info)
+    t3.process_arc_run()
+    assert (t3.species[0].t3_status, t3.species[0].status_cause) == (T3Status.CONVERGED, None)
+    assert read_values(t3.paths['T3 thermo lib'])[JUDGED] == (FIRST_VALUE if value == 'first' else SECOND_VALUE)
+    assert read_values(t3.paths['shared T3 thermo lib'])[JUDGED] == (FIRST_VALUE if value == 'first' else SECOND_VALUE)
+
+
+def test_old_partner_in_the_end_report(tmp_path):
+    """The report at the end names each species that ARC got again, with the iterations, and no other one."""
+    def read_report(project: T3) -> list[str]:
+        settle(project)
+        log = read_t3_log(project)
+        project.logger.log_refinement_outcome(species_dict=project.species, reactions_dict=project.reactions)
+        return [line for line in read_t3_log(project)[len(log):].splitlines() if line]
+
+    t3 = take_first_partner_reaction(tmp_path)
+    assert read_report(t3) == ['All 4 species and 1 reactions that T3 asked for were refined.']
+    add_partner_reaction(t3, SECOND_RXN)
+    settle(t3)
+    t3.dump_species_and_reactions()
+    t3 = open_partner_project(tmp_path, iteration=3)
+    assert read_report(t3) == ['All 6 species and 2 reactions that T3 asked for were refined.',
+                               'Given to ARC again, for a reaction of a later iteration (2):',
+                               's1_CH4O (iteration 2)',
+                               's3_CH2OH (iteration 2)']
+    add_partner_reaction(t3, 'O + CH4O <=> OH + CH2OH')
+    assert read_report(t3) == ['All 7 species and 3 reactions that T3 asked for were refined.',
+                               'Given to ARC again, for a reaction of a later iteration (3):',
+                               's0_OH (iteration 3)',
+                               's1_CH4O (iterations 2, 3)',
+                               's3_CH2OH (iterations 2, 3)']
+
+
 def test_dump_species(dump_species_path):
     """Test dump species for restart purposes"""
     # create an empty `iteration_5` directory
@@ -2533,16 +3439,21 @@ def _execute(t3: T3, monkeypatch) -> tuple[Exception | None, str]:
         return error, f.read()
 
 
-def _assert_logged_before_the_footer(error: Exception, log: str) -> None:
+def _assert_logged_before_the_footer(error: Exception, log: str, before: tuple[str, ...] = ()) -> None:
     """
     Check that an error is one ERROR line of the log, followed by the footer that ends every T3 run.
 
     Args:
         error (Exception): The error that left ``execute()``.
         log (str): The text of ``t3.log``.
+        before (tuple[str, ...], optional): The texts of all other errors of the log. Each is there once, before this one.
     """
     assert '\n' not in str(error)
-    assert log.count(f'\nERROR: {error}\n') == log.count('ERROR') == 1
+    assert log.count(f'\nERROR: {error}\n') == 1
+    assert log.count('ERROR') == 1 + len(before)
+    for text in before:
+        assert log.count(f'\nERROR: {text}\n') == 1
+        assert log.index(text) < log.index(str(error))
     assert log.index(str(error)) < log.index('T3 execution terminated on')
 
 
@@ -2562,7 +3473,7 @@ def test_t3_timeout_of_rmg_without_a_model_ends_t3(minimal_project_directory, tm
     assert error.rmg_folder == t3.paths['RMG']
     assert error.model_path == t3.paths['cantera annotated']
     assert t3.rmg_exceptions_counter == 0
-    _assert_logged_before_the_footer(error, log)
+    _assert_logged_before_the_footer(error, log, before=('RMG incore timed out after 2s',))
     assert re.search(r'stopped by T3 after \d+ s and wrote no model file \(chem_annotated.yaml\)', str(error))
     assert 'core size at the last save of RMG: 12 species and 34 reactions' in str(error)
     assert t3.paths['RMG'] in str(error)
@@ -2623,6 +3534,62 @@ def test_a_stop_without_a_model_in_the_final_rmg_run_ends_t3(minimal_project_dir
     assert t3.iteration == 2
     assert isinstance(error, t3_main.RMGStoppedWithoutModelError)
     assert error.rmg_folder.endswith(os.path.join('iteration_2', 'RMG'))
+
+
+def _build_t3_whose_rmg_step_raises(project_directory: str, error: Exception) -> T3:
+    """Return a T3 object with one pending species, whose RMG step raises the error."""
+    t3, _ = build_t3_for_loop(project_directory)
+    t3.species = {0: make_ho2(T3Status.PENDING)}
+
+    def raise_in_the_rmg_step(restart_rmg):
+        raise error
+
+    t3.run_rmg = raise_in_the_rmg_step
+    return t3
+
+
+@pytest.mark.parametrize('error', [ValueError('the first line\nthe second line'), ct.CanteraError('of the solver'),
+                                   KeyError('a key')], ids=lambda error: type(error).__name__)
+def test_ended_by_an_error_that_the_log_names(minimal_project_directory, monkeypatch, error):
+    """An error of an iteration is in the log with its traceback, before the end block and the footer. T3 raises it."""
+    t3 = _build_t3_whose_rmg_step_raises(minimal_project_directory, error)
+    raised, log = _execute(t3, monkeypatch)
+    assert raised is error
+    parts = [f'\nERROR: T3 stops on an error. {type(error).__name__}: {error}\n', 'Traceback (most recent call last):',
+             'in raise_in_the_rmg_step', 'Not refined (1);', 'T3 execution terminated on']
+    assert [part for part in parts if part not in log] == []
+    places = [log.index(part) for part in parts]
+    assert places == sorted(places)
+    assert log.count('ERROR: ') == 1
+
+
+def test_ended_by_an_error_before_a_summary_fails(minimal_project_directory, monkeypatch):
+    """If a summary fails after an error of an iteration, T3 raises the first error, with the second as its context."""
+    first, second = ValueError('the first'), RuntimeError('of the summary')
+    t3 = _build_t3_whose_rmg_step_raises(minimal_project_directory, first)
+    monkeypatch.setattr(t3.logger, 'log_species_summary', mock.Mock(side_effect=second))
+    raised, log = _execute(t3, monkeypatch)
+    assert raised is first
+    assert '\nERROR: T3 stops on an error. ValueError: the first\n' in log
+    assert raised.__context__ is second
+
+
+def test_ended_by_an_error_that_cannot_be_logged(minimal_project_directory, monkeypatch):
+    """If the log cannot be written, T3 still raises the error of the iteration."""
+    first = ValueError('the first')
+    t3 = _build_t3_whose_rmg_step_raises(minimal_project_directory, first)
+    monkeypatch.setattr(t3.logger, 'error', mock.Mock(side_effect=OSError('no space left on device')))
+    raised, _ = _execute(t3, monkeypatch)
+    assert raised is first
+
+
+def test_ended_by_an_error_of_a_summary_alone(minimal_project_directory, monkeypatch):
+    """If no error came before, T3 raises the error of the summary."""
+    t3, _ = build_t3_for_loop(minimal_project_directory)
+    error = RuntimeError('of the summary')
+    monkeypatch.setattr(t3.logger, 'log_species_summary', mock.Mock(side_effect=error))
+    raised, _ = _execute(t3, monkeypatch)
+    assert raised is error
 
 
 def _build_t3_with_rmg_folders(project_directory: str,
@@ -3002,6 +3969,7 @@ def write_arc_run(t3: T3,
                   errors: dict[str, str] | None = None,
                   rates: list[str] | None = None,
                   unknown_rate_class: bool = False,
+                  no_entry: list[str] | None = None,
                   ):
     """
     Write the files of an ARC run that ended, in the ARC folder of the current paths of ``t3``.
@@ -3015,6 +3983,7 @@ def write_arc_run(t3: T3,
         errors (dict[str, str]): ARC's errors text per species label.
         rates (list[str]): The reactions with an entry in ARC's kinetics library; ``None`` leaves its folder out.
         unknown_rate_class (bool): Whether the kinetics library also has an entry that T3 cannot read.
+        no_entry (list[str]): The species that are not in ARC's thermo library because ARC was asked for no entry.
     """
     reactions, thermo_failures, errors = reactions or dict(), thermo_failures or dict(), errors or dict()
     output = os.path.join(t3.paths['ARC'], 'output')
@@ -3029,7 +3998,8 @@ def write_arc_run(t3: T3,
     save_yaml_file(path=t3.paths['ARC status'],
                    content={label: {'job_types': {'opt': True}, 'errors': errors.get(label, '')} for label in species})
     entries = {spc.qm_label: spc.mol.to_smiles() for spc in t3.species.values()
-               if species.get(spc.qm_label) and spc.qm_label not in thermo_failures}
+               if species.get(spc.qm_label) and spc.qm_label not in thermo_failures
+               and spc.qm_label not in (no_entry or [])}
     if entries:
         write_thermo_library(path=t3.paths['ARC thermo lib'], entries=entries)
     if rates is not None:
@@ -3196,6 +4166,17 @@ def test_arc_verdict_species_without_thermo_is_settled(minimal_project_directory
                               f'cause: ARC computed no thermo: {NO_THERMO})']
 
 
+def test_no_thermo_is_not_said_of_a_species_that_failed(minimal_project_directory):
+    """ARC has no thermo for a species whose jobs failed either. The cause is that of the jobs alone."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    t3.species = {0: make_ho2(T3Status.PENDING)}
+    write_arc_run(t3, species={'s0_HO2': False}, errors={'s0_HO2': 'SCF failed'})
+    save_yaml_file(path=os.path.join(t3.paths['ARC'], 'output', 'output.yml'),
+                   content={'species': [arc_thermo_record('s0_HO2', converged=False, thermo=None)]})
+    t3.process_arc_run()
+    assert get_states(t3) == {'s0_HO2': (T3Status.FAILED, 'ARC errors: SCF failed')}
+
+
 @pytest.mark.parametrize('failed_from_the_start', [False, True])
 def test_arc_verdict_failed_species_ends_the_loop(minimal_project_directory, monkeypatch, failed_from_the_start):
     """A failed species starts no ARC run without species, and no further RMG run."""
@@ -3293,6 +4274,212 @@ def test_arc_verdict_end_block_at_an_early_end(minimal_project_directory, monkey
     assert end_block(log) == ['Not refined (1); RMG uses its own estimate unless the cause says otherwise:',
                               's0_HO2 (status: Pending, cause: not computed before T3 ended)']
     assert log.index('Iteration 1: one point') < log.index('Not refined (') < log.index('Total T3 execution time:')
+
+
+def test_first_stage_line_at_the_end_of_the_run(minimal_project_directory, monkeypatch):
+    """Of two iterations, the second one has IDT points that ran to a later end: one line for it at the end of T3."""
+    t3, _ = build_t3_for_loop(minimal_project_directory)
+    t3.rmg['model']['core_tolerance'] = [0.1, 0.01]
+    t3.t3['sensitivity'].update({'adapter': None, 'global_observables': ['IDT']})
+    simulated = []
+
+    def fake_simulate_factory(**kwargs):
+        simulated.append((t3.iteration, kwargs['simulate_method']))
+        return mock.Mock(refusal_summary=None, get_sa_coefficients=lambda: None,
+                         partial_ignition_summary='three points ran longer' if t3.iteration == 2 else None)
+
+    monkeypatch.setattr(t3_main, 'simulate_factory', fake_simulate_factory)
+    t3.execute()
+    assert simulated == [(1, 'CanteraIDT'), (2, 'CanteraIDT')]
+    with open(os.path.join(t3.project_directory, 't3.log')) as f:
+        log = f.read()
+    assert re.findall(r'Iteration (\d+): (.*)', log) == [('2', 'three points ran longer')]
+    assert log.index('three points ran longer') < log.index('Total T3 execution time:')
+
+
+def _execute_with_sa(project_directory: str,
+                     monkeypatch,
+                     bad_runs: int,
+                     network: type = CrawlingNetwork,
+                     mismatches: int = 0,
+                     idt: bool = True,
+                     **sensitivity,
+                     ) -> SimpleNamespace:
+    """
+    Execute two iterations of T3 with its own simulations and with stand-ins for RMG and ARC. The model of both
+    iterations is that of the stand-in for RMG, H is the observable, and the mixture ignites. ARC computes nothing, so
+    what is picked in iteration 1 can be picked in iteration 2 again.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        bad_runs (int): How many runs of the simulation for the observables have the bad ``network`` in iteration 2.
+        network (type, optional): The class of the bad network.
+        mismatches (int, optional): How many coefficients of iteration 2 the check calls a mismatch.
+        idt (bool, optional): Whether ignition times are asked for too.
+        **sensitivity: Further keys of the ``sensitivity`` block.
+
+    Returns:
+        SimpleNamespace: The T3 object, the ``error`` that left ``execute()``, the ``log``, and per iteration the
+        ``networks`` of the simulation for the observables, the ``sa_dict`` at the picks, the ``idt`` adapter, and the
+        ``paths``.
+    """
+    t3, _ = build_t3_for_loop(project_directory, max_iterations=2)
+    t3.rmg['model']['core_tolerance'] = [0.1, 0.01]
+    t3.rmg['reactors'][0]['termination_time'] = [0.5, 's']  # It ignites at 0.189 s.
+    for species in t3.rmg['species']:
+        species['SA_observable'] = species['label'] == 'H'
+    t3.t3['sensitivity'].update({'adapter': 'CanteraConstantUV', 'global_observables': ['IDT'] if idt else None,
+                                 'max_sa_workers': 1, 'idt_sa_top_rop_reactions': 2, 'idt_sa_top_rop_species': 1,
+                                 **sensitivity})
+    run = SimpleNamespace(t3=t3, error=None, networks=dict(), sa_dict=dict(), idt=dict(), paths=dict())
+    t3.run_arc = lambda arc_kwargs: arc_kwargs.update({'species': list(), 'reactions': list()})
+    t3.process_arc_run = lambda: None
+    real_network, real_find_mismatches = ct.ReactorNet, sa_check.find_mismatches
+    real_picks = t3.determine_species_and_reactions_to_calculate
+
+    def make_adapter(**kwargs):
+        run.paths[t3.iteration] = kwargs['paths']
+        adapter = simulate_factory(**kwargs)
+        if kwargs['simulate_method'] == 'CanteraIDT':
+            run.idt[t3.iteration] = adapter
+            return adapter
+        real_simulate, made = adapter.simulate, list()
+        run.networks[t3.iteration] = made
+
+        def make_network(reactors):
+            is_bad = t3.iteration == 2 and len(made) < bad_runs
+            made.append((network if is_bad else real_network)(reactors))
+            return made[-1]
+
+        def simulate():
+            with mock.patch.object(ct, 'ReactorNet', side_effect=make_network):
+                real_simulate()
+
+        adapter.simulate = simulate
+        return adapter
+
+    def pick():
+        run.sa_dict[t3.iteration] = t3.sa_dict
+        return real_picks()
+
+    monkeypatch.setattr(t3_main, 'simulate_factory', make_adapter)
+    monkeypatch.setattr(sa_check, 'find_mismatches', lambda checks, threshold: checks[:mismatches]
+                        if mismatches and t3.iteration == 2 else real_find_mismatches(checks, threshold))
+    t3.determine_species_and_reactions_to_calculate = pick
+    try:
+        t3.execute()
+    except Exception as e:
+        run.error = e
+    with open(os.path.join(project_directory, 't3.log')) as f:
+        run.log = f.read()
+    return run
+
+
+def _reasons_of_the_observable(t3: T3) -> list[str]:
+    """The reasons of T3's species and reactions that come from the coefficients of H."""
+    return [reason for entry in list(t3.species.values()) + list(t3.reactions.values()) for reason in entry.reasons
+            if ' for H(3)' in reason]
+
+
+def _sa_file(run: SimpleNamespace, iteration: int) -> dict:
+    """The content of the file with the coefficients of an iteration."""
+    return read_yaml_file(run.paths[iteration]['SA coefficients'])
+
+
+def _assert_goes_on_without_sa(run: SimpleNamespace, reason: str) -> None:
+    """
+    T3 came to its normal end. Iteration 1 has coefficients and picks from them; iteration 2 has none, says so with the
+    ``reason`` in its file and in the log, and has its ignition time and the sensitivities of that.
+    """
+    assert run.error is None
+    assert run.sa_dict[1]['kinetics'] and run.sa_dict[2] is None
+    reasons = _reasons_of_the_observable(run.t3)
+    assert reasons and all(reason_of_pick.startswith('(i 1) ') for reason_of_pick in reasons)
+    assert sorted(_sa_file(run, 1)) == ['conditions', 'metadata']
+    content = _sa_file(run, 2)
+    assert list(content) == ['metadata'] and content['metadata']['iteration'] == 2
+    assert reason in content['metadata']['no_coefficients']
+    idt = run.idt[2]
+    assert idt.reactor_idt_dict[0][0][1.0][1000.0] == pytest.approx(0.189, rel=1e-2)
+    assert idt.idt_sa_dict['kinetics']['IDT'][0][0][1.0][1000.0]
+    assert os.path.isfile(run.paths[2]['SA IDT dict'])
+    errors = [line for line in run.log.splitlines() if line.startswith('ERROR: T3 goes on without ')]
+    assert len(errors) == 1 and 'of H in iteration 2' in errors[0] and reason in errors[0]
+    assert "T3's sa_dict was None" not in run.log
+    end = run.log[run.log.index('Reactions Summary:'):]
+    assert len(re.findall(r'Iteration 2: .*sensitivity coefficients of H', end)) == 1 and 'Iteration 1:' not in end
+    # What a later reader gets from this file is "none" too, also if it has other coefficients at hand.
+    run.t3.paths, run.t3.sa_dict = run.paths[2], run.sa_dict[1]
+    run.t3.load_sa_coefficients()
+    assert run.t3.sa_dict is None
+
+
+def test_without_sa_t3_goes_on_after_two_crawls(minimal_project_directory, monkeypatch):
+    """The simulation for the observables crawls in both tries, and ignition times are asked for: T3 goes on."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=2)
+    _assert_goes_on_without_sa(run, reason='crawls after the ignition')
+    assert [network.atol_sensitivity for network in run.networks[2]] == [1e-6, 1e-4]
+
+
+def test_without_sa_as_the_only_source_of_picks_t3_ends(minimal_project_directory, monkeypatch):
+    """The same without ignition times: nothing else could pick, so the error ends T3, after the second try."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=2, idt=False)
+    assert isinstance(run.error, SolverStalledError) and 'crawls after the ignition' in str(run.error)
+    assert [network.atol_sensitivity for network in run.networks[2]] == [1e-6, 1e-4]
+    assert list(run.sa_dict) == [1]
+    assert 'ERROR: T3 stops on the error above, a SolverStalledError.' in run.log
+    assert run.log.count(str(run.error)) == 1
+
+
+@pytest.mark.parametrize('idt', [True, False], ids=['ignition too', 'only source'])
+def test_without_sa_that_the_check_refuses_after_a_second_try(minimal_project_directory, monkeypatch, idt):
+    """The second try comes to its end, but two of its coefficients are a mismatch: as if it had crawled too."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=1, mismatches=2, idt=idt)
+    assert [network.atol_sensitivity for network in run.networks[2]][:2] == [1e-6, 1e-4]
+    if idt:
+        _assert_goes_on_without_sa(run, reason='2 mismatches')
+        assert _sa_file(run, 2)['metadata']['looser_run']['checked'] is True
+    else:
+        assert isinstance(run.error, SolverStalledError) and '2 mismatches' in str(run.error)
+        assert list(run.sa_dict) == [1]
+
+
+def test_without_sa_check_the_looser_coefficients_are_used(minimal_project_directory, monkeypatch):
+    """The second try comes to its end, and the user wants no check: T3 picks from it; the log and the record say so."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=1, idt=False, check_coefficients=False)
+    assert run.error is None
+    assert run.sa_dict[2]['kinetics']
+    assert any(reason.startswith('(i 2) ') for reason in _reasons_of_the_observable(run.t3))
+    assert 'looser_run' not in _sa_file(run, 1)['metadata']
+    content = _sa_file(run, 2)
+    assert content['conditions']
+    assert content['metadata']['looser_run'] == {'atol': 1e-4, 'first_atol': 1e-6, 'conditions': '1 of 1',
+                                                 'from_condition': 'T = 1000 K, P = 1 bar', 'checked': False}
+    warnings = [line for line in run.log.splitlines() if 'looser and not checked' in line]
+    assert len(warnings) == 1 and warnings[0].startswith('WARNING: ')
+    assert 'ERROR' not in run.log
+
+
+def test_without_sa_second_try_a_mismatch_only_warns(minimal_project_directory, monkeypatch):
+    """A mismatch after a first try: one warning, T3 picks from the coefficients, and the record has no second try."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=0, mismatches=2, idt=False)
+    assert run.error is None
+    assert run.sa_dict[2]['kinetics']
+    assert any(reason.startswith('(i 2) ') for reason in _reasons_of_the_observable(run.t3))
+    content = _sa_file(run, 2)
+    assert content['conditions'] and sorted(content['metadata']) == ['adapter', 'iteration', 'observables']
+    warnings = [line for line in run.log.splitlines() if line.startswith('WARNING') and 'finite differences' in line]
+    assert len(warnings) == 1 and warnings[0].startswith('WARNING: 2 of ')
+    assert 'ERROR' not in run.log
+
+
+def test_without_sa_t3_goes_on_at_a_given_temperature(minimal_project_directory, monkeypatch):
+    """At a given temperature a run that stands still has no second try. T3 goes on without its coefficients too."""
+    run = _execute_with_sa(minimal_project_directory, monkeypatch, bad_runs=1, network=StandingNetwork,
+                           adapter='CanteraConstantTP')
+    _assert_goes_on_without_sa(run, reason='no second try at a given temperature')
+    assert [network.atol_sensitivity for network in run.networks[2]] == [1e-14]
 
 
 def test_arc_verdict_causes_survive_a_restart(minimal_project_directory, monkeypatch):
@@ -3775,6 +4962,28 @@ def test_restart_of_an_older_t3_project_whose_only_species_has_no_thermo(minimal
     assert 'could not be taken again' not in log
 
 
+def test_no_thermo_of_any_species_is_no_lost_library(minimal_project_directory, monkeypatch):
+    """ARC has no thermo for any species and names no cause. That it wrote no library fits this: none was lost."""
+    t3, _ = _build_t3_with_rmg_folders(minimal_project_directory, {1: COMPLETED_RMG_RUN})
+    share_libraries(t3)
+    t3.species = {0: make_ho2(T3Status.PENDING),
+                  1: T3Species(label='H2O2', key=1, qm_label='s1_H2O2', smiles='OO', thermo_method='GAV',
+                               reasons=['(i 1) All core species'], t3_status=T3Status.PENDING)}
+    labels = ['s0_HO2', 's1_H2O2']
+    store_as_an_older_t3(t3, marker=VERSION_2_MARKER, species={label: True for label in labels},
+                         thermo_failures={label: NO_THERMO for label in labels})
+    save_yaml_file(path=os.path.join(t3.paths['ARC'], 'output', 'output.yml'),
+                   content={'species': [arc_thermo_record(label, converged=True, thermo=None) for label in labels]})
+    assert not os.path.exists(t3.paths['ARC thermo lib'])
+
+    t3, rmg_runs, asked = reopen_project(minimal_project_directory)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert 'could not be taken again' not in log
+    assert (rmg_runs, asked) == ([(2, False)], [])
+    assert get_states(t3) == {label: (T3Status.SKIPPED, NO_THERMO_NO_CAUSE) for label in labels}
+
+
 def test_restart_twice_over_a_marker_of_an_older_t3(minimal_project_directory):
     """The second restart finds the marker of the first one and changes nothing."""
     build_project_of_an_older_t3(minimal_project_directory, marker=VERSION_2_MARKER, left_out=True)
@@ -3815,7 +5024,7 @@ def build_t3_that_asks_for_arc(project_directory: str, iteration: int = 1) -> T3
 
 
 def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Exception | None = None,
-                      asked: list | None = None, **arc_run) -> list:
+                      asked: list | None = None, by_switches: bool = False, **arc_run) -> list:
     """
     Put a class in the place of ARC that treats its log as ARC does: the constructor moves an old one away and
     opens a new one, and ``execute()`` ends it. ``T3.run_arc()`` is not replaced.
@@ -3826,6 +5035,8 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
         watch (Callable): Called with 'constructor' and with 'execute' as each of them begins.
         constructor_error (Exception): Raised by the constructor before it touches the log.
         asked (list): Filled with the labels of the species and of the reactions that each ARC run gets.
+        by_switches (bool): Whether a species has no entry in the thermo library if its own switches, or the one of the
+                            whole run, ask for none, as in ARC. By default each computed species has one.
         **arc_run: Arguments of ``write_arc_run()``. By default all that ARC is asked for is computed.
 
     Returns:
@@ -3836,7 +5047,7 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
     class ARCStandIn:
         # T3 reads the names of these arguments, and removes any other key from its qm block.
         def __init__(self, project=None, project_directory=None, species=None, reactions=None, job_types=None,
-                     level_of_theory=None):
+                     level_of_theory=None, compute_thermo=True):
             if watch is not None:
                 watch('constructor')
             if constructor_error is not None:
@@ -3846,6 +5057,10 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
             self.dicts = {'species': [spc if isinstance(spc, dict) else spc.as_dict() for spc in species or []],
                           'reactions': [rxn if isinstance(rxn, dict) else rxn.as_dict() for rxn in reactions or []]}
             self.species = [spc['label'] for spc in self.dicts['species']]
+            self.no_entry = [spc['label'] for spc in self.dicts['species']
+                             if not compute_thermo or not spc.get('compute_thermo', True)
+                             or not spc.get('include_in_thermo_lib', True) or spc.get('e0_only', False)] \
+                if by_switches else []
             self.reactions = [rxn['label'] for rxn in self.dicts['reactions']]
             if os.path.isfile(t3.paths['ARC log']):
                 os.replace(t3.paths['ARC log'], f'{t3.paths["ARC log"]}.old')
@@ -3863,7 +5078,7 @@ def replace_arc_class(t3: T3, monkeypatch, watch=None, constructor_error: Except
                 asked.append((self.species, self.reactions))
             write_arc_run(t3, **{'species': {label: True for label in self.species},
                                  'reactions': {label: True for label in self.reactions},
-                                 'rates': self.reactions or None, **arc_run})
+                                 'rates': self.reactions or None, 'no_entry': self.no_entry, **arc_run})
 
     monkeypatch.setattr(t3_main, 'ARC', ARCStandIn)
     return runs
@@ -4230,6 +5445,95 @@ def test_arc_again_after_a_corrected_setting(minimal_project_directory, monkeypa
     assert warnings_and_errors(log) == []
 
 
+def test_arc_again_beside_the_restart_file_of_an_earlier_run(minimal_project_directory, monkeypatch):
+    """
+    T3 starts a new ARC run in the folder of an ended one, and dies before ARC saves its first restart file. The next
+    T3 starts the new run again and does not resume the ended one. The old file is gone before ARC's constructor.
+    """
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(t3)
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'the_ended_run', 'species': [], 'reactions': []})
+    there = dict()
+
+    def watch(step: str):
+        there[step] = os.path.isfile(t3.paths['ARC restart'])
+        die_as_arc_executes(step)
+
+    replace_arc_class(t3, monkeypatch, watch=watch)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(arc_kwargs=t3.qm)
+
+    asked = []
+    second, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, asked=asked)
+    error, _ = _execute(second, monkeypatch)
+    assert error is None
+    assert (len(arc_runs), asked) == (1, [ALL_ASKED])
+    assert arc_runs[0][1] != 'the_ended_run'
+    assert get_states(second) == ALL_ASKED_CONVERGED
+    assert there == {'constructor': False, 'execute': False}
+
+
+def test_arc_again_keeps_the_restart_file_that_it_resumes(minimal_project_directory, monkeypatch):
+    """T3 resumes ARC from its restart file and dies before ARC saves it anew: the file is still there."""
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(t3.paths['ARC'])
+    save_yaml_file(path=t3.paths['ARC restart'],
+                   content={'project': 'the_stopped_run', 'species': [spc.as_dict() for spc in t3.qm['species'][:1]],
+                            'reactions': []})
+    replace_arc_class(t3, monkeypatch, watch=die_as_arc_executes)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    assert read_yaml_file(t3.paths['ARC restart'])['project'] == 'the_stopped_run'
+    assert t3.check_arc_status() == (True, False)
+
+
+def test_arc_again_moves_the_restart_files_of_earlier_runs(minimal_project_directory, monkeypatch):
+    """
+    Two new ARC runs, each beside the restart file of an earlier one. This ARC archives nothing, and both files are
+    still on disk with their content, each under a name of its own that the log gives.
+    """
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    os.makedirs(t3.paths['ARC'])
+    replace_arc_class(t3, monkeypatch, watch=die_as_arc_executes)
+    for project in ('the_first_run', 'the_second_run'):
+        save_yaml_file(path=t3.paths['ARC restart'], content={'project': project})
+        with pytest.raises(KeyboardInterrupt):
+            t3.run_arc(arc_kwargs=t3.qm)
+        assert not os.path.isfile(t3.paths['ARC restart'])
+    paths = [os.path.join(t3.paths['ARC'], name) for name in sorted(os.listdir(t3.paths['ARC']))
+             if name.startswith('restart')]
+    assert [read_yaml_file(path)['project'] for path in paths] == ['the_first_run', 'the_second_run']
+    log = read_t3_log(t3)
+    assert all(f'earlier ARC run was moved to {path}\n' in log for path in paths)
+
+
+def test_fresh_arc_run_whose_constructor_raises_after_it_moved_the_old_log(minimal_project_directory, monkeypatch):
+    """
+    A new ARC run begins in the folder of an ended one. ARC's constructor moves the log of the ended run away, and with
+    it the line that says so, and raises. The next T3 does not resume the ended run from its restart file.
+    """
+    t3 = build_t3_that_asks_for_arc(minimal_project_directory)
+    write_ended_arc_run(t3)
+    save_yaml_file(path=t3.paths['ARC restart'], content={'project': 'the_ended_run', 'species': [], 'reactions': []})
+    there = []
+
+    def move_the_log(step: str):
+        there.append((step, os.path.isfile(t3.paths['ARC restart'])))
+        os.replace(t3.paths['ARC log'], f'{t3.paths["ARC log"]}.old')
+        with open(t3.paths['ARC log'], 'w') as f:
+            f.write('ARC execution initiated on Sat Nov  7 09:00:00 2026\n')
+
+    replace_arc_class(t3, monkeypatch, watch=move_the_log, constructor_error=ValueError('a wrong setting'))
+    with pytest.raises(ValueError, match='a wrong setting'):
+        t3.run_arc(arc_kwargs=t3.qm)
+
+    second, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch)
+    error, _ = _execute(second, monkeypatch)
+    assert error is None
+    assert 'the_ended_run' not in [project for _, project in arc_runs]
+    assert there == [('constructor', False)]
+
+
 NOT_QUEUED_AGAIN_WARNING = 'were asked for before, were not computed, and are not queued again'
 
 
@@ -4474,3 +5778,900 @@ def test_lost_files_of_arc_part_of_the_log(minimal_project_directory, monkeypatc
     t3.run_arc, t3.process_arc_run = mock.Mock(), mock.Mock()
     assert t3.restart() == (1, False, False)
     t3.run_arc.assert_not_called()
+
+
+def leave_an_old_info_file(project_directory: str) -> dict[str, str]:
+    """
+    Leave an ARC run that did not end, with its input file and T3's start file, beside the info file of an earlier ARC
+    run in the same folder, by which no species and no reaction converged. Return the paths.
+    """
+    t3 = build_t3_that_asks_for_arc(project_directory)
+    write_interrupted_arc_log(t3)
+    with open(t3.paths['ARC log']) as f:
+        cut_log = f.read()
+    write_arc_run(t3, species={label: False for label in ASKED_SPECIES}, reactions={ASKED_RXN: False})
+    with open(t3.paths['ARC log'], 'w') as f:
+        f.write(cut_log)
+    write_arc_input(t3)
+    write_start_file(project_directory)
+    assert os.path.isfile(t3.paths['ARC info'])
+    return t3.paths
+
+
+def look_for_the_two_files(paths: dict[str, str]) -> tuple[bool, bool]:
+    """Return whether ARC's info file is there, and whether T3's start file is there."""
+    return os.path.isfile(paths['ARC info']), os.path.isfile(paths['ARC start file'])
+
+
+def test_old_info_file_is_gone_when_arc_starts_again_from_its_input(minimal_project_directory, monkeypatch):
+    """A new ARC run from the saved input removes the info file of an earlier run, and keeps T3's start file."""
+    paths = leave_an_old_info_file(minimal_project_directory)
+    seen, asked = [], []
+    t3, rmg_runs, _ = start_t3_again(minimal_project_directory, monkeypatch, asked=asked,
+                                     watch=lambda step: seen.append((step, *look_for_the_two_files(paths))))
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert seen == [('constructor', False, True), ('execute', False, True)]
+    assert (asked, rmg_runs) == ([ALL_ASKED], [(2, False)])
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+@pytest.mark.parametrize('broken_step', ['constructor', 'execute'])
+def test_old_info_file_is_not_taken_after_the_new_start_broke(minimal_project_directory, monkeypatch, broken_step):
+    """ARC breaks at the start from the saved input: the next T3 starts it once more, and takes no old result."""
+    paths = leave_an_old_info_file(minimal_project_directory)
+
+    def break_arc(step: str):
+        if step == broken_step:
+            raise RuntimeError('ARC was stopped')
+
+    second, rmg_runs, arc_runs = start_t3_again(minimal_project_directory, monkeypatch, watch=break_arc)
+    error, _ = _execute(second, monkeypatch)
+    assert isinstance(error, RuntimeError) and str(error) == 'ARC was stopped'
+    assert (rmg_runs, arc_runs) == ([], [])
+    assert not os.path.isfile(paths['ARC info'])
+
+    asked = []
+    third, rmg_runs, _ = start_t3_again(minimal_project_directory, monkeypatch, asked=asked)
+    error, _ = _execute(third, monkeypatch)
+    assert error is None
+    assert (asked, rmg_runs) == ([ALL_ASKED], [(2, False)])
+    assert get_states(third) == ALL_ASKED_CONVERGED
+
+
+def test_old_info_file_stays_when_arc_goes_on_from_its_restart_file(minimal_project_directory, monkeypatch):
+    """A restart from ARC's own restart file goes on with the same run: the info file and T3's start file stay."""
+    paths = leave_an_old_info_file(minimal_project_directory)
+    save_yaml_file(path=paths['ARC restart'], content={'project': 'named_in_the_restart_file'})
+    seen = []
+    t3, _, arc_runs = start_t3_again(minimal_project_directory, monkeypatch,
+                                     species={label: True for label in ASKED_SPECIES}, reactions={ASKED_RXN: True},
+                                     rates=[ASKED_RXN],
+                                     watch=lambda step: seen.append((step, *look_for_the_two_files(paths))))
+    assert t3.restart() == (2, True, False)
+    assert seen == [('constructor', True, True), ('execute', True, True)]
+    assert arc_runs == [(1, 'named_in_the_restart_file')]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+
+
+WATER_XYZ = 'O 0.0 0.0 0.119\nH 0.0 0.763 -0.477\nH 0.0 -0.763 -0.477'
+ETHANE_XYZ = ('C -0.76 0.0 0.0\nC 0.76 0.0 0.0\nH -1.16 1.02 0.0\nH -1.16 -0.51 0.88\nH -1.16 -0.51 -0.88\n'
+              'H 1.16 -1.02 0.0\nH 1.16 0.51 0.88\nH 1.16 0.51 -0.88')
+H_TRANSFER_XYZ = 'C 0.0 0.0 0.0\nH 0.6 0.9 0.0\nH 0.6 -0.9 0.0\nH -1.0 0.0 0.0\nH 0.0 0.0 1.3\nH 0.0 0.0 2.2'
+
+
+def make_species_of_a_stopped_arc_run() -> list[ARCSpecies]:
+    """Return a species that ARC optimized, one with a scanned rotor and conformers, and a transition state."""
+    water = ARCSpecies(label='s0_water', smiles='O')
+    water.initial_xyz, water.final_xyz = str_to_xyz(WATER_XYZ), str_to_xyz(WATER_XYZ)
+    water.e_elect, water.opt_level = -2.0e5, 'wb97xd/def2tzvp'
+    ethane = ARCSpecies(label='s1_ethane', smiles='CC')
+    ethane.final_xyz = str_to_xyz(ETHANE_XYZ)
+    ethane.conformers, ethane.conformer_energies = [str_to_xyz(ETHANE_XYZ)] * 2, [0.0, 0.4]
+    ethane.determine_rotors()
+    ethane.rotors_dict[0].update({'success': True, 'symmetry': 3})
+    ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0, xyz=[H_TRANSFER_XYZ])
+    ts.final_xyz, ts.chosen_ts, ts.chosen_ts_method = str_to_xyz(H_TRANSFER_XYZ), 0, 'user guess 0'
+    ts.ts_checks['freq'], ts.ts_adapter_failures = True, [{'method': 'autotst', 'cause': 'no guess'}]
+    return [water, ethane, ts]
+
+
+def run_arc_up_to_its_constructor(t3: T3, monkeypatch, **run_arc_kwargs) -> dict:
+    """Call ``T3.run_arc()`` and return the arguments that the constructor of ARC gets. ARC does not run."""
+    got = dict()
+
+    def take_the_arguments(**kwargs):
+        got.update(kwargs)
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(t3_main, 'ARC', take_the_arguments)
+    with pytest.raises(KeyboardInterrupt):
+        t3.run_arc(**run_arc_kwargs)
+    return got
+
+
+@pytest.mark.parametrize('source', ['ARC restart', 'ARC input'])
+def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory, monkeypatch, source):
+    """
+    Each species of the file that ARC goes on from reaches ARC as ARC alone reads it, and a reaction is not changed.
+    This is ARC's restart file, or ARC's input file if there is no restart file yet.
+    """
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    os.makedirs(t3.paths['ARC'])
+    reaction = {'label': 'CH4 + H <=> CH3 + H2', 'ts_label': 'TS0', 'family': 'H_Abstraction',
+                'family_source': 'determined', 'family_candidates': ['H_Abstraction'], 'n_family_candidates': 1,
+                'family_tie': None}
+    species = [spc.as_dict() for spc in make_species_of_a_stopped_arc_run()]
+    save_yaml_file(path=t3.paths[source], content={'project': 'T3', 'species': species, 'reactions': [reaction]})
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths[source])
+    alone = [ARCSpecies(species_dict=entry).as_dict() for entry in read_yaml_file(t3.paths[source])['species']]
+    assert all(entry['final_xyz'] for entry in alone) and alone[0]['e_elect'] == -2.0e5
+    assert alone[1]['rotors_dict'][0]['success'] and alone[1]['conformer_energies'] == [0.0, 0.4]
+    assert alone[2]['chosen_ts'] == 0 and alone[2]['ts_adapter_failures']
+    assert [spc.as_dict() for spc in got['species']] == alone
+    assert got['reactions'] == [reaction]
+
+
+def test_a_resumed_arc_run_goes_on_with_an_optimized_species(minimal_project_directory, monkeypatch):
+    """
+    ARC was stopped after it had optimized a species, and T3 resumes it. ARC's own scheduler starts the missing
+    frequency and energy jobs at the optimized geometry, and does not optimize again. No job and no server is touched.
+    """
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    water = ARCSpecies(label='s0_water', smiles='O')
+    water.initial_xyz = water.final_xyz = str_to_xyz(WATER_XYZ)
+    paths = {'geo': os.path.join(t3.paths['ARC'], 'opt.log'), 'geo_coarse': '', 'freq': '', 'sp': '', 'composite': ''}
+    output = {'job_types': {'opt': True, 'conf_opt': True, 'fine': True, 'freq': False, 'sp': False, 'rotors': True},
+              'paths': paths, 'convergence': None}
+    output.update({key: '' for key in ('conformers', 'isomorphism', 'restart', 'errors', 'warnings', 'info')})
+    os.makedirs(t3.paths['ARC'])
+    save_yaml_file(path=t3.paths['ARC restart'], content={
+        'project': 'T3', 'species': [water.as_dict()], 'output': {'s0_water': output}, 'running_jobs': {}})
+    started = []
+
+    class ARCUpToItsScheduler:
+        """ARC as far as T3's resume needs it: its real scheduler, with the arguments that T3 gives."""
+        def __init__(self, project=None, project_directory=None, species=None, output=None, running_jobs=None):
+            self.kwargs = dict(project=project, project_directory=project_directory, species_list=species,
+                               output=output)
+
+        def execute(self):
+            level = Level(repr='wb97xd/def2tzvp')
+            arc_scheduler.Scheduler(ess_settings={'gaussian': ['local']}, conformer_opt_level=level, opt_level=level,
+                                    freq_level=level, sp_level=Level(repr='ccsd(t)/cc-pvtz'), scan_level=level,
+                                    job_types=initialize_job_types({'rotors': False}), **self.kwargs)
+
+    monkeypatch.setattr(arc_scheduler.Scheduler, 'run_job',
+                        lambda self, job_type, label=None, xyz=None, **kwargs: started.append((label, job_type, xyz)))
+    monkeypatch.setattr(arc_scheduler.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(t3_main, 'ARC', ARCUpToItsScheduler)
+    t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    assert sorted((label, job_type) for label, job_type, _ in started) == [('s0_water', 'freq'), ('s0_water', 'sp')]
+    assert all(xyz == str_to_xyz(WATER_XYZ) for _, _, xyz in started)
+
+
+@pytest.mark.parametrize('reason', ['no need to compute thermo', 'All core species'])
+def test_a_resumed_arc_run_computes_only_the_thermo_that_is_needed(minimal_project_directory, monkeypatch, reason):
+    """If all reasons for a species say that its thermo is not needed, ARC is told so, also at a resume."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    t3.add_species(T3Species(label='water', smiles='O'), reasons=f'(i 1) {reason}')
+    os.makedirs(t3.paths['ARC'])
+    save_yaml_file(path=t3.paths['ARC restart'],
+                   content={'project': 'T3', 'species': [ARCSpecies(label='s0_water', smiles='O').as_dict()]})
+    got = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])
+    assert [spc.compute_thermo for spc in got['species']] == [reason == 'All core species']
+
+
+@pytest.mark.parametrize('entry', [{'label': 'water', 'xyz': WATER_XYZ},
+                                   {'label': 'water', 'xyz': WATER_XYZ, 'multiplicity': 1, 'charge': 0},
+                                   {'label': 'water', 'xyz': WATER_XYZ, 'smiles': 'O'},
+                                   {'label': 'water', 'xyz': WATER_XYZ, 'smiles': 'O', 'rotors_dict': None}],
+                         ids=['alone', 'with multiplicity', 'with SMILES', 'no rotors'])
+def test_a_species_given_by_its_coordinates_reaches_arc(minimal_project_directory, monkeypatch, entry):
+    """What a user writes for a species gets to ARC: its coordinates, and that its rotors are not to be scanned."""
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    species = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs={'species': [entry]})['species'][0]
+    assert species.label == 'water' and species.mol.to_smiles() == 'O'
+    if 'rotors_dict' in entry:
+        assert species.rotors_dict is None
+    assert species.get_xyz(generate=False) == str_to_xyz(WATER_XYZ)
+
+
+INPUT_SPECIES = [{'label': 'OH', 'smiles': '[OH]'}, {'label': 'CH4', 'smiles': 'C'}, {'label': 'H2O', 'smiles': 'O'},
+                 {'label': 'CH3', 'smiles': '[CH3]'}]
+INPUT_REACTION = {'label': REFINED_RXN}
+GUESS_XYZ = 'O 0 0 0\nH 0 0 1.2\nC 0 0 2.4\nH 0 1 2.8\nH 1 0 2.8\nH -1 0 2.8\nH 0 0 -1'
+
+
+def build_t3_with_input_species(project_directory: str, monkeypatch, species: list[dict] | None = None,
+                                reactions: list[dict] | None = None, **arc_run) -> tuple[T3, list, list, list]:
+    """
+    Return a T3 object whose qm block asks for species and reactions, by default for four species and their reaction,
+    with stand-ins for RMG and ARC, and the lists of its RMG runs, of its ARC runs and of what ARC was asked for.
+    """
+    t3, rmg_runs = build_t3_for_loop(project_directory)
+    share_libraries(t3)
+    t3.iteration = 0  # As in a T3 that a user starts.
+    t3.set_paths()
+    if species is None:
+        species, reactions = INPUT_SPECIES, [INPUT_REACTION] if reactions is None else reactions
+    t3.qm['species'], t3.qm['reactions'] = [dict(entry) for entry in species], [dict(rxn) for rxn in reactions or []]
+    asked = []
+    arc_runs = replace_arc_class(t3, monkeypatch, asked=asked, by_switches=True, **arc_run)
+    return t3, rmg_runs, arc_runs, asked
+
+
+def get_queue_of_iteration_0(t3: T3) -> list[ARCSpecies]:
+    """Execute T3 up to the ARC run of iteration 0, and return the species for ARC. ARC does not run."""
+    t3.run_arc = mock.Mock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        t3.execute()
+    return [ARCSpecies(species_dict=species) if isinstance(species, dict) else species
+            for species in t3.run_arc.call_args.kwargs['arc_kwargs']['species']]
+
+
+def test_input_species_reach_the_store_and_the_libraries(minimal_project_directory, monkeypatch):
+    """The species and the reaction of the qm block are computed once, and their results get into the libraries."""
+    t3, rmg_runs, arc_runs, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert ([iteration for iteration, _ in arc_runs], asked) == ([0], [ALL_ASKED])
+    assert rmg_runs == [(1, False)]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    stored = read_yaml_file(os.path.join(minimal_project_directory, 'species.yml'))
+    assert [entry['label'] for entry in stored.values()] == ['OH', 'CH4', 'H2O', 'CH3']
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+    assert end_block(log) == ['All 4 species and 1 reactions that T3 asked for were refined.']
+    assert warnings_and_errors(log) == []
+    for label, qm_label in zip(['OH', 'CH4', 'H2O', 'CH3'], ASKED_SPECIES):
+        assert log.count(f'Species {label} of the qm block is computed as {qm_label}.') == 1
+    assert log.count(f'Reaction {REFINED_RXN} of the qm block is computed as {ASKED_RXN}.') == 1
+
+
+def test_input_species_are_not_asked_for_again(minimal_project_directory, monkeypatch):
+    """A species of the qm block that T3 finds in the model by another label is not computed a second time."""
+    species = [{'label': 'hydroperoxyl', 'smiles': 'O[O]'}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    t3.t3['options']['all_core_species'] = True
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert asked == [(['s0_hydroperoxyl'], []), (['s1_H2O2'], [])]
+
+
+@pytest.mark.parametrize('entry', [
+    {'label': 'water', 'smiles': 'O', 'xyz': WATER_XYZ},
+    {'label': 'water', 'xyz': WATER_XYZ, 'multiplicity': 1, 'charge': 0},
+    {'label': 'water', 'smiles': 'O', 'bond_corrections': {'H-O': 1}, 'rotors_dict': None, 'external_symmetry': 2},
+    {'label': 'water', 'smiles': 'O', 'compute_thermo': False}], ids=['xyz', 'xyz alone', 'settings', 'no thermo'])
+def test_input_species_reach_arc_as_the_user_wrote_them(minimal_project_directory, monkeypatch, entry):
+    """ARC gets an entry as it would read it alone, but under T3's label."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[entry])
+    species, = get_queue_of_iteration_0(t3)
+    alone = ARCSpecies(species_dict=dict(entry))
+    assert species.is_isomorphic(alone)
+    queued, expected = species.as_dict(), alone.as_dict()
+    queued_label, expected_label = queued.pop('label'), expected.pop('label')
+    assert queued_label == 's0_water' and expected_label == 'water'
+    # The graphs were compared above. Their atoms have other IDs.
+    queued_mol, expected_mol = queued.pop('mol'), expected.pop('mol')
+    assert queued_mol and expected_mol
+    assert queued == expected
+
+
+def test_input_species_with_a_label_that_arc_cannot_use(minimal_project_directory, monkeypatch):
+    """T3 makes the label from the formula, as for a species that T3 chooses. The reaction uses the user's labels."""
+    species = [{'label': 'propyl(n)', 'smiles': '[CH2]CC'}, {'label': 'propyl(i)', 'smiles': 'C[CH]C'}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                                  reactions=[{'label': 'propyl(n) <=> propyl(i)'}])
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert asked == [(['s0_C3H7', 's1_C3H7'], ['s0_C3H7 <=> s1_C3H7'])]
+    assert {status for status, _ in get_states(t3).values()} == {T3Status.CONVERGED}
+    assert 'Species propyl(n) of the qm block is computed as s0_C3H7.' in log
+    assert 'Species propyl(i) of the qm block is computed as s1_C3H7.' in log
+
+
+def test_input_species_with_coordinates_in_the_rmg_block(minimal_project_directory, monkeypatch):
+    """Coordinates of the rmg block reach ARC if the entry has none. A transition state goes to ARC as it is."""
+    entries = [{'label': 'H2', 'smiles': '[H][H]'}, {'label': 'TS0', 'is_ts': True, 'multiplicity': 2, 'charge': 0},
+               {'label': 'H', 'smiles': '[H]', 'xyz': 'H 0.0 0.0 5.0'}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=entries)
+    in_rmg_block = {species['label']: species for species in t3.rmg['species']}
+    in_rmg_block['H2']['xyz'], in_rmg_block['H']['xyz'] = ['H 0.0 0.0 0.0\nH 0.0 0.0 0.74'], ['H 0.0 0.0 1.0']
+    queued = {species.label: species for species in get_queue_of_iteration_0(t3)}
+    assert set(queued) == {'TS0', 's0_H2', 's1_H'} and queued['TS0'].is_ts
+    assert queued['s0_H2'].get_xyz(generate=False)['coords'][1][2] == 0.74
+    expected = ARCSpecies(species_dict=entries[2])
+    assert queued['s1_H'].get_xyz(generate=False) == expected.get_xyz(generate=False)
+    assert queued['s1_H'].conformers == expected.conformers
+    assert [species.label for species in t3.species.values()] == ['H2', 'H']
+
+
+def test_input_species_without_thermo_is_not_judged(minimal_project_directory, monkeypatch):
+    """With ``compute_thermo: false`` a missing thermo is no failure."""
+    species = [{'label': 'water', 'smiles': 'O', 'compute_thermo': False}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                              thermo_failures={'s0_water': 'not asked for'})
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert get_states(t3) == {'s0_water': (T3Status.CONVERGED, None)}
+    assert warnings_and_errors(log) == []
+
+
+def test_input_species_twice_the_same_molecule(minimal_project_directory, monkeypatch):
+    """Two entries of one molecule, also with the same label, are computed once. A reaction may use either label."""
+    species = INPUT_SPECIES + [{'label': 'hydroxyl', 'smiles': '[OH]'}, {'label': 'CH4', 'smiles': 'C'}]
+    reactions = [{'label': 'hydroxyl + CH4 <=> H2O + CH3'}, INPUT_REACTION]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                                  reactions=reactions)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED]
+    assert 'Species hydroxyl of the qm block is the same molecule as OH, and is computed once, as s0_OH.' in log
+    assert 'Species CH4 of the qm block is the same molecule as CH4, and is computed once, as s1_CH4.' in log
+    assert f'Reaction {REFINED_RXN} of the qm block is there twice, and is computed once, as {ASKED_RXN}.' in log
+
+
+@pytest.mark.parametrize('first', [False, True])
+def test_input_species_twice_with_thermo_asked_for_once(minimal_project_directory, monkeypatch, first):
+    """Of two entries of one molecule, one asks for its thermo: it is computed, and judged."""
+    species = [{'label': 'water', 'smiles': 'O', 'compute_thermo': first},
+               {'label': 'steam', 'smiles': 'O', 'compute_thermo': not first}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                              thermo_failures={'s0_water': NO_THERMO})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert get_states(t3) == {'s0_water': (T3Status.SKIPPED, f'ARC computed no thermo: {NO_THERMO}')}
+    entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['species']
+    assert entry.get('compute_thermo', True)
+
+
+WATER = {'label': 'water', 'smiles': 'O'}
+NO_ENTRY_WANTED = [pytest.param({'include_in_thermo_lib': False}, id='not for the library'),
+                   pytest.param({'e0_only': True}, id='energy alone')]
+
+
+@pytest.mark.parametrize('chosen_by_t3', [False, True], ids=['of the qm block', 'chosen by T3'])
+def test_review_no_thermo_asked_for_at_all(minimal_project_directory, monkeypatch, chosen_by_t3):
+    """With ``compute_thermo: false`` for the whole run, ARC writes no thermo library, and no species is skipped."""
+    t3, _, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                                     species=[] if chosen_by_t3 else [WATER])
+    t3.t3['options']['all_core_species'] = chosen_by_t3
+    t3.qm['compute_thermo'] = False
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert [iteration for iteration, _ in arc_runs] == [1 if chosen_by_t3 else 0]
+    assert not os.path.exists(t3.paths['T3 thermo lib'])
+    assert t3.species and set(get_states(t3).values()) == {(T3Status.CONVERGED, None)}
+    assert warnings_and_errors(log) == []
+
+
+@pytest.mark.parametrize('wish', NO_ENTRY_WANTED)
+def test_review_no_entry_asked_for(minimal_project_directory, monkeypatch, wish):
+    """The user wants no entry of one species. This is no failure, and ARC gets the switches as the user wrote them."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=[{**WATER, **wish}, {'label': 'CH4', 'smiles': 'C'}])
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert list(read_thermo_library(t3.paths['T3 thermo lib'])) == ['s1_CH4']
+    assert get_states(t3) == {'s0_water': (T3Status.CONVERGED, None), 's1_CH4': (T3Status.CONVERGED, None)}
+    assert warnings_and_errors(log) == []
+    arc_input = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))
+    species = ARCSpecies(species_dict=arc_input['species'][0])
+    alone = ARCSpecies(species_dict={**WATER, **wish})
+    assert species.compute_thermo is True
+    assert (species.include_in_thermo_lib, species.e0_only) == (alone.include_in_thermo_lib, alone.e0_only)
+
+
+@pytest.mark.parametrize('wish', NO_ENTRY_WANTED)
+@pytest.mark.parametrize('first', [False, True], ids=['entry wanted by the second', 'entry wanted by the first'])
+def test_review_one_of_two_entries_wants_the_thermo_in_the_library(minimal_project_directory, monkeypatch, wish, first):
+    """Of two entries of one molecule, one wants its thermo in the library: ARC is asked for it, and it is judged."""
+    entries = [WATER, {'label': 'steam', 'smiles': 'O', **wish}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=entries if first else entries[::-1],
+                                              thermo_failures={'s0_water': NO_THERMO, 's0_steam': NO_THERMO})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None
+    assert list(get_states(t3).values()) == [(T3Status.SKIPPED, f'ARC computed no thermo: {NO_THERMO}')]
+    entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['species']
+    species = ARCSpecies(species_dict=entry)
+    assert (species.compute_thermo, species.include_in_thermo_lib, species.e0_only) == (True, True, False)
+
+
+@pytest.mark.parametrize('wish, switches', [
+    pytest.param({'include_in_thermo_lib': False}, (True, False, False), id='not for the library'),
+    pytest.param({'e0_only': True}, (True, True, True), id='energy alone')])
+@pytest.mark.parametrize('first', [False, True], ids=['no thermo second', 'no thermo first'])
+def test_review_none_of_two_entries_wants_the_thermo_in_the_library(minimal_project_directory, monkeypatch, wish,
+                                                                    switches, first):
+    """Of two entries of one molecule, one wants no thermo. What the other one asks for is computed, and no more."""
+    entries = [{**WATER, 'compute_thermo': False}, {'label': 'steam', 'smiles': 'O', **wish}]
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                              species=entries if first else entries[::-1])
+    species, = get_queue_of_iteration_0(t3)
+    assert (species.compute_thermo, species.include_in_thermo_lib, species.e0_only) == switches
+
+
+def test_input_species_with_one_label_for_two_molecules(minimal_project_directory, monkeypatch):
+    """One label for two molecules is an error before anything runs, since T3 cannot tell what a reaction means."""
+    species = [{'label': 'C3H7', 'smiles': '[CH2]CC'}, {'label': 'C3H7', 'smiles': 'C[CH]C'}]
+    t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, ValueError) and 'two different species with the label C3H7' in str(error)
+    assert (rmg_runs, arc_runs) == ([], [])
+
+
+@pytest.mark.parametrize('labels', [('O2(T)', 'O2(S)'), ('O2', 'O2')], ids=['two labels', 'one label'])
+def test_input_species_with_one_structure_for_two_spin_states(minimal_project_directory, monkeypatch, labels):
+    """
+    One structure with two multiplicities is an error before anything runs: only one of the two would be computed. ARC
+    has one structure for both states of O2, since the unpaired electrons are on two atoms.
+    """
+    species = [{'label': label, 'smiles': '[O][O]', 'multiplicity': multiplicity}
+               for label, multiplicity in zip(labels, (3, 1))]
+    t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, ValueError)
+    assert f'Species {labels[1]} and {labels[0]} of the qm block' in str(error)
+    assert 'different multiplicities (1 and 3)' in str(error)
+    assert 'adjacency list' in str(error) and '"adjlist"' in str(error)
+    assert (rmg_runs, arc_runs) == ([], [])
+
+
+def test_input_species_two_spin_states_by_their_structures(minimal_project_directory, monkeypatch):
+    """Each spin state given by its own adjacency list is computed, as the error for one structure advises."""
+    hydrogens = '2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
+    species = [{'label': 'CH2_T', 'adjlist': f'1 C u2 p0 c0 {{2,S}} {{3,S}}\n{hydrogens}', 'multiplicity': 3},
+               {'label': 'CH2_S', 'adjlist': f'1 C u0 p1 c0 {{2,S}} {{3,S}}\n{hydrogens}', 'multiplicity': 1}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [(['s0_CH2_T', 's1_CH2_S'], [])]
+    assert [species.multiplicity for species in t3.species.values()] == [3, 1]
+
+
+def test_input_species_missing_in_a_reaction(minimal_project_directory, monkeypatch):
+    """A reaction with species that the qm block does not list is an error that names them, before anything runs."""
+    t3, rmg_runs, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                                            species=INPUT_SPECIES[:2], reactions=[INPUT_REACTION])
+    error, _ = _execute(t3, monkeypatch)
+    assert isinstance(error, ValueError) and str(error).endswith('does not list: H2O, CH3.')
+    assert f'The reaction {REFINED_RXN} of the qm block' in str(error)
+    assert (rmg_runs, arc_runs) == ([], [])
+
+
+@pytest.mark.parametrize('reaction', [
+    {'reactants': ['OH', 'CH4'], 'products': ['H2O', 'CH3']},
+    {**INPUT_REACTION, 'ts_xyz_guess': [GUESS_XYZ]},
+    {**INPUT_REACTION, 'xyz': [GUESS_XYZ], 'ts_label': 'TS7', 'family': 'H_Abstraction'}],
+    ids=['no label', 'guess', 'guess as xyz'])
+def test_input_species_in_a_reaction(minimal_project_directory, monkeypatch, reaction):
+    """A reaction is given by its label or by its two sides. What the user wrote on its transition state is kept."""
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=INPUT_SPECIES,
+                                                  reactions=[reaction])
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED] and get_states(t3) == ALL_ASKED_CONVERGED
+    entry, = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))['reactions']
+    guess = reaction.get('ts_xyz_guess') or reaction.get('xyz')
+    assert t3.reactions[0].ts_xyz_guess == (guess or []) and entry.get('ts_xyz_guess') == guess
+    assert entry.get('ts_label') == reaction.get('ts_label')
+    if 'family' in reaction:
+        assert (entry['family'], entry['family_source']) == ('H_Abstraction', 'input')
+
+
+@pytest.mark.parametrize('reaction', [{'label': 'OH + OH <=> H2O + O'}, {'label': 'OH + hydroxyl <=> H2O + O'},
+                                      {'reactants': ['OH', 'OH'], 'products': ['H2O', 'O']}],
+                         ids=['label', 'two labels', 'no label'])
+def test_input_species_two_of_one_in_a_reaction(minimal_project_directory, monkeypatch, reaction):
+    """A species that takes part twice is there twice in the label that ARC gets."""
+    species = [{'label': 'OH', 'smiles': '[OH]'}, {'label': 'hydroxyl', 'smiles': '[OH]'},
+               {'label': 'H2O', 'smiles': 'O'}, {'label': 'O', 'smiles': '[O]'}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species,
+                                                  reactions=[reaction])
+    error, _ = _execute(t3, monkeypatch)
+    label = 's0_OH + s0_OH <=> s1_H2O + s2_O'
+    assert error is None and asked == [(['s0_OH', 's1_H2O', 's2_O'], [label])]
+    assert get_states(t3)[label] == (T3Status.CONVERGED, None)
+    assert t3.reactions[0].reactant_keys == [0, 0]
+
+
+def test_input_species_that_are_in_the_store_already(minimal_project_directory, monkeypatch):
+    """Who builds a T3 object in Python may add a reaction to it before it executes: ARC gets it, as it was added."""
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[])
+    t3.add_reaction(make_reaction(REFINED_RXN), reasons='added in Python')
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED] and get_states(t3) == ALL_ASKED_CONVERGED
+
+
+def test_input_species_added_after_the_start(minimal_project_directory, monkeypatch):
+    """A species that is added to the qm block of a project that has begun is not computed, and is named once."""
+    first, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch)
+    assert _execute(first, monkeypatch)[0] is None
+    second, _, arc_runs, _ = build_t3_with_input_species(
+        minimal_project_directory, monkeypatch, reactions=[INPUT_REACTION],
+        species=INPUT_SPECIES + [{'label': 'ethane', 'smiles': 'CC'}, {'label': 'TS0', 'is_ts': True}])
+    error, log = _execute(second, monkeypatch)
+    assert error is None and arc_runs == []
+    named = [line for line in warnings_and_errors(log) if 'does not have in its store' in line]
+    assert len(named) == 1 and 'store: ethane.' in named[0]
+
+
+def test_input_species_with_a_lost_file_after_the_start(minimal_project_directory, monkeypatch):
+    """In a project that has begun, an entry that can no longer be read is a warning, not the end of T3."""
+    first, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch)
+    assert _execute(first, monkeypatch)[0] is None
+    lost = [{'label': 'ethane', 'yml_path': os.path.join(minimal_project_directory, 'lost.yml')}]
+    second, _, arc_runs, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=lost)
+    error, log = _execute(second, monkeypatch)
+    assert error is None and arc_runs == []
+    warnings = [line for line in warnings_and_errors(log) if 'Could not compare the species of the qm block' in line]
+    assert len(warnings) == 1 and 'lost.yml' in warnings[0]
+
+
+def stop_in_iteration_0(project_directory: str, monkeypatch, at: str) -> T3:
+    """
+    Let T3 stop in iteration 0, and return its T3 object with the paths of this iteration.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        at (str): 'execute' (as ARC executes), 'process_arc_run' (before T3 takes ARC's results) or 'run_rmg' (after).
+    """
+    t3, _, _, _ = build_t3_with_input_species(project_directory, monkeypatch,
+                                              watch=die_as_arc_executes if at == 'execute' else None)
+    if at != 'execute':
+        setattr(t3, at, mock.Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        t3.execute()
+    assert not os.path.isdir(os.path.join(project_directory, 'iteration_1'))
+    t3.iteration = 0
+    t3.set_paths()
+    return t3
+
+
+def assert_goes_on_from_iteration_0(project_directory: str, monkeypatch, asked_again: bool) -> tuple[list, list]:
+    """
+    Execute a new T3 on the folder of one that stopped in iteration 0, and check that all is computed and gets into the
+    libraries once, and that T3 goes on at the RMG run of iteration 1.
+
+    Returns:
+        tuple[list, list]: The project names of the ARC runs, and the warnings and errors of the log of this start.
+    """
+    log_path = os.path.join(project_directory, 't3.log')
+    if os.path.isfile(log_path):
+        os.remove(log_path)
+    t3, rmg_runs, arc_runs, asked = build_t3_with_input_species(project_directory, monkeypatch)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None
+    assert rmg_runs == [(1, False)]
+    assert asked == ([ALL_ASKED] if asked_again else [])
+    assert [iteration for iteration, _ in arc_runs] == [0] * asked_again
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert_each_entry_is_there_once(t3, species=ASKED_SPECIES, reactions=[ASKED_RXN])
+    return [project for _, project in arc_runs], warnings_and_errors(log)
+
+
+@pytest.mark.parametrize('stop', ['before the results were taken', 'after the results were taken',
+                                  'ARC left a restart file', 'ARC left no restart file'])
+def test_input_species_stop_in_iteration_0(minimal_project_directory, monkeypatch, stop):
+    """T3 stops in iteration 0. The next T3 computes nothing twice, and the results get into the libraries."""
+    at = 'execute' if stop.startswith('ARC') else 'process_arc_run' if stop.startswith('before') else 'run_rmg'
+    first = stop_in_iteration_0(minimal_project_directory, monkeypatch, at=at)
+    if stop == 'ARC left a restart file':
+        save_yaml_file(path=first.paths['ARC restart'],
+                       content={**read_yaml_file(first.paths['ARC input']), 'project': 'named_in_the_restart_file'})
+    projects, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch,
+                                                         asked_again=at == 'execute')
+    assert ('named_in_the_restart_file' in projects) == (stop == 'ARC left a restart file')
+    assert len(warnings) == (stop == 'ARC left no restart file')
+    assert all(NO_RESTART_FILE_WARNING in warning for warning in warnings)
+
+
+@pytest.mark.parametrize('lose', ['the end line of the log', 'the log', 'the start file'])
+def test_input_species_stop_in_iteration_0_and_a_lost_file(minimal_project_directory, monkeypatch, lose):
+    """What T3 stored in iteration 0 and one sign that ARC ended are enough to go on, without another ARC run."""
+    at = 'process_arc_run' if lose == 'the start file' else 'run_rmg'
+    first = stop_in_iteration_0(minimal_project_directory, monkeypatch, at=at)
+    if lose == 'the end line of the log':
+        with open(first.paths['ARC log'], 'w') as f:
+            f.write('ARC execution initiated on Sat Nov  7 09:00:00 2026\n')
+    else:
+        os.remove(first.paths['ARC start file' if lose == 'the start file' else 'ARC log'])
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=False)
+    assert warnings == []
+
+
+@pytest.mark.parametrize('at', ['process_arc_run', 'run_rmg', 'execute'])
+def test_input_species_of_an_older_t3_in_iteration_0(minimal_project_directory, monkeypatch, at):
+    """An older T3 stored nothing of iteration 0: T3 says so and starts from scratch."""
+    stop_in_iteration_0(minimal_project_directory, monkeypatch, at=at)
+    for name in ('species.yml', 'reactions.yml'):
+        save_yaml_file(path=os.path.join(minimal_project_directory, name), content=dict())
+    for name in ('Libraries', 'shared'):
+        shutil.rmtree(os.path.join(minimal_project_directory, name), ignore_errors=True)
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
+    assert len(warnings) == 1
+    assert 'cannot be taken up' in warnings[0]
+    assert 'computes the species and reactions of the qm block again' in warnings[0]
+
+
+def test_input_species_without_a_way_back_to_the_arc_run(minimal_project_directory, monkeypatch):
+    """T3 stored the species, but ARC's folder was removed: T3 starts from scratch, and all is asked for again."""
+    first = stop_in_iteration_0(minimal_project_directory, monkeypatch, at='execute')
+    shutil.rmtree(first.paths['ARC'])
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
+    assert warnings == []
+
+
+def test_input_species_arc_could_not_be_set_up(minimal_project_directory, monkeypatch):
+    """ARC's constructor raises in iteration 0: the next start asks for all again, without a warning."""
+    first, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch,
+                                                 constructor_error=ValueError('a wrong setting'))
+    error, _ = _execute(first, monkeypatch)
+    assert isinstance(error, ValueError) and str(error) == 'a wrong setting'
+    _, warnings = assert_goes_on_from_iteration_0(minimal_project_directory, monkeypatch, asked_again=True)
+    assert warnings == []
+
+
+def queue_and_store_one_species(project_directory: str, monkeypatch, entry: dict) -> tuple[ARCSpecies, T3Species]:
+    """Return the only species of a qm block as ARC gets it, and as T3 stores it."""
+    t3, _, _, _ = build_t3_with_input_species(project_directory, monkeypatch, species=[entry])
+    queued, = get_queue_of_iteration_0(t3)
+    stored, = t3.species.values()
+    return queued, stored
+
+
+def write_arkane_file_of_water(path: str) -> str:
+    """Write the parts of an Arkane species file that ARC reads, for water, and return the path."""
+    xyz = str_to_xyz(WATER_XYZ)
+    save_yaml_file(path=path, content={
+        'label': 'water', 'smiles': 'O',
+        'conformer': {'coordinates': {'value': {'object': [list(coords) for coords in xyz['coords']]}},
+                      'number': {'value': {'object': [8, 1, 1]}},
+                      'E0': {'value': -300.0, 'units': 'kJ/mol'}}})
+    return path
+
+
+@pytest.mark.parametrize('smiles, charge', [('[NH4+]', 1), ('[OH-]', -1), ('[O-][O-]', -2), ('[NH3+]CC[NH3+]', 2)])
+def test_fresh_ion_has_the_charge_of_its_structure(minimal_project_directory, monkeypatch, smiles, charge):
+    """The user gives an ion by its structure alone: ARC computes the ion, not a neutral species."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                                 {'label': 'ion', 'smiles': smiles})
+    assert (queued.charge, queued.multiplicity) == (charge, 1)
+    assert (stored.charge, stored.multiplicity) == (charge, 1)
+
+
+@pytest.mark.parametrize('smiles, charge', [('[NH4+]', 1), ('[O-][O-]', -2)])
+def test_fresh_ion_has_the_charge_of_its_structure_by_run_arc(minimal_project_directory, monkeypatch, smiles, charge):
+    """The same for a dictionary that ``run_arc()`` gets directly."""
+    t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[])
+    species, = run_arc_up_to_its_constructor(
+        t3, monkeypatch, arc_kwargs={'species': [{'label': 'ion', 'smiles': smiles}]})['species']
+    assert (species.charge, species.multiplicity) == (charge, 1)
+
+
+@pytest.mark.parametrize('key, value', [('conformers', ['O 0 0 0\nO 0 0 1.5']), ('rotors_dict', None)])
+def test_fresh_ion_with_a_key_of_the_restart_file(minimal_project_directory, monkeypatch, key, value):
+    """A key that only ARC's restart file has reaches ARC, beside the charge of the structure."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                                 {'label': 'ion', 'smiles': '[O-][O-]', key: value})
+    assert queued.charge == stored.charge == -2
+    if key == 'conformers':
+        assert queued.conformers == [str_to_xyz(value[0])]
+    else:
+        assert queued.rotors_dict is None
+
+
+@pytest.mark.parametrize('smiles', ['[CH2]', '[O]'])
+@pytest.mark.parametrize('further', [{}, {'rotors_dict': None}], ids=['alone', 'with a key of the restart file'])
+def test_fresh_singlet_has_no_unpaired_electron(minimal_project_directory, monkeypatch, smiles, further):
+    """The multiplicity that the user gives beside SMILES determines the structure, for ARC and in the store."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                                 {'label': 'singlet', 'smiles': smiles, 'multiplicity': 1, **further})
+    for species in (queued, stored):
+        assert (species.multiplicity, species.mol.multiplicity, species.mol.get_radical_count()) == (1, 1, 0)
+
+
+def test_fresh_two_spin_states_by_their_multiplicities(minimal_project_directory, monkeypatch):
+    """CH2 with multiplicity 3 and CH2 with multiplicity 1 are two species with two structures. Both are computed."""
+    species = [{'label': 'CH2_T', 'smiles': '[CH2]', 'multiplicity': 3},
+               {'label': 'CH2_S', 'smiles': '[CH2]', 'multiplicity': 1}]
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [(['s0_CH2_T', 's1_CH2_S'], [])]
+    assert get_states(t3) == {label: (T3Status.CONVERGED, None) for label in ('s0_CH2_T', 's1_CH2_S')}
+    arc_input = read_yaml_file(os.path.join(minimal_project_directory, 'iteration_0', 'ARC', 'input.yml'))
+    for both in ([ARCSpecies(species_dict=entry) for entry in arc_input['species']], list(t3.species.values())):
+        assert [(spc.multiplicity, spc.mol.get_radical_count()) for spc in both] == [(3, 2), (1, 0)]
+
+
+@pytest.mark.parametrize('place', ['qm block', 'restart file'])
+@pytest.mark.parametrize('switch, value', [('compute_thermo', False), ('include_in_thermo_lib', False),
+                                           ('e0_only', True)])
+def test_fresh_switch_beside_an_arkane_file(minimal_project_directory, monkeypatch, switch, value, place):
+    """A switch beside a ``yml_path`` reaches ARC, also if T3 resumes the ARC run."""
+    path = write_arkane_file_of_water(os.path.join(minimal_project_directory, 'water.yml'))
+    entry = {'label': 'water', 'yml_path': path, switch: value}
+    if place == 'qm block':
+        species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, entry)
+    else:
+        t3, _, _, _ = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=[])
+        os.makedirs(t3.paths['ARC'])
+        save_yaml_file(path=t3.paths['ARC restart'],
+                       content={'project': 'T3', 'species': [ARCSpecies(**entry).as_dict()]})
+        species, = run_arc_up_to_its_constructor(t3, monkeypatch, input_file_path=t3.paths['ARC restart'])['species']
+    assert getattr(species, switch) is value
+    assert species.yml_path == path and species.final_xyz == str_to_xyz(WATER_XYZ) and species.e0 == -300.0
+
+
+@pytest.mark.parametrize('entry, charge, multiplicity', [
+    pytest.param({'smiles': 'O', 'charge': 1, 'multiplicity': 2}, 1, 2, id='given'),
+    pytest.param({'smiles': '[NH3+]CC(=O)[O-]'}, 0, 1, id='zwitterion')])
+def test_fresh_charge_and_multiplicity(minimal_project_directory, monkeypatch, entry, charge, multiplicity):
+    """What the user gives is taken as it is, and a zwitterion is neutral."""
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch, {'label': 'spc', **entry})
+    assert (queued.charge, queued.multiplicity) == (charge, multiplicity)
+    assert (stored.charge, stored.multiplicity) == (charge, multiplicity)
+
+
+@pytest.mark.parametrize('smiles', [{}, {'smiles': 'O'}], ids=['alone', 'with SMILES'])
+@pytest.mark.parametrize('key', ['xyz', 'initial_xyz', 'final_xyz'])
+def test_fresh_coordinates_by_each_name(minimal_project_directory, monkeypatch, key, smiles):
+    """The coordinates reach ARC under the name that the user gave them, and are there once."""
+    species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch,
+                                             {'label': 'water', key: WATER_XYZ, **smiles})
+    xyz = str_to_xyz(WATER_XYZ)
+    assert species.get_xyz(generate=False) == xyz and species.mol.to_smiles() == 'O'
+    assert {'xyz': species.conformers, 'initial_xyz': [species.initial_xyz], 'final_xyz': [species.final_xyz]} \
+        == {'xyz': [], 'initial_xyz': [None], 'final_xyz': [None], key: [xyz]}
+
+
+def test_fresh_graph_by_an_adjacency_list_under_mol(minimal_project_directory, monkeypatch):
+    """ARC's restart reader also takes an adjacency list as ``mol``, and so may the user."""
+    graph = '1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}'
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch, {'label': 'CH2', 'mol': graph})
+    for species in (queued, stored):
+        assert (species.multiplicity, species.mol.get_radical_count(), len(species.mol.atoms)) == (1, 0, 3)
+
+
+def test_fresh_record_of_arc_keeps_what_arc_computed(minimal_project_directory, monkeypatch):
+    """The user puts a species as ARC wrote it into the qm block: ARC gets it with all that ARC had found."""
+    record = make_species_of_a_stopped_arc_run()[0].as_dict()
+    species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, record)
+    assert (species.e_elect, species.opt_level) == (-2.0e5, 'wb97xd/def2tzvp')
+    assert species.final_xyz == str_to_xyz(WATER_XYZ)
+
+
+@pytest.mark.parametrize('entry', [{'smiles': 'CCO'}, {'smiles': '[CH2]', 'multiplicity': 1}, {'smiles': '[OH-]'}],
+                         ids=['ethanol', 'singlet CH2', 'OH-'])
+def test_fresh_record_of_arc_without_coordinates(minimal_project_directory, monkeypatch, entry):
+    """A species as ARC wrote it may have its graph alone. It is read by this graph, with what ARC had computed."""
+    species = ARCSpecies(label='spc', **entry)
+    species.e_elect = -2.0e5
+    record = species.as_dict()
+    assert not {'smiles', 'adjlist', 'initial_xyz', 'final_xyz', 'conformers'} & set(record)
+    queued, stored = queue_and_store_one_species(minimal_project_directory, monkeypatch, record)
+    assert queued.e_elect == -2.0e5
+    for spc in (queued, stored):
+        assert (spc.charge, spc.multiplicity) == (species.charge, species.multiplicity)
+        assert spc.mol.is_isomorphic(species.mol) and spc.mol.get_radical_count() == 0
+
+
+@pytest.mark.parametrize('label', ['OH(4)', 'water#1'])
+def test_fresh_label_that_arc_changes_beside_a_key_of_the_restart_file(minimal_project_directory, monkeypatch, label):
+    """Both labels, the one of ARC and the one of the user, are the same with such a key and without it."""
+    entry = {'label': label, 'smiles': 'O'}
+    labels = list()
+    for further in ({}, {'rotors_dict': None}):
+        species, _ = queue_and_store_one_species(minimal_project_directory, monkeypatch, {**entry, **further})
+        labels.append((species.label, species.original_label))
+    assert labels[0] == labels[1] and labels[0][1] == label
+
+
+@pytest.mark.parametrize('failed', ['s0_s1_water', 's1_water'], ids=['methane fails', 'water fails'])
+def test_fresh_label_of_the_user_is_the_one_of_t3_for_another_species(minimal_project_directory, monkeypatch, failed):
+    """The user calls methane as T3 calls water for ARC. Each of the two gets its own result."""
+    species = [{'label': 's1_water', 'smiles': 'C'}, {'label': 'water', 'smiles': 'O'}]
+    labels = ['s0_s1_water', 's1_water']
+    t3, _, _, asked = build_t3_with_input_species(minimal_project_directory, monkeypatch, species=species)
+    replace_arc_class(t3, monkeypatch, asked=asked, species={label: label != failed for label in labels})
+    error, _ = _execute(t3, monkeypatch)
+    assert error is None and asked == [(labels, [])]
+    assert {label: status for label, (status, _) in get_states(t3).items()} \
+        == {label: T3Status.FAILED if label == failed else T3Status.CONVERGED for label in labels}
+
+
+TWO_SIDES = {'reactants': ['OH', 'CH4'], 'products': ['H2O', 'CH3']}
+TS_SETTINGS = {'ts_xyz_guess': [GUESS_XYZ], 'ts_label': 'TS7', 'family': 'H_Abstraction'}
+
+
+def build_t3_with_a_reaction_in_both_places(project_directory: str, monkeypatch, reaction: dict | ARCReaction,
+                                            species: list[dict] | None = None, added: dict | None = None,
+                                            **arc_run) -> tuple[T3, list]:
+    """
+    Return a T3 object with a reaction in its qm block that was added to it in Python too, and the list of what ARC is
+    asked for.
+
+    Args:
+        project_directory (str): The per-test project directory.
+        monkeypatch (MonkeyPatch): The pytest monkeypatch fixture.
+        reaction (dict | ARCReaction): The reaction of the qm block.
+        species (list[dict]): The species of the qm block, by default those of the reaction.
+        added (dict): What is given for ARC with the reaction that is added in Python.
+        **arc_run: Arguments of ``replace_arc_class()``.
+    """
+    t3, _, _, asked = build_t3_with_input_species(project_directory, monkeypatch, species=species or INPUT_SPECIES)
+    if arc_run:
+        replace_arc_class(t3, monkeypatch, asked=asked, **arc_run)
+    t3.qm['reactions'] = [reaction]
+    t3.add_reaction(make_reaction(REFINED_RXN, **(added or dict())), reasons='added in Python')
+    return t3, asked
+
+
+def read_reaction_for_arc(project_directory: str) -> dict:
+    """Return the only reaction in the input file of the ARC run of iteration 0."""
+    reaction, = read_yaml_file(os.path.join(project_directory, 'iteration_0', 'ARC', 'input.yml'))['reactions']
+    return reaction
+
+
+@pytest.mark.parametrize('form', ['label', 'label that ARC changes', 'two sides', 'other order', 'object with label',
+                                  'object with two sides'])
+def test_fresh_reaction_in_both_places(minimal_project_directory, monkeypatch, form):
+    """However the qm block gives a reaction that is in the store too, ARC gets it once, as the store has it."""
+    other_labels = {'OH': 'OH(4)', 'CH4': 'CH4(1)', 'H2O': 'H2O(5)', 'CH3': 'CH3(3)'}
+    reaction = {'label': {'label': REFINED_RXN},
+                'label that ARC changes': {'label': 'OH(4) + CH4(1) <=> H2O(5) + CH3(3)'},
+                'two sides': dict(TWO_SIDES),
+                'other order': {'label': 'CH4 + OH <=> CH3 + H2O'},
+                'object with label': ARCReaction(label=REFINED_RXN),
+                'object with two sides': ARCReaction(**TWO_SIDES)}[form]
+    species = [{**entry, 'label': other_labels[entry['label']]} for entry in INPUT_SPECIES] \
+        if form == 'label that ARC changes' else INPUT_SPECIES
+    t3, asked = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch, reaction, species)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None and asked == [ALL_ASKED]
+    assert get_states(t3) == ALL_ASKED_CONVERGED
+    assert warnings_and_errors(log) == []
+    entry = read_reaction_for_arc(minimal_project_directory)
+    assert [spc['label'] for spc in entry['r_species'] + entry['p_species']] == ASKED_SPECIES
+    if not form.startswith('object'):
+        # ARC gives a reaction object without its species the multiplicity 1, and T3 cannot tell that from a wish.
+        assert entry['multiplicity'] == 2
+
+
+def test_fresh_reaction_in_both_places_keeps_the_multiplicity_of_the_user(minimal_project_directory, monkeypatch):
+    """The multiplicity that the qm block gives is not replaced by the one that follows from the species."""
+    t3, _ = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch,
+                                                    {'label': REFINED_RXN, 'multiplicity': 4})
+    error, _ = _execute(t3, monkeypatch)
+    entry = read_reaction_for_arc(minimal_project_directory)
+    assert error is None and (entry['label'], entry['multiplicity']) == (ASKED_RXN, 4)
+
+
+@pytest.mark.parametrize('in_block, added', [
+    pytest.param(TS_SETTINGS, {}, id='in the qm block'),
+    pytest.param({}, TS_SETTINGS, id='in Python'),
+    pytest.param({'ts_label': 'TS7'}, {**TS_SETTINGS, 'ts_label': 'TS8'}, id='in both')])
+def test_fresh_reaction_in_both_places_keeps_what_is_given(minimal_project_directory, monkeypatch, in_block, added):
+    """What the user gave on the transition state reaches ARC from either place, and the qm block wins."""
+    t3, _ = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch,
+                                                    {'label': REFINED_RXN, **in_block}, added=added)
+    error, _ = _execute(t3, monkeypatch)
+    entry = read_reaction_for_arc(minimal_project_directory)
+    assert error is None and entry['label'] == ASKED_RXN
+    assert {key: entry.get(key) for key in TS_SETTINGS} == TS_SETTINGS and entry['family_source'] == 'input'
+
+
+def test_fresh_reaction_in_both_places_without_a_rate(minimal_project_directory, monkeypatch):
+    """If ARC gets no rate for it, the reaction failed, and the end of the log does not say that ARC did not run it."""
+    success = dict()
+
+    def fail_on_the_reaction(step: str):
+        if step == 'execute':
+            success[read_reaction_for_arc(minimal_project_directory)['label']] = False  # ARC uses the label it got.
+
+    t3, _ = build_t3_with_a_reaction_in_both_places(minimal_project_directory, monkeypatch, {'label': REFINED_RXN},
+                                                    watch=fail_on_the_reaction, reactions=success, rates=None)
+    error, log = _execute(t3, monkeypatch)
+    assert error is None and get_states(t3)[ASKED_RXN][0] == T3Status.FAILED
+    lines = [line for line in end_block(log) if ASKED_RXN in line]
+    assert len(lines) == 1 and 'before T3 ended' not in lines[0]

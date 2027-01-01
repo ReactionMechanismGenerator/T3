@@ -267,17 +267,13 @@ def _trim_candidates(candidates: tuple, config: PESLoopConfig, logger) -> tuple:
         message = (f'PES loop: taking the {ordering} '
                    f'{limit} of {len(candidates)} candidate(s) '
                    f'(qm.max_transition_states_per_round).')
-        _logger.info(message)
-        if logger is not None:
-            logger.info(message)
+        (logger or _logger).info(message)
     return candidates[:limit]
 
 
 def _warn(message: str, logger) -> None:
-    """Log a warning to this module's logger and to the T3 ``Logger``, if there is one."""
-    _logger.warning(message)
-    if logger is not None:
-        logger.warning(message)
+    """Log a warning to the T3 ``Logger``, or to this module's logger if there is none."""
+    (logger or _logger).warning(message)
 
 
 def _stamp_requested(candidates: tuple, config: PESLoopConfig, network_path: str, sa_dir: str,
@@ -328,9 +324,7 @@ def _draw_round_diagram(explored_network_path: str, diagram_path: str, logger) -
     except Exception as e:
         message = (f'PES loop: could not draw the diagram for {explored_network_path} '
                    f'({type(e).__name__}): {e}')
-        _logger.warning(message)
-        if logger is not None:
-            logger.warning(message)
+        (logger or _logger).warning(message)
         return None
     return diagram_path
 
@@ -399,9 +393,7 @@ def _record_round(rounds: list, record: RoundRecord, paths: RoundPaths, logger, 
     except Exception as e:
         message = (f'PES loop: could not write the round {record.index} record to '
                    f'{record_path!r} ({type(e).__name__}): {e}')
-        _logger.warning(message)
-        if logger is not None:
-            logger.warning(message)
+        (logger or _logger).warning(message)
 
 
 def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
@@ -513,9 +505,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                            f'state has no unambiguous structural channel identity in '
                            f'{config.pes.network!r}; it cannot be carried and will be re-decided '
                            f'each round.')
-                _logger.warning(message)
-                if logger is not None:
-                    logger.warning(message)
+                (logger or _logger).warning(message)
                 continue
             # Fail closed. Marking a channel computed WITHOUT an artifact to fold is a claim the
             # loop cannot honour: qm_runner is never handed anything for it, so the hybrid network
@@ -531,17 +521,13 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                            f'reporting it as computed, so it is NOT marked computed and will be '
                            f'queued normally. Pass a mapping of TS label -> artifact path (the '
                            f'way config.reuse.from_t3_projects resolves one) to actually reuse it.')
-                _logger.warning(message)
-                if logger is not None:
-                    logger.warning(message)
+                (logger or _logger).warning(message)
                 continue
             if not os.path.isfile(artifact_path):
                 message = (f'PES loop: adopted_ts_labels gives {ts_label!r} the artifact '
                            f'{artifact_path!r}, which does not exist; it is NOT marked computed '
                            f'and will be queued normally.')
-                _logger.warning(message)
-                if logger is not None:
-                    logger.warning(message)
+                (logger or _logger).warning(message)
                 continue
             computed_channels.add(key)
             qm_artifacts_by_channel[key] = artifact_path
@@ -559,9 +545,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
         if adopted:
             message = (f"PES loop: reusing {len(adopted)} prior QM result(s) for network "
                       f"{network_id!r}: {sorted(adopted)}.")
-            _logger.info(message)
-            if logger is not None:
-                logger.info(message)
+            (logger or _logger).info(message)
         for ts_label, artifact_path in adopted.items():
             # adopt_prior_qm only ever returns labels taken from the keys of seed_channel_keys.
             key = seed_channel_keys[ts_label]
@@ -972,9 +956,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                 message = (f'PES loop: transition state {ts_label!r} of network '
                            f'{network.network_id!r} converged but has no unambiguous structural '
                            f'channel identity; its artifact cannot be carried across rounds.')
-                _logger.warning(message)
-                if logger is not None:
-                    logger.warning(message)
+                (logger or _logger).warning(message)
                 continue
             computed_channels.add(key)
             # Where this round's capture vendored the converged artifact -- a stable layout
@@ -1085,9 +1067,7 @@ def run_pes_loop(config: PESLoopConfig, project_directory: str, qm_runner=None,
                        f'{current_network_path!r} to draw a QM-informed diagram ({failure}); '
                        f'reporting round {max_rounds - 1}\'s own explored network and diagram, '
                        f'which predate that round\'s quantum chemistry.')
-            _logger.warning(message)
-            if logger is not None:
-                logger.warning(message)
+            (logger or _logger).warning(message)
             reason = f'{reason} {message}'
 
     if tracker is not None:

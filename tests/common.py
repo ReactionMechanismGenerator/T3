@@ -2,6 +2,7 @@
 t3 tests common module
 """
 
+import copy
 import os
 import shutil
 
@@ -42,6 +43,36 @@ def run_minimal(project_directory: str,
     if set_paths:
         t3.set_paths()
     return t3
+
+
+def pass_as_arcs_scheduler(species: list, reactions: list) -> list[tuple[list[str], list[str]]]:
+    """
+    Do with the species and reactions that T3 gives to ARC what ARC does first: the loop over ``self.rxn_list`` in
+    ``Scheduler.__init__()`` of ``arc/scheduler.py``, from "1. Update the ARCReaction object" to
+    ``rxn.check_charge_balance()``. ARC's check says nothing of a side that has no species at all, so this function
+    checks by itself that no species of either side is missing, and that no two species have one label.
+
+    Args:
+        species (list): The species for ARC.
+        reactions (list): The reactions for ARC. They are not changed.
+
+    Returns:
+        list[tuple[list[str], list[str]]]: The labels of the reactants and of the products that ARC finds, per reaction.
+    """
+    labels = [spc.label for spc in species]
+    assert len(labels) == len(set(labels)), f'ARC wants one species per label, got {labels}'
+    sides = list()
+    for reaction in reactions:
+        rxn = copy.copy(reaction)
+        rxn.r_species = [spc for spc in species if spc.label in rxn.reactants]
+        rxn.p_species = [spc for spc in species if spc.label in rxn.products]
+        rxn.check_attributes()
+        rxn.check_charge_balance()
+        found = [spc.label for spc in rxn.r_species], [spc.label for spc in rxn.p_species]
+        assert (set(found[0]), set(found[1])) == (set(rxn.reactants), set(rxn.products)), \
+            f'ARC does not get all species of {rxn.label}'
+        sides.append(found)
+    return sides
 
 
 def isomorphic_smiles(smiles_1: str,

@@ -54,10 +54,22 @@ Sensitivity analysis
 SA **is** supported.  Because the reactor is steady-state in the lab frame,
 the natural independent variable for the SA coefficients is the axial
 position ``z`` (not the residence time ``t`` of the Lagrangian particle).
-Each cell sets up the gas at its imposed ``T_n`` and the reactor network
-advances by ``dt_n``; Cantera's per-step sensitivity matrix is preserved
-across the ``gas.TP`` override (verified empirically) so the sensitivity
-ODEs continue evolving consistently from cell to cell.
+Each cell sets up the gas at its imposed ``T_n``, and the solver starts again
+there, with the state of the reactor and with the coefficients of the solver's
+last step.  The two belong to one time only if the cell ends at a step of the
+solver: an end between two steps is interpolated, and the next cell would begin
+with the state of the end and the coefficients of the later step.  So with SA a
+cell ends at the first step at or past its planned end, which is the sum of the
+``dt_n`` from the inlet, and the next cell is shorter by what was passed.  No step
+is longer than the cell or the next one.  The last cell ends at its planned end,
+or where the solver stands if the cell before passed that end already: the last two
+samples have the same time then.
+
+Since the ends of the cells move by up to one step, the mole fractions of a run
+with SA are not those of a run without: in three profiles (NH3 from 900 to
+1200 K, and over 600, 900 and 700 K; H2 over 300, 900 and 500 K), those above 1e-9
+differed by up to 0.2 % at the outlet, and by up to 7 % in the ramp, where some rise
+steeply.  How much the choice of ``N_CELLS`` itself changes is not measured.
 
 After ``simulate()`` runs, ``get_sa_coefficients()`` returns the usual
 ``{'time', 'kinetics', 'thermo'}`` dictionary (so all of T3's existing
@@ -88,8 +100,10 @@ Advanced users have two equally good options:
 import cantera as ct
 import numpy as np
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
+from t3.utils.cantera_network import check_solver_progress
 from t3.utils.rmg_shim import GenericData
 
 
@@ -178,7 +192,8 @@ class CanteraPFRTProfile(CanteraBase):
         coefficients is the axial position ``z``.
         :meth:`get_sa_coefficients` adds a ``'distance'`` key to the usual
         ``sa_dict`` (alongside ``'time'``) carrying the cell-center
-        positions [m].
+        positions [m].  The cells end at steps of the solver then, which
+        moves the mole fractions a little, see the module docstring.
 
     Args:
         t3 (dict): The T3.t3 attribute.
@@ -187,13 +202,15 @@ class CanteraPFRTProfile(CanteraBase):
         logger (Logger): Instance of T3's Logger class.
         atol (float): Absolute tolerance for the time integrator.
         rtol (float): Relative tolerance for the time integrator.
-        observable_list (Optional[list]): Species used for SA. Not supported.
-        sa_atol (float): Absolute tolerance for SA. Not supported.
-        sa_rtol (float): Relative tolerance for SA. Not supported.
+        observable_list (Optional[list]): Species used for SA.
+        sa_atol (float, optional): Absolute tolerance for SA. ``None``: 1e-14, as for every closed reactor at a given temperature.
+        sa_rtol (float): Relative tolerance for SA.
         global_observables (Optional[List[str]]): Global observables. Not supported.
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 
     def create_reactor(self):
         """
@@ -203,7 +220,7 @@ class CanteraPFRTProfile(CanteraBase):
         method just returns a const-pressure reactor with the energy
         equation disabled, matching the type used during the sweep.
         """
-        return ct.IdealGasConstPressureReactor(self.model, energy='off')
+        return ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """A non-isothermal PFR with imposed wall T(z) has no chemistry-driven IDT."""
@@ -222,28 +239,32 @@ class CanteraPFRTProfile(CanteraBase):
            ``reactor.syncState()`` so the integrator picks up the new state.
         3. Recompute the local velocity ``u_n = mdot / (rho_n * AREA)``
            at the new density and step forward in time by
-           ``dt_n = dz / u_n``.
+           ``dt_n = dz / u_n``.  With SA, the cell ends at the first step of
+           the solver at or past the sum of the ``dt`` so far, see the
+           module docstring.
         4. If SA observables are configured, read the per-cell sensitivity
-           matrix from Cantera (it is preserved across the ``gas.TP``
-           override) and convert it from the Cantera mass-fraction basis to
-           the mole-fraction basis used by the rest of T3 -- exactly the
-           same correction the base class applies in :meth:`CanteraBase.simulate`.
+           matrix from Cantera and convert it from the Cantera mass-fraction
+           basis to the mole-fraction basis used by the rest of T3 -- exactly
+           the same correction the base class applies in :meth:`CanteraBase.simulate`.
 
         After the sweep, ``self.all_data`` follows the same shape as the
         other Cantera adapters and ``self.distance_data`` /
-        ``self.temperature_data`` carry the matching axial axis.
+        ``self.temperature_data`` carry the matching axial axis.  If one
+        condition ends with an error, all three are empty.
+
+        Raises:
+            SolverStalledError: If a run with SA stands still in a cell, see :func:`check_solver_progress`.
         """
         sa_enabled = bool(self.sensitive_species)
         self.logger.info(
             f'Running a PFR-with-T-profile Lagrangian-particle simulation '
-            f'{"(with SA) " if sa_enabled else ""}'
+            f'{f"(with SA, sensitivity atol = {self.sa_atol:g}) " if sa_enabled else ""}'
             f'using {self.__class__.__name__} (LENGTH={LENGTH} m, N_CELLS={N_CELLS})...')
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
-        self.all_data = list()
-        self.distance_data = list()
-        self.temperature_data = list()
+        self.all_data, self.distance_data, self.temperature_data = list(), list(), list()
+        all_data, distance_data, temperature_data = list(), list(), list()
 
         dz = LENGTH / N_CELLS
         # Segment centers (where T is sampled)
@@ -274,7 +295,7 @@ class CanteraPFRTProfile(CanteraBase):
             # ideal-gas batch with energy='off') seeded at the first segment's
             # imposed temperature.
             self.model.TPX = cell_temperatures[0], P_in, condition.mol_frac
-            reactor = ct.IdealGasConstPressureReactor(self.model, energy='off')
+            reactor = ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
             sim = ct.ReactorNet([reactor])
             sim.atol = self.atol
             sim.rtol = self.rtol
@@ -299,14 +320,17 @@ class CanteraPFRTProfile(CanteraBase):
             species_data = list()
             kinetic_sensitivity_data = list()
             thermo_sensitivity_data = list()
+            step_times, step_temperatures = list(), list()  # After each solver step so far with SA, in all cells.
 
+            planned_end = 0.0  # Of the present cell, by the sum of the cell times from the inlet.
             for n in range(N_CELLS):
                 T_cell = cell_temperatures[n]
 
                 # Override the temperature at the start of this segment.  The
                 # composition is whatever the previous step left in the
                 # reactor (or the inlet for n == 0).  syncState pushes the
-                # new T into the reactor without touching the SA matrix.
+                # new T into the reactor; the solver starts again from there,
+                # with the coefficients of its last step.
                 self.model.TP = T_cell, P_in
                 reactor.syncState()
 
@@ -320,7 +344,24 @@ class CanteraPFRTProfile(CanteraBase):
                     raise ValueError(f'Invalid velocity ({u}) in PFR T-profile cell {n}')
                 dt = dz / u
 
-                sim.advance(sim.time + dt)
+                planned_end += dt
+                if not sa_enabled:
+                    sim.advance(sim.time + dt)
+                elif n == N_CELLS - 1:
+                    # Nothing starts from here, so the solver may interpolate back to the end.  If the last step of the cell
+                    # before passed this end already, the sample is taken where the solver stands.
+                    if sim.time < planned_end:
+                        sim.advance(planned_end)
+                else:
+                    # End the cell at a step of the solver, see the module docstring.  No step is longer than this cell or the
+                    # next one, or the solver could pass a cell, or most of a cold tube, in one step.
+                    sim.max_time_step = dt * min(1.0, T_cell / cell_temperatures[n + 1])
+                    while sim.time < planned_end:
+                        sim.step()
+                        step_times.append(sim.time)
+                        step_temperatures.append(reactor.T)
+                        check_solver_progress(step_times, step_temperatures, reactor.thermo.P, self.sa_atol,
+                                              logger=self.logger)
 
                 times.append(sim.time)
                 temperatures.append(reactor.T)
@@ -399,11 +440,12 @@ class CanteraPFRTProfile(CanteraBase):
                         index=j + 1,
                     ))
 
-            self.all_data.append((time_gd, condition_data,
-                                  reaction_sensitivity_data,
-                                  thermodynamic_sensitivity_data))
-            self.distance_data.append(cell_centers.copy())
-            self.temperature_data.append(cell_temperatures.copy())
+            all_data.append((time_gd, condition_data,
+                             reaction_sensitivity_data,
+                             thermodynamic_sensitivity_data))
+            distance_data.append(cell_centers.copy())
+            temperature_data.append(cell_temperatures.copy())
+        self.all_data, self.distance_data, self.temperature_data = all_data, distance_data, temperature_data
 
     def get_sa_coefficients(self):
         """

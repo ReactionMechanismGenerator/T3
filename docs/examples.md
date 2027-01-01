@@ -139,6 +139,7 @@ QM refinement with ARC, repeated over multiple iterations.
     - Small species (1-6 heavy atoms): high-level CCSD(T)-F12
     - Medium species (7-14): DLPNO-CCSD(T)
     - Large species (15+): DFT only
+    - Do not use `adaptive_levels` for rate coefficients before ARC's next release.
 - Four-stage `core_tolerance` for progressive model refinement
 - Species constraints to limit model size
 - Balance species (N<sub>2</sub>)
@@ -156,7 +157,8 @@ pressures, and concentrations.
 - Temperature range: `T: [800, 1500]` K
 - Pressure range: `P: [1, 10]` bar
 - Concentration ranges on fuel and oxidizer: `concentration: [0.10, 0.67]`
-- Grid density control: `num_sa_per_temperature_range`, `num_sa_per_pressure_range`
+- Grid density control: `num_sa_per_temperature_range`, `num_sa_per_pressure_range` (read by the
+  `RMGConstantTP` adapter; the Cantera adapters choose the number of T and P points themselves)
 - `modify_concentration_ranges_together: true` to vary species together
 - `conditions_per_iteration: 12` for RMG
 
@@ -187,7 +189,8 @@ Demonstrates computing thermodynamic properties for key species
 **Features demonstrated:**
 
 - QM `species` block with radicals to compute upfront (n-propyl, i-propyl, propylperoxyl)
-- `seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']` on the fuel to auto-generate radical derivatives
+- `seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']` on the fuel to add its radical derivatives to
+  the RMG input (iteration 0 computes only the species of the QM block, not these derivatives)
 - Pre-computed thermo available to RMG from iteration 1 onward
 - CBS-QB3 composite method for iteration 0 species
 
@@ -277,7 +280,9 @@ derivative criteria, including extrapolated criteria; the crossing itself for
 hotter than this non-reactive reference. This signal isolates chemical heating
 from compression/expansion, with a threshold above integration noise. Without
 it, T3 returns the typed `ignition not resolved` refusal with a
-`no ignition within horizon` detail, never a numeric delay.
+`no ignition within horizon` detail, never a numeric delay. The rules for a
+`target event apart from the heating` (see the input reference) are then applied
+to the trace after the compression.
 
 
 ## Input reference

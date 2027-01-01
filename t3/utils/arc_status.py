@@ -16,6 +16,8 @@ import yaml
 THERMO_MARK_FIELDS = ('aec_method_mismatch', 'conformer_verified', 'conformer_change_pending')
 # What is said of a species for which ARC's status.yml names nothing that went wrong.
 NOTHING_RECORDED = 'ARC recorded no incomplete job type and no error'
+# What is said of a species that converged in ARC and has no thermo, if ARC recorded no failure of the thermo step.
+NO_THERMO_WITHOUT_A_CAUSE = "ARC computed no thermo, cause unknown: ARC's log may name it"
 
 
 def read_arc_failure_causes(path: str,
@@ -102,7 +104,9 @@ def read_arc_thermo_marks(path: str) -> tuple[dict[str, str], dict[str, str], st
     Returns:
         tuple[dict[str, str], dict[str, str], str | None]:
             - The marks: the causes, joined by ``'; '``, per label of a marked species.
-            - The cause per label of a species for which ARC's thermo step failed.
+            - The cause per label of a species for which ARC's thermo step failed, or that converged in ARC and has a
+              thermo of ``None``. ARC writes this ``None`` also for a species that did not converge: its jobs are the
+              cause then, and it is not named here.
             - One line that says what could not be read, ``None`` if everything was read.
     """
     marks, thermo_failures = dict(), dict()
@@ -129,6 +133,8 @@ def read_arc_thermo_marks(path: str) -> tuple[dict[str, str], dict[str, str], st
         failure = record.get('statmech_failure')
         if isinstance(failure, dict) and failure.get('step') == 'thermo':
             thermo_failures[record['label']] = _join_cause('ARC computed no thermo', failure.get('cause'))
+        elif record.get('converged') is True and 'thermo' in record and record['thermo'] is None:
+            thermo_failures[record['label']] = NO_THERMO_WITHOUT_A_CAUSE
 
     unread = list()
     if missing_fields:

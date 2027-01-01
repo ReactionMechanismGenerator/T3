@@ -13,9 +13,12 @@ import logging
 import math
 import os
 import traceback
+from collections.abc import Callable
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
-from enum import Enum
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from functools import partial
+from typing import Any
 
 import cantera as ct
 import matplotlib.pyplot as plt
@@ -26,13 +29,17 @@ from arc.common import read_yaml_file, save_yaml_file
 from arc.constants import R
 
 from t3.chem import T3Species
-from t3.common import (convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
-                       determine_concentrations_by_equivalence_ratios, remove_numeric_parentheses)
+from t3.common import (SA_ATOL_ENERGY_ON, SA_ATOL_ENERGY_ON_MAY_CRAWL, convert_pressure_to_bar, convert_temperature_to_kelvin,
+                       convert_time_to_seconds, determine_concentrations_by_equivalence_ratios, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.pdep.chebyshev import ChebyshevFit
 from t3.simulate.adapter import SimulateAdapter
-from t3.simulate.cantera_base import expand_pressures, expand_temperatures, match_species_label
+from t3.simulate.cantera_base import (Refusal, _is_late_index, _steepest_rise_index, expand_pressures, expand_temperatures,
+                                     find_steepest_heating, match_species_label)
 from t3.simulate.factory import register_simulate_adapter
+from t3.utils.cantera_network import (SolverStoppedError, changed_model, check_run_moves, check_solver_progress,
+                                      counting_samples, load_model, no_thermo_report, run_with_second_try, slope_counts,
+                                      solver_step)
 
 py_logger = logging.getLogger(__name__)
 
@@ -43,6 +50,42 @@ SA_UNRELIABLE_FRACTION = 0.1
 # Smallest peak mole fraction of the watched radical that counts as a radical pool (0.1 ppm). Below it the
 # radical is initiation residue, not an ignition; a fuel diluted to 0.02 % still ignites with ~1 ppm OH.
 MIN_RADICAL_PEAK_MOLE_FRACTION = 1e-7
+# The end of a forward run with sensitivities (idt_sa_end_slope). The run without them gave the ignition time before; the
+# two runs take other steps, so the first number says when that time counts as reached, and the second one how far the
+# steepest rise of this run may be from it.
+KNOWN_IDT_REACHED = 1e-3
+KNOWN_IDT_AGREES = 0.01
+# The smallest size of d ln(observable) / d ln(time) at the ignition by which T3 divides the sensitivities of a forward
+# run, to get those of the ignition delay. A changed parameter does not only move the trace in time, and the rest of its
+# effect on the observable is divided by the slope too: with a smaller one it could be a large part of the result. The
+# bound is just under 0.095, the smallest slope at which the result was compared with a reference calculation.
+MIN_OBSERVABLE_SLOPE = 0.09
+# The slopes on each side of the steepest one that give the time of the steepest rise (find_time_of_steepest_rise).
+SLOPES_BESIDE = 2
+# The temperature rise of a run, on which an ignition time taken from a species has to lie: it starts and ends where the
+# temperature first reaches these parts of its way from the first value to the highest one, and each of the two times
+# has this factor as a margin (is_on_temperature_rise).
+HEATING_START = 0.01
+HEATING_END = 0.99
+HEATING_MARGIN = 1.05
+# The highest value of an experiment's target is a peak if a species falls again by more than this many times the
+# relative tolerance of the solver, as a part of its rise. At a flat end the noise falls by about three times the
+# tolerance; this was measured for the tolerances of the range below. Outside it, the fall has to be more than the
+# fixed part. A highest value that is no such peak has to come within the margin above after the end of the target's
+# own rise, at HEATING_END of it (find_event_fault).
+PEAK_FALL_OVER_RTOL = 1000
+PEAK_FALL_RTOL_RANGE = (1e-9, 1e-6)
+PEAK_FALL_OUTSIDE_RANGE = 0.1
+# A species that rises by less than this many times the absolute tolerance has no time by its highest value.
+MIN_RISE_OVER_ATOL = 1000
+# An ignition whose run got less hot than this part of the rise at full reaction may be the first of two stages, with
+# the end of the run between them. The point then runs again to this many times the end, and each time further by the
+# same factor, at most this many times. The search ends if the ignition time stays within the last number and is that of
+# the same species, or moves to one of a run that reached the first number.
+PARTIAL_REACTION = 0.5
+LONGER_RUN_FACTOR = 10
+MAX_LONGER_RUNS = 2
+LONGER_RUN_AGREES = 0.01
 # Atomic numbers of element labels RMG mechanisms may declare and that Cantera's Element() rejects (T, Ci, Oi, X),
 # plus D, which Cantera 3.2 resolves as deuterium. get_atomic_number() asks Cantera first and reads this map only
 # for a label Cantera rejects; any other rejected label raises. Tripwire: no species composition in T3's test
@@ -61,29 +104,6 @@ EA_UNIT_CONVERSION = {'J/mol': 1, 'kJ/mol': 1e+3, 'cal/mol': 4.184, 'kcal/mol': 
 P_UNIT_CONVERSION = {'bar': 1, 'atm': 1.01325, 'Pa': 1e-5}
 
 
-class Refusal(str, Enum):
-    """
-    Why the shared detection, :func:`find_idt_index`, reports no ignition for a trace.
-
-    One member per distinct clause. ``FEW_SAMPLES``, ``LATE_INDEX`` and ``BEFORE_1E_12_S`` serve every
-    criterion, ``SMALL_RISE`` serves ``max_dTdt`` only, and the other members serve the radical criteria
-    (``max_dOHdt``, ``max_radical_dt``). A refusal is the clause that voided the trace first, in the order
-    :func:`find_idt_index` checks them; a later clause may also hold.
-
-    ``HORIZON_ENDED`` is the radical criteria's last clause: the trace ended while the mixture was still
-    heating (:func:`trace_ended_heating`). Under ``max_dTdt`` such a trace is already refused as ``LATE_INDEX``.
-    """
-    FEW_SAMPLES = 'fewer than two samples'
-    SMALL_RISE = 'temperature rise under 50 K'
-    NO_RADICAL_LABEL = 'no radical label'
-    ALL_ZERO = 'all-zero trace'
-    LATE_INDEX = 'steepest rise in the last 10 samples'
-    BEFORE_1E_12_S = 'steepest rise before 1e-12 s'
-    NO_GROWTH = 'peak under 100 times the first sample'
-    BELOW_RADICAL_FLOOR = 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION'
-    HORIZON_ENDED = 'trace ended while the mixture was still heating'
-
-
 @dataclass(frozen=True)
 class Detection:
     """
@@ -91,7 +111,8 @@ class Detection:
     frequency: once per point on the production path, never per perturbation inside a brute-force SA worker.
 
     Attributes:
-        index (int | None): The ignition sample's index in the trace; ``None`` exactly when ``refusal`` is set.
+        index (int | None): The ignition sample's index in the trace; ``None`` exactly when ``refusal`` is set. The
+            steepest rise begins at this sample, and the ignition time is near it, see :func:`_ignition_time`.
         refusal (Refusal | None): The clause that voided the trace, or ``None`` when it ignited.
         horizon_ended (bool): The trace ended while the mixture was still heating: the steepest temperature
             rise falls in the trace's last samples (the late-index rule applied to T) and the final temperature
@@ -99,18 +120,59 @@ class Detection:
         watched (str | None): The species the criterion watched; ``None`` under ``max_dTdt``.
         peak (float | None): The watched species' peak mole fraction; ``None`` under ``max_dTdt`` and when the
             trace was refused before the species was read.
+        passed_over (int): The number of samples whose slope does not count because the solver stood still there
+            (:func:`t3.utils.cantera_network.slope_counts`).
+        stall_was_steepest (bool): One of them has a steeper rise of the watched quantity than every sample that
+            counts, so without the rule it would have been taken for the steepest rise.
+        second_try_atol (float | None): The absolute tolerance of the run if it is a second try, after the solver
+            stopped with an error or stood still (:func:`t3.utils.cantera_network.run_with_second_try`); ``None`` if the
+            first one came to its end.
+        highest_rise (float | None): The highest temperature of the run over the one at its start, K. This and the next
+            one are set for an ignition of the nominal run only.
+        part_of_full_reaction (float | None): ``highest_rise`` as a part of the rise at full reaction, see
+            :meth:`CanteraIDT._part_of_full_reaction`; ``None`` if that is not known.
+        max_idt (float | None): The end of the run that the ignition is of, seconds, if it is not the first run of the
+            point.
+        runs (tuple[dict, ...]): If the first run of the point reached under :data:`PARTIAL_REACTION`, all its runs in
+            their order: the end, the ignition time and the part of full reaction of each. The last two are ``None``
+            for a run whose detection refused the trace, and for one with ``solver_stopped``. Empty if the first run
+            was enough.
+        independent_of_end (bool | None): If the point has longer runs, whether they show that its time does not depend
+            on the end of the run, see :meth:`CanteraIDT._run_longer`. It is not a check that the time is that of an
+            ignition. ``None`` if there are none.
+        observable_slope (float | None): For an ignition in a forward run with sensitivities, d ln(observable) /
+            d ln(time) there, see :func:`log_slope`. The observable is the one whose sensitivities were read, which need
+            not be ``watched``. ``None`` for any other run.
     """
     index: int | None
     refusal: Refusal | None
     horizon_ended: bool
     watched: str | None
     peak: float | None
+    passed_over: int = 0
+    stall_was_steepest: bool = False
+    second_try_atol: float | None = None
+    highest_rise: float | None = None
+    part_of_full_reaction: float | None = None
+    max_idt: float | None = None
+    runs: tuple[dict, ...] = ()
+    independent_of_end: bool | None = None
+    observable_slope: float | None = None
 
     def __post_init__(self):
         """Hold the record's one invariant: an index or a refusal, never both and never neither."""
         if (self.index is None) == (self.refusal is None):
             raise ValueError(f'A Detection carries an index or a refusal, exactly one; got index={self.index!r}, '
                              f'refusal={self.refusal!r}.')
+
+    @property
+    def slope_is_unusable(self) -> bool:
+        """
+        Whether there is an :attr:`observable_slope`, but its size is under :data:`MIN_OBSERVABLE_SLOPE` or it is not a
+        finite number. Its sign does not matter: a falling observable shows a shift in time as a rising one does.
+        """
+        return self.observable_slope is not None \
+            and not MIN_OBSERVABLE_SLOPE <= abs(self.observable_slope) < math.inf  # Also true if it is not a number.
 
 
 @dataclass(frozen=True)
@@ -123,10 +185,13 @@ class WorkerResult:
         idt (dict): The perturbed model's ``reactor_idt_dict[r][φ][P][T]``; empty when ``perturbed`` is False.
         refusals (dict): ``(r, φ, P, T) -> (Refusal, horizon_ended)`` for every point the detection refused.
         perturbed (bool): Whether the parameter could be perturbed at all; False means no point was simulated.
+        second_tries (dict): ``(r, φ, P, T) -> atol`` for every point whose run is a second try, see
+            :attr:`Detection.second_try_atol`.
     """
     idt: dict
     refusals: dict
     perturbed: bool
+    second_tries: dict = field(default_factory=dict)
 
 
 class AmbiguousSpeciesError(ValueError):
@@ -151,13 +216,17 @@ class CanteraIDT(SimulateAdapter):
         rmg (dict): The ``T3.rmg`` block (input yaml or API).
         paths (dict): The ``T3.paths`` dictionary.
         logger (Logger): A T3 ``Logger`` instance.
-        atol (float): Absolute integration tolerance.
+        atol (float): The user's absolute integration tolerance. A tighter one can be used, see :meth:`resolve_atol`.
         rtol (float): Relative integration tolerance.
         observable_list (Optional[list]): Currently unused; the IDT itself is the observable.
-        sa_atol (float): Absolute SA tolerance.
+        sa_atol (float, optional): Absolute SA tolerance. ``None``: the adapter's own.
         sa_rtol (float): Relative SA tolerance.
         global_observables (Optional[List[str]]): Forwarded global observables (e.g. ``['IDT']``).
     """
+
+    default_sa_atol = SA_ATOL_ENERGY_ON
+    sa_atol_may_crawl = SA_ATOL_ENERGY_ON_MAY_CRAWL
+    energy_on = True
 
     def __init__(self,
                  t3: dict,
@@ -167,7 +236,7 @@ class CanteraIDT(SimulateAdapter):
                  atol: float = 1e-16,
                  rtol: float = 1e-8,
                  observable_list: list | None = None,
-                 sa_atol: float = 1e-6,
+                 sa_atol: float | None = None,
                  sa_rtol: float = 1e-4,
                  global_observables: list[str] | None = None,
                  ):
@@ -175,9 +244,10 @@ class CanteraIDT(SimulateAdapter):
         self.rmg = rmg
         self.paths = paths
         self.logger = logger
-        self.atol = atol
+        self.given_atol = atol
+        self.atol = self.resolve_atol(atol)
         self.rtol = rtol
-        self.sa_atol = sa_atol
+        self.sa_atol = self.resolve_sa_atol(sa_atol)
         self.sa_rtol = sa_rtol
         self.observable_list = observable_list or list()
         self.global_observables = global_observables
@@ -199,14 +269,21 @@ class CanteraIDT(SimulateAdapter):
         self.detections: dict[tuple, Detection] = dict()
         # What simulate() logged on the refused points of the nominal run, None when no point was refused.
         self.refusal_summary: str | None = None
+        # What simulate() logged on the points of the nominal run that ran to a later end, None when there was none.
+        self.partial_ignition_summary: str | None = None
         # The parameters brute-force SA perturbs at each point that ignited in the nominal run, by descending rate of
         # progress: sa_selection[(r, φ, P, T)][token] = [index, ...]. None when neither idt_sa_top_rop key is set,
         # and until simulate() has run.
         self.sa_selection: dict[tuple, dict[str, list[int]]] | None = None
+        # The tolerance of the last prescan if it was a second try, see _prescan_radical().
+        self.prescan_second_try_atol: float | None = None
+        # Whether this adapter runs one task of a brute-force SA: it logs no second try, the parent reports them all.
+        self.is_sa_worker = False
 
         sensitivity = self.t3.get('sensitivity', {})
         self.idt_criterion = sensitivity.get('idt_criterion', 'max_dOHdt')
         self.idt_sa_method = sensitivity.get('idt_sa_method', 'brute_force')
+        self.idt_sa_end_slope = sensitivity.get('idt_sa_end_slope', 0.1)
         self.idt_sa_top_rop = {'thermo': sensitivity.get('idt_sa_top_rop_species', None),
                                'kinetics': sensitivity.get('idt_sa_top_rop_reactions', None)}
         self.delta_h = sensitivity.get('delta_h', DELTA_H)
@@ -225,7 +302,8 @@ class CanteraIDT(SimulateAdapter):
         """
         Read the Cantera input file and populate the model-derived attributes.
         """
-        self.model = ct.Solution(infile=self.paths['cantera annotated'])
+        self.model = load_model(self.paths['cantera annotated'], report=True,
+                                iteration_folder=self.paths.get('iteration'), logger=self.logger)
         self.num_ct_reactions = len(self.model.reactions())
         self.num_ct_species = len(self.model.species())
         self.inert_index_list = [i for i, s in enumerate(self.model.species()) if s.name in self.inert_list]
@@ -243,13 +321,32 @@ class CanteraIDT(SimulateAdapter):
         """
         return self.max_idt if max_idt is None else max_idt
 
+    def _point_horizon(self, key: tuple) -> float:
+        """
+        Return the end of the run that gave the ignition time of a point in :meth:`simulate`, seconds: that of a longer
+        run, or else :attr:`max_idt`. All runs for the sensitivities of the point go to this end.
+
+        Args:
+            key (tuple): The point as ``(r, φ, P, T)``.
+        """
+        detection = self.detections.get(key)
+        return self.max_idt if detection is None or detection.max_idt is None else detection.max_idt
+
     def simulate(self):
         """
         Simulate the mechanism and compute ignition delay times for every working point.
         If points were refused, one warning gives their number and the file that lists them (:attr:`refusal_summary`).
+        So does one for the points that ran to a later end (:attr:`partial_ignition_summary`).
         """
         if self.logger is not None:
             self.logger.info(f'Running a simulation using {type(self).__name__}...')
+        self.report_atol()
+        equivalence_ratios, mixtures = self.get_concentration_combinations()
+        if equivalence_ratios is None:
+            self.report_mixture(self._given_mixture())
+        else:
+            for equivalence_ratio, mixture in zip(equivalence_ratios, mixtures):
+                self.report_mixture(mixture, of=f' at the equivalence ratio {equivalence_ratio}')
         detections: dict[tuple, Detection] = dict()
         selection = dict() if any(top is not None for top in self.idt_sa_top_rop.values()) else None
         self.reactor_idt_dict = self.simulate_idt_for_all_reactors(save_yaml=True, max_idt=self.max_idt,
@@ -257,9 +354,11 @@ class CanteraIDT(SimulateAdapter):
         self.detections = detections
         self.sa_selection = selection
         self.refusal_summary = self._summarize_refused_points()
-        if self.refusal_summary is not None:
-            # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
-            (self.logger or py_logger).warning(self.refusal_summary)
+        self.partial_ignition_summary = self._summarize_partial_ignitions()
+        for summary in (self.refusal_summary, self.partial_ignition_summary):
+            if summary is not None:
+                # T3's logger writes t3.log, the log a user reads; py_logger reaches it only while T3 runs.
+                (self.logger or py_logger).warning(summary)
 
     @property
     def refused_points_path(self) -> str:
@@ -280,6 +379,37 @@ class CanteraIDT(SimulateAdapter):
                     f'They are listed in {self.refused_points_path}.')
         return (f'No ignition was detected at {refused} of {points} IDT working points; they have no IDT. '
                 f'They are listed in {self.refused_points_path}.')
+
+    def _summarize_partial_ignitions(self) -> str | None:
+        """
+        Return one line on the points of the nominal run that ran to a later end (:meth:`_run_longer`): their number,
+        what the longer runs showed, each point whose time can depend on the end of the run, and the file that lists
+        them all. ``None`` when there is no such point.
+        """
+        partial_points = {key: detection for key, detection in self.detections.items() if detection.runs}
+        if not partial_points:
+            return None
+        dependent = [f'reactor {r}, T={T} K, P={P} bar, phi={phi}'
+                     for (r, phi, P, T), detection in partial_points.items() if not detection.independent_of_end]
+        moved = sum(detection.independent_of_end and detection.max_idt is not None
+                    for detection in partial_points.values())
+        stayed = len(partial_points) - len(dependent) - moved
+        return (f'The run of {len(partial_points)} of {len(self.detections)} IDT working points ended with under '
+                f'{PARTIAL_REACTION:g} of the temperature rise at full reaction, so its IDT could be that of the first '
+                f'of two stages. T3 ran these points again to later ends. Of their IDTs, {moved} moved, {stayed} '
+                f'stayed, and {len(dependent)} can depend on the end of the run'
+                f'{": " + "; ".join(dependent) if dependent else ""}. '
+                f'They are listed in {self.refused_points_path}. A larger sensitivity.max_idt saves the longer runs.')
+
+    def _describe_partial_ignitions(self, detections: dict[tuple, Detection]) -> list[dict]:
+        """
+        Return one entry for each point that ran to a later end: its condition and :func:`describe_longer_runs`.
+
+        Args:
+            detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
+        """
+        return [{'reactor': r, 'T': T, 'P': P, 'phi': phi, **describe_longer_runs(detection)}
+                for (r, phi, P, T), detection in detections.items() if detection.runs]
 
     def simulate_idt_for_all_reactors(self,
                                       save_yaml: bool = True,
@@ -341,6 +471,10 @@ class CanteraIDT(SimulateAdapter):
         """
         Return the content of ``idt_refused_points.yaml``: the number of points, of refused points, the limit in
         use, and per refused point its condition (T in K, P in bar, φ keyed as in the IDT dict) and its reason.
+        If the solver stood still at a sample of any point, refused or not, ``stalled_points`` lists each such point
+        with the number of its samples that were passed over; at a point that is not listed there was none.
+        In the same way, ``second_tries`` lists each point whose run is a second try, with the absolute tolerance of it,
+        and ``partial_ignitions`` each point that ran to a later end, with its runs.
 
         Args:
             detections (dict): The detection of every working point, keyed by ``(r, φ, P, T)``.
@@ -350,8 +484,20 @@ class CanteraIDT(SimulateAdapter):
                            'refusal': detection.refusal.value,
                            'horizon_ended': detection.horizon_ended}
                           for (r, phi, P, T), detection in detections.items() if detection.refusal is not None]
-        return {'points': len(detections), 'refused': len(refused_points),
-                'max_idt_refusal_fraction': self.max_idt_refusal_fraction, 'refused_points': refused_points}
+        content = {'points': len(detections), 'refused': len(refused_points),
+                   'max_idt_refusal_fraction': self.max_idt_refusal_fraction, 'refused_points': refused_points}
+        stalled_points = [{'reactor': r, 'T': T, 'P': P, 'phi': phi, **describe_stall(detection)}
+                          for (r, phi, P, T), detection in detections.items() if detection.passed_over]
+        if stalled_points:
+            content['stalled_points'] = stalled_points
+        second_tries = [{'reactor': r, 'T': T, 'P': P, 'phi': phi, **describe_second_try(detection.second_try_atol)}
+                        for (r, phi, P, T), detection in detections.items() if detection.second_try_atol is not None]
+        if second_tries:
+            content['second_tries'] = second_tries
+        partial_ignitions = self._describe_partial_ignitions(detections)
+        if partial_ignitions:
+            content['partial_ignitions'] = partial_ignitions
+        return content
 
     def _check_refused_share(self, detections: dict[tuple, Detection], refused_points_path: str | None) -> None:
         """
@@ -376,6 +522,8 @@ class CanteraIDT(SimulateAdapter):
                                     max_idt: float | None = None,
                                     points: set | None = None,
                                     selection: dict | None = None,
+                                    horizons: dict | None = None,
+                                    radicals: dict | None = None,
                                     ) -> tuple[dict, dict]:
         """
         Simulate every working point, as :meth:`simulate_idt_for_all_reactors` does, without logging any
@@ -389,6 +537,10 @@ class CanteraIDT(SimulateAdapter):
             points (set, optional): The ``(r, φ, P, T)`` keys to simulate; every working point when omitted. A
                 point left out has no entry in either returned dict.
             selection (dict, optional): Filled, when given, as :attr:`sa_selection`.
+            horizons (dict, optional): The end of the run, seconds, of each ``(r, φ, P, T)`` that does not run to
+                ``max_idt``.
+            radicals (dict, optional): The species to watch at each ``(r, φ, P, T)`` that it holds. At any other point
+                the criterion chooses.
 
         Returns:
             tuple[dict, dict]: ``reactor_idt_dict[r][φ][P][T]`` (the IDT in seconds, or ``None``), and the
@@ -416,18 +568,26 @@ class CanteraIDT(SimulateAdapter):
                 mode=mode,
             )
             idt_dict: dict = dict()
-            for args in combinations:
+            for *args, end in combinations:
                 (_, T, P, _, phi, *_) = args
                 key_phi = phi if phi is not None else 0
-                if points is not None and (r, key_phi, P, T) not in points:
+                key = (r, key_phi, P, T)
+                if points is not None and key not in points:
                     continue
-                idt, detection = self._detect_point(*args, selection=selection)
+                end = (horizons or dict()).get(key, end)
+                idt, detection = self._detect_point(*args, end, selection=selection,
+                                                    radical=(radicals or dict()).get(key))
                 idt_dict.setdefault(key_phi, {}).setdefault(P, {})[T] = idt
-                detections[(r, key_phi, P, T)] = detection
+                detections[key] = detection
             if len(T_list) >= 3 and save_fig:
                 plot_idt_vs_temperature(idt_dict, figs_path=self.paths['figs'], reactor_index=r)
             reactor_idt_dict[r] = idt_dict
         return reactor_idt_dict, detections
+
+    def _given_mixture(self) -> dict:
+        """The amounts of the input, keyed by the Cantera species names."""
+        return {self._get_mixture_species_label(spc['label']): spc['concentration']
+                for spc in self.rmg['species'] if spc['concentration']}
 
     def _build_combinations(self,
                             r: int,
@@ -442,10 +602,11 @@ class CanteraIDT(SimulateAdapter):
                             mode: str,
                             ) -> list[tuple]:
         """
-        Expand T / P / φ into the list of working points to simulate.
+        Expand T / P / φ into the list of working points to simulate. Without equivalence ratios, the mixture is
+        that of the input amounts, keyed by the Cantera species names.
         """
         if equivalence_ratios is None or concentration_combinations is None:
-            x = {spc['label']: spc['concentration'] for spc in self.rmg['species'] if spc['concentration']}
+            x = self._given_mixture()
             return [(r, T, P, x, None, infile, save_fig, energy, max_idt)
                     for T in T_list for P in P_list]
 
@@ -498,11 +659,32 @@ class CanteraIDT(SimulateAdapter):
         """
         max_idt = self._horizon(max_idt)
         if return_time_history:
+            # An experimental point: if its run fails, this point is refused, and T3 goes on with the next one.
             return self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
-                                         apparatus=apparatus, prepend_initial_state=True)
+                                         apparatus=apparatus, prepend_initial_state=True, stops_t3=False)
         idt, detection = self._detect_point(r, t, p, x, phi, infile, save_fig, energy, max_idt, apparatus)
         report_detection(detection, point=f'reactor {r}, T={t} K, P={p} bar, phi={phi}', max_idt=max_idt)
         return idt
+
+    def _run_with_second_try(self,
+                             run: Callable[[float], Any],
+                             point: str,
+                             stops_t3: bool = True,
+                             ) -> tuple[Any, float | None]:
+        """
+        Make a run at :attr:`atol`, with one second try if the solver stops with an error or stands still:
+        :func:`t3.utils.cantera_network.run_with_second_try`.
+
+        Args:
+            run (Callable): Makes the whole run at the absolute tolerance that it is given.
+            point (str): The condition, for the log and the error.
+            stops_t3 (bool): Whether T3 stops if the second try fails. Else the log has a warning in place of the error.
+
+        Returns:
+            tuple[Any, float | None]: What ``run`` returned, and the tolerance of the second try, ``None`` if there was none.
+        """
+        return run_with_second_try(run, self.atol, point, stops_t3=stops_t3,
+                                   logger=None if self.is_sa_worker else self.logger or py_logger)
 
     def _integrate_point(self,
                          t: float,
@@ -513,9 +695,12 @@ class CanteraIDT(SimulateAdapter):
                          max_idt: float | None = None,
                          apparatus: str | None = None,
                          prepend_initial_state: bool = False,
+                         point: str | None = None,
+                         stops_t3: bool = True,
                          ) -> ct.SolutionArray:
         """
-        Integrate one reactor at fixed (T, P, X) to ``max_idt`` and return the trace.
+        Integrate one reactor at fixed (T, P, X) to ``max_idt`` and return the trace. If it is that of a second try
+        (:meth:`_run_with_second_try`), ``meta`` of the trace has its tolerance as ``second_try_atol``; a slice of the trace has not.
 
         Args:
             t (float): Initial temperature, K.
@@ -528,23 +713,34 @@ class CanteraIDT(SimulateAdapter):
             apparatus (str, optional): The experimental apparatus, see :meth:`_create_experimental_reactor`.
             prepend_initial_state (bool): Whether to prepend the exact initial state at ``t = 0``, as
                 versioned extrapolated criteria need for their baseline.
+            point (str, optional): The working point, for the log and the error of a second try; T and P when omitted.
+            stops_t3 (bool): Whether T3 stops if the second try fails, see :meth:`_run_with_second_try`.
         """
         max_idt = self._horizon(max_idt)
         if not math.isfinite(max_idt):
             raise ValueError(f'max_idt must be a finite integration horizon, got {max_idt!r}')
-        model = ct.Solution(infile=infile)
-        model.TPX = t, p * 1e5, x
-        reactor = self._create_experimental_reactor(model, apparatus, energy)
-        net = ct.ReactorNet([reactor])
-        net.atol, net.rtol = self.atol, self.rtol
-        net.atol_sensitivity, net.rtol_sensitivity = self.sa_atol, self.sa_rtol
-        time_history = ct.SolutionArray(model, extra='t')
-        if prepend_initial_state:
-            time_history.append(reactor.thermo.state, t=0.0)
-        t_ = 0.0
-        while t_ < max_idt:
-            t_ = net.step()
-            time_history.append(reactor.thermo.state, t=t_)
+
+        def run(atol: float) -> ct.SolutionArray:
+            model = load_model(infile)
+            model.TPX = t, p * 1e5, x
+            reactor = self._create_experimental_reactor(model, apparatus, energy)
+            net = ct.ReactorNet([reactor])
+            net.atol, net.rtol = atol, self.rtol
+            net.atol_sensitivity, net.rtol_sensitivity = self.sa_atol, self.sa_rtol
+            time_history = ct.SolutionArray(model, extra='t')
+            if prepend_initial_state:
+                time_history.append(reactor.thermo.state, t=0.0)
+            t_, step_times = 0.0, list()
+            while t_ < max_idt:
+                with solver_step():
+                    t_ = net.step()
+                time_history.append(reactor.thermo.state, t=t_)
+                step_times.append(t_)
+                check_run_moves(step_times, reactor.T, reactor.thermo.P)
+            return time_history
+
+        time_history, second_try_atol = self._run_with_second_try(run, point or f'T={t} K, P={p} bar', stops_t3)
+        time_history.meta = describe_second_try(second_try_atol)
         return time_history
 
     def _detect_point(self,
@@ -559,32 +755,181 @@ class CanteraIDT(SimulateAdapter):
                       max_idt: float | None = None,
                       apparatus: str | None = None,
                       selection: dict | None = None,
+                      radical: str | None = None,
                       ) -> tuple[float | None, Detection]:
         """
-        Integrate one working point and run the shared detection on its trace, logging nothing.
+        Integrate one working point and run the shared detection on its trace, logging no detection. If the run ended
+        with under :data:`PARTIAL_REACTION` of the full reaction, the point runs again to later ends
+        (:meth:`_run_longer`).
 
         Takes the arguments of :meth:`simulate_idt_for_a_point`, in the order of a
         :meth:`_build_combinations` tuple. When ``selection`` is given and the point ignited, the point's
-        :meth:`_rank_parameters_by_rop` is stored in it under ``(r, φ, P, T)``, while the trace exists.
+        :meth:`_rank_parameters_by_rop` is stored in it under ``(r, φ, P, T)``, while the trace exists. It and the
+        figure are of the run whose time is taken. When ``radical`` is given, the runs of the point watch this species.
 
         Returns:
             tuple[float | None, Detection]: The IDT in seconds (``None`` when refused) and the detection.
         """
         fig_name = (f'R{r}_{phi}_{p:.2f}_bar_{t:.2f}_K.png'
                     if phi is not None else f'R{r}_{p:.2f}_bar_{t:.2f}_K.png')
-        time_history = self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
-                                             apparatus=apparatus)
-        radical = self._select_idt_radical(time_history)
-        idt, detection = detect_idt(time_history=time_history,
-                                    radical_label=radical,
-                                    criterion=self.idt_criterion,
-                                    figs_path=self.paths['figs'],
-                                    fig_name=fig_name if save_fig else None,
-                                    )
+        run = partial(self._run_and_detect, t, p, x, infile, energy, apparatus,
+                      f'reactor {r}, T={t} K, P={p} bar, phi={phi}', radical=radical)
+        first_end = self._horizon(max_idt)
+        time_history, idt, detection = run(first_end, fig_name=fig_name if save_fig else None)
+        if detection.part_of_full_reaction is not None and detection.part_of_full_reaction < PARTIAL_REACTION:
+            time_history, idt, detection = self._run_longer(run, first_end, time_history, idt, detection)
+            if save_fig and detection.max_idt is not None:  # Another run than the one in the figure.
+                detect_idt(time_history=time_history, radical_label=detection.watched, criterion=self.idt_criterion,
+                           figs_path=self.paths['figs'], fig_name=fig_name)
         if selection is not None and detection.index is not None:
             selection[(r, phi if phi is not None else 0, p, t)] = \
                 self._rank_parameters_by_rop(time_history, detection.index)
         return idt, detection
+
+    def _run_and_detect(self,
+                        t: float,
+                        p: float,
+                        x: dict,
+                        infile: str,
+                        energy: str,
+                        apparatus: str | None,
+                        point: str,
+                        max_idt: float,
+                        fig_name: str | None = None,
+                        stops_t3: bool = True,
+                        radical: str | None = None,
+                        ) -> tuple[ct.SolutionArray, float | None, Detection]:
+        """
+        Make one run of a working point, for :meth:`_detect_point`.
+
+        Args:
+            t (float): Initial temperature, K.
+            p (float): Initial pressure, bar.
+            x (dict): Initial mole fractions keyed by Cantera species name.
+            infile (str): The Cantera model.
+            energy (str): Cantera reactor energy mode. Only with ``'on'`` is there a part of full reaction.
+            apparatus (str | None): The experimental apparatus, see :meth:`_create_experimental_reactor`.
+            point (str): The working point, for the log and the error of a second try.
+            max_idt (float): The end of the run, seconds.
+            fig_name (str, optional): The file name of the figure; no figure when omitted.
+            stops_t3 (bool): Whether T3 stops if the second try fails, see :meth:`_run_with_second_try`.
+            radical (str, optional): The species to watch. When omitted, the criterion chooses it on the trace.
+
+        Returns:
+            tuple[ct.SolutionArray, float | None, Detection]: The trace, the IDT in seconds (``None`` when refused), and
+            the detection. That of an ignition has the part of full reaction, but not in a brute-force SA worker.
+        """
+        time_history = self._integrate_point(t=t, p=p, x=x, infile=infile, energy=energy, max_idt=max_idt,
+                                             apparatus=apparatus, point=point, stops_t3=stops_t3)
+        idt, detection = detect_idt(time_history=time_history,
+                                    radical_label=radical or self._select_idt_radical(time_history),
+                                    criterion=self.idt_criterion,
+                                    figs_path=self.paths['figs'],
+                                    fig_name=fig_name,
+                                    )
+        detection = replace(detection, second_try_atol=time_history.meta.get('second_try_atol'))
+        if detection.index is not None and energy == 'on' and not self.is_sa_worker:
+            highest_rise, part = self._part_of_full_reaction(time_history, t, p, x, infile, apparatus)
+            detection = replace(detection, highest_rise=highest_rise, part_of_full_reaction=part)
+        return time_history, idt, detection
+
+    def _part_of_full_reaction(self,
+                               time_history: ct.SolutionArray,
+                               t: float,
+                               p: float,
+                               x: dict,
+                               infile: str,
+                               apparatus: str | None = None,
+                               ) -> tuple[float, float | None]:
+        """
+        Return how hot a run got, K above its start, and what part this is of the rise at full reaction. That is the
+        chemical equilibrium of the starting mixture at what the reactor of the run holds constant: the enthalpy and the
+        pressure, or the internal energy and the volume.
+
+        The part is ``None``, with one info line, if Cantera does not find the equilibrium or if it is not above the
+        start.
+
+        Args:
+            time_history (ct.SolutionArray): The trace.
+            t (float): Initial temperature, K.
+            p (float): Initial pressure, bar.
+            x (dict): Initial mole fractions keyed by Cantera species name.
+            infile (str): The Cantera model.
+            apparatus (str, optional): The experimental apparatus, see :meth:`_create_experimental_reactor`.
+        """
+        highest_rise = float(np.max(time_history.T)) - t
+        model = load_model(infile)
+        model.TPX = t, p * 1e5, x
+        # By the reactor itself, since a child class can have another one. Cantera's name of each type that holds the
+        # pressure says so.
+        held = 'HP' if 'ConstPressure' in self._create_experimental_reactor(model, apparatus).type else 'UV'
+        try:
+            model.equilibrate(held)
+            full_rise = model.T - t
+            why = f'the equilibrium is {full_rise:g} K from the start'
+        except ct.CanteraError as e:
+            full_rise, why = 0.0, f'Cantera did not find the equilibrium: {" ".join(str(e).replace("*", " ").split())}'
+        if not full_rise > 0:
+            py_logger.info(f'The part of full reaction at T={t} K, P={p} bar is not known, since {why}')
+            return highest_rise, None
+        return highest_rise, highest_rise / full_rise
+
+    def _run_longer(self,
+                    run: Callable[[float], tuple[ct.SolutionArray, float | None, Detection]],
+                    first_end: float,
+                    time_history: ct.SolutionArray,
+                    idt: float,
+                    detection: Detection,
+                    ) -> tuple[ct.SolutionArray, float, Detection]:
+        """
+        Look whether the ignition time of a point depends on the end of the run, if its first run ended with under
+        :data:`PARTIAL_REACTION` of the full reaction. The time can be that of the first of two stages, or the right one
+        of a mixture that gives its heat slowly, e.g. in much nitrogen.
+
+        The point runs again to later ends, at most :data:`MAX_LONGER_RUNS` times. If such a run gives the time that is
+        held, by the same species, the search ends. If it gives another time, or that of another species, which
+        ``max_radical_dt`` can choose in it, that one is held, and the search ends if this run reached
+        :data:`PARTIAL_REACTION`. A run that the detection refuses, or whose solver stops or stands still in two tries,
+        changes nothing: there is a time already, so it does not end T3. If no run ends the search, the time can depend
+        on the end of the run.
+
+        A time that stays does not depend on the end of the run. This alone does not make it that of an ignition. The
+        detection of each run looks whether its time lies on its temperature rise.
+
+        Args:
+            run (Callable): Makes a run of the point to the end that it is given, see :meth:`_run_and_detect`.
+            first_end (float): The end of the first run, seconds.
+            time_history (ct.SolutionArray): The trace of the first run.
+            idt (float): The ignition time of the first run, seconds.
+            detection (Detection): The detection of the first run.
+
+        Returns:
+            tuple[ct.SolutionArray, float, Detection]: The trace, the ignition time and the detection of the run whose
+            time is taken. The detection has all runs, and what they show of the time.
+        """
+        runs = [{'max_idt': first_end, 'idt': idt, 'part_of_full_reaction': detection.part_of_full_reaction}]
+        independent_of_end = False
+        for i in range(1, MAX_LONGER_RUNS + 1):
+            end = first_end * LONGER_RUN_FACTOR ** i
+            try:
+                longer_history, longer_idt, longer = run(end, stops_t3=False)
+            except SolverStoppedError:
+                (self.logger or py_logger).info(f'This was a longer run, to {end:g} s, of a point that has an ignition '
+                                                f'time already, so T3 goes on.')
+                runs.append({'max_idt': end, 'idt': None, 'part_of_full_reaction': None, 'solver_stopped': True})
+                continue
+            part = longer.part_of_full_reaction
+            runs.append({'max_idt': end, 'idt': longer_idt, 'part_of_full_reaction': part})
+            if longer_idt is None:
+                continue
+            if longer.watched == detection.watched and abs(longer_idt - idt) <= LONGER_RUN_AGREES * idt:
+                independent_of_end = True
+                break
+            time_history, idt, detection = longer_history, longer_idt, replace(longer, max_idt=end)
+            if part is not None and part >= PARTIAL_REACTION:
+                independent_of_end = True
+                break
+        return time_history, idt, replace(detection, runs=tuple(runs), independent_of_end=independent_of_end)
 
     def _rank_parameters_by_rop(self, time_history: ct.SolutionArray, index: int) -> dict[str, list[int]]:
         """
@@ -611,7 +956,7 @@ class CanteraIDT(SimulateAdapter):
 
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
         """Create the Cantera reactor for IDT simulation. Subclasses override this."""
-        return ct.IdealGasReactor(model, energy=energy)
+        return ct.IdealGasReactor(model, energy=energy, clone=False)
 
     def _create_experimental_reactor(self,
                                      model: ct.Solution,
@@ -622,9 +967,9 @@ class CanteraIDT(SimulateAdapter):
         if apparatus is None:
             return self._create_reactor(model, energy)
         if apparatus == 'shock tube':
-            return ct.IdealGasReactor(model, energy=energy)
+            return ct.IdealGasReactor(model, energy=energy, clone=False)
         if apparatus == 'rapid compression machine':
-            return ct.IdealGasConstPressureReactor(model, energy=energy)
+            return ct.IdealGasConstPressureReactor(model, energy=energy, clone=False)
         raise ValueError(f'Unknown experimental apparatus: {apparatus!r}')
 
     def determine_radical_label(self) -> str | None:
@@ -719,7 +1064,7 @@ class CanteraIDT(SimulateAdapter):
                 best_peak = peak
                 best_label = label
         if best_label is not None:
-            py_logger.info(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
+            py_logger.debug(f'Auto-selected IDT radical: {best_label} (peak conc: {best_peak:.2e})')
         return best_label
 
     def _radical_candidates(self) -> list[str]:
@@ -764,18 +1109,11 @@ class CanteraIDT(SimulateAdapter):
         best radical for ``max_radical_dt``. Returns the radical label, or
         ``None`` if no suitable radical is found. ``max_idt`` defaults to
         :attr:`max_idt`, the horizon of the points the prescan stands for.
+        The tolerance of a second try is kept in :attr:`prescan_second_try_atol`.
         """
-        max_idt = self._horizon(max_idt)
-        model = ct.Solution(infile=infile)
-        model.TPX = T, P * 1e5, X
-        reactor = self._create_reactor(model, energy)
-        net = ct.ReactorNet([reactor])
-        net.atol, net.rtol = self.atol, self.rtol
-        time_history = ct.SolutionArray(model, extra='t')
-        t_ = 0.0
-        while t_ < max_idt:
-            t_ = net.step()
-            time_history.append(reactor.thermo.state, t=t_)
+        time_history = self._integrate_point(t=T, p=P, x=X, infile=infile, energy=energy, max_idt=max_idt,
+                                             point=f'T={T} K, P={P} bar, in the run that picks the radical')
+        self.prescan_second_try_atol = time_history.meta.get('second_try_atol')
         if len(time_history.t) < 2:
             return self.radical_label
         radical = self._find_best_radical(time_history)
@@ -901,13 +1239,15 @@ class CanteraIDT(SimulateAdapter):
     def _get_sa_coefficients_brute_force(self) -> dict | None:
         """
         Brute-force IDT sensitivity analysis: for every species enthalpy and every
-        reaction rate coefficient, perturb a copy of the mechanism and re-run all working
+        reaction rate coefficient, perturb the loaded mechanism in memory and re-run all working
         points in a worker process, or in this process if ``max_sa_workers`` is 1. Then
         collapse to ``dlnIDT / dX`` coefficients and keep only the top ``top_SA_*`` of each.
         With an ``idt_sa_top_rop_*`` key set, a parameter is re-run only at the points whose
         :attr:`sa_selection` holds it, and not at all if none does.
         Only :meth:`simulate` makes that selection, so it is called when a key is set and there is none,
         also when the ignition delays are already there.
+        Under ``max_radical_dt``, all runs of a point watch the species that the nominal run chose there
+        (:meth:`_held_radicals`).
         """
         top_SA_species, top_SA_reactions, max_workers, save_yaml = self._sa_opts()
         if self.logger is not None:
@@ -931,6 +1271,7 @@ class CanteraIDT(SimulateAdapter):
         sa_dict: dict[str, dict[str, dict]] = {'thermo': {'IDT': dict()}, 'kinetics': {'IDT': dict()}}
         # sa_refusals[token][index][(r, φ, P, T)] = (Refusal, horizon_ended), stored with sa_dict's entry.
         sa_refusals: dict[str, dict[int, dict]] = {'thermo': dict(), 'kinetics': dict()}
+        sa_second_tries: dict[tuple, dict] = dict()  # WorkerResult.second_tries of each task that has any.
         tasks = ([('thermo', i) for i in range(self.num_ct_species)]
                  + [('kinetics', i) for i in range(self.num_ct_reactions)])
         task_points: dict[tuple, set] | None = None  # The points each task re-runs; None is all points for all tasks.
@@ -941,6 +1282,14 @@ class CanteraIDT(SimulateAdapter):
                     for index in indices:
                         task_points.setdefault((token, index), set()).add(point)
             tasks = [task for task in tasks if task in task_points]
+        horizons = {point: detection.max_idt for point, detection in self.detections.items()
+                    if detection.max_idt is not None}
+        radicals = self._held_radicals()
+        if self.idt_criterion == 'max_radical_dt' and not self.detections:
+            (self.logger or py_logger).warning(
+                'The ignition delay times do not come from simulate(), so it is not known which species max_radical_dt '
+                'watched. In the brute-force IDT sensitivities each run chooses its own, and a step between two '
+                'species can pass for a sensitivity.')
         os.makedirs(self.paths['SA'], exist_ok=True)
 
         total_tasks = len(tasks)
@@ -950,7 +1299,10 @@ class CanteraIDT(SimulateAdapter):
         # per-species sizing, or a halved delta on retry).
         task_deltas: dict[tuple, float] = dict()
 
-        with self._sa_executor(max_workers) as executor:
+        # The future of each task that was submitted, in the first and in the second pass: (task, delta_h, delta_k).
+        future_to_task: dict[cf.Future, tuple] = dict()
+        retry_future_to_task: dict[cf.Future, tuple] = dict()
+        with self._sa_executor(max_workers) as executor, _cancel_on_error(future_to_task, retry_future_to_task):
             # Compute per-species adaptive delta_h if enabled
             adaptive_delta_h_map: dict[int, float] = dict()
             if self.adaptive_perturbation:
@@ -963,7 +1315,6 @@ class CanteraIDT(SimulateAdapter):
                     return executor.submit(worker,
                                            task_,
                                            self.paths['cantera annotated'],
-                                           self.paths['SA'],
                                            self.t3,
                                            self.paths,
                                            self.rmg,
@@ -977,11 +1328,12 @@ class CanteraIDT(SimulateAdapter):
                                            sa_rtol=self.sa_rtol,
                                            adapter_class=type(self),
                                            points=None if task_points is None else task_points[task_],
+                                           horizons=horizons,
+                                           radicals=radicals,
                                            )
                 except (OSError, EOFError, RuntimeError) as e:  # Of the pool only: a task's own is in its future.
                     raise self._pool_error(max_workers, e) from e
 
-            future_to_task = dict()
             for task in tasks:
                 kind, index = task
                 task_delta_h = adaptive_delta_h_map.get(index, delta_h) if kind == 'thermo' else delta_h
@@ -998,13 +1350,14 @@ class CanteraIDT(SimulateAdapter):
                     sa_refusals[task[0]][task[1]] = result.refusals
                     succeeded += 1
                     unperturbed += not result.perturbed
+                    if result.second_tries:
+                        sa_second_tries[task] = result.second_tries
                     task_deltas[task] = task_delta_h if task[0] == 'thermo' else task_delta_k
                 except Exception as e:
                     py_logger.warning(f"Task {task} failed: {e}. Scheduling retry with halved perturbation.")
                     to_retry.append((task, task_delta_h, task_delta_k))
 
             # Second pass: re-submit all failures at once, then harvest as they complete.
-            retry_future_to_task: dict = dict()
             for task, task_delta_h, task_delta_k in to_retry:
                 kind, _ = task
                 retry_delta_h = task_delta_h / 2 if kind == 'thermo' else task_delta_h
@@ -1020,6 +1373,8 @@ class CanteraIDT(SimulateAdapter):
                     sa_refusals[task[0]][task[1]] = result.refusals
                     succeeded += 1
                     unperturbed += not result.perturbed
+                    if result.second_tries:
+                        sa_second_tries[task] = result.second_tries
                     task_deltas[task] = retry_delta_h if task[0] == 'thermo' else retry_delta_k
                 except BrokenProcessPool as e2:
                     raise self._pool_error(max_workers, e2) from e2
@@ -1056,6 +1411,19 @@ class CanteraIDT(SimulateAdapter):
                                           )
         if self.sa_selection is not None:
             report['selection'] = self._describe_sa_selection()
+        if radicals:
+            report['idt_species'] = [{'reactor': r, 'phi': phi, 'P': P, 'T': T, 'species': species}
+                                     for (r, phi, P, T), species in radicals.items()]
+        partial_ignitions = self._describe_partial_ignitions(self.detections)
+        if partial_ignitions:
+            report['partial_ignitions'] = partial_ignitions
+        if sa_second_tries:
+            report['second_tries'] = self._describe_sa_second_tries(sa_second_tries)
+            (self.logger or py_logger).warning(
+                f"{report['second_tries']['runs']} runs of the brute-force IDT SA are second tries with atol = "
+                f"{report['second_tries']['second_try_atol']:g}, since the solver stopped with an error or stood still "
+                f"with atol = {self.atol:g}. "
+                f"Their parameters: {', '.join(entry['parameter'] for entry in report['second_tries']['parameters'])}.")
         log_brute_force_sa_report(report)
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict_all,
                                                    top_species=top_SA_species,
@@ -1065,6 +1433,19 @@ class CanteraIDT(SimulateAdapter):
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT report'], content=report)
         return self.idt_sa_dict
+
+    def _held_radicals(self) -> dict[tuple, str]:
+        """
+        Return the species that all runs of the brute-force SA watch at each point ``(r, φ, P, T)``: the one whose time
+        the nominal run took there by ``max_radical_dt``. A changed parameter can move the highest peak to another
+        species, and the step between the times of the two would pass for a sensitivity.
+
+        A point that did not ignite has no entry. The dict is empty under another criterion, since that one watches the
+        same quantity in each run, and if the ignition times did not come from :meth:`simulate`.
+        """
+        if self.idt_criterion != 'max_radical_dt':
+            return dict()
+        return {point: detection.watched for point, detection in self.detections.items() if detection.index is not None}
 
     def _describe_sa_selection(self) -> dict:
         """
@@ -1081,6 +1462,20 @@ class CanteraIDT(SimulateAdapter):
                            [{'index': i, 'name': self.model.species(i).name} for i in chosen['thermo']]})
         return {'idt_sa_top_rop_reactions': top_reactions, 'idt_sa_top_rop_species': top_species, 'points': points}
 
+    def _describe_sa_second_tries(self, second_tries: dict[tuple, dict]) -> dict:
+        """
+        Return the report's ``second_tries`` block: the number of runs that are second tries, their absolute tolerance, and the
+        changed parameter of each one with the number of its runs.
+
+        Args:
+            second_tries (dict): :attr:`WorkerResult.second_tries` of each task ``(token, index)`` that has any.
+        """
+        parameters = [{'kind': token, 'index': index,
+                       'parameter': self.model.species(index).name if token == 'thermo' else self.model.reaction(index).equation,
+                       'runs': len(second_tries[(token, index)])} for token, index in sorted(second_tries)]
+        (atol,) = {atol for tries in second_tries.values() for atol in tries.values()}  # All tasks have the same first tolerance.
+        return {'runs': sum(entry['runs'] for entry in parameters), 'second_try_atol': atol, 'parameters': parameters}
+
     def _simulate_idt_forward_sa(self,
                                  r: int,
                                  t: float,
@@ -1093,14 +1488,25 @@ class CanteraIDT(SimulateAdapter):
                                  sa_observable: str | None = None,
                                  ) -> tuple[float | None, dict, dict, Detection]:
         """
-        Run a single IDT simulation with Cantera's built-in forward sensitivity analysis.
+        Run a single IDT simulation with Cantera's built-in forward sensitivity analysis, and turn the sensitivities of
+        the observable at the ignition sample into those of the ignition delay.
+
+        At the ignition a changed parameter p mostly moves the whole trace in time. To first order, then::
+
+            d ln(IDT) / d p = -(d ln(observable) / d p) / (d ln(observable) / d ln(time))
+
+        with both taken at the ignition sample, though the ignition time itself lies between the samples
+        (:func:`_ignition_time`). The division is by the slope of the observable whose sensitivities were
+        read, also where another species located the ignition. The conversion is exact only for a pure shift of the
+        trace in time; T3's tests compare it with the delays of changed models. If the observable hardly changes at the
+        ignition (:attr:`Detection.slope_is_unusable`), nothing is divided and the point gets no coefficient.
 
         Args:
             sa_observable: The species or ``'temperature'`` whose sensitivity is
                 extracted at each time step. If ``None``, determined automatically
                 from ``self.idt_criterion`` and ``self.radical_label``.
-            max_idt: The integration horizon, seconds; :attr:`max_idt` when omitted, so
-                this path integrates as far as the production path does.
+            max_idt: The integration horizon, seconds; :attr:`max_idt` when omitted, the
+                horizon of the production path.
 
         The ignition sample is located by :func:`find_idt_index`, the same detection
         (with the same guards) that :func:`compute_idt` applies on the production path,
@@ -1108,23 +1514,125 @@ class CanteraIDT(SimulateAdapter):
         is complete, only the coefficients at the samples it can still select are kept, one row
         per watchable series (:class:`SteepestRiseRows`).
 
+        If :meth:`simulate` has found the ignition of this point, the run ends before ``max_idt``: when it has reached
+        that time, its steepest rise so far lies there, and the slope of the watched series has fallen below
+        :attr:`idt_sa_end_slope` of the steepest one. The known time is needed, since a cool flame gives a rise of its own
+        before the ignition. The ignition sample is then the steepest rise of the same series, and the guards, which need
+        the rest of the trace, are not asked again: the point has passed them. The samples at which the solver stood
+        still are counted in this run, up to its end. A point that the guards refused is not run: its detection says
+        why, and names neither a second try nor samples that were passed over, since those are of the run without
+        sensitivities.
+
         Returns:
             (idt, kinetics_sa, thermo_sa, detection) where kinetics_sa and thermo_sa are dicts
-            mapping parameter index to SA coefficient at t=IDT, and detection is the
+            mapping parameter index to the coefficient of the ignition delay, in the units of
+            :func:`compute_idt_sa`: d ln(IDT) / d ln(k), and d ln(IDT) / dH with H in kJ/mol. detection is the
             :class:`Detection` of the point's trace. When any guard of :func:`find_idt_index`
             voids the point, returns ``(None, {}, {}, detection)``: no coefficient is reported,
-            neither a real one nor a zero. The caller skips such a point and reports why.
+            neither a real one nor a zero. With an unusable slope, returns ``(idt, {}, {}, detection)``.
+            The caller gives both kinds of points no entry and reports why.
 
         Raises:
             RuntimeError: If Cantera cannot give a coefficient. Parameters count from 0, the reactions first and
                 then the species; steps count from 0.
+            SolverStalledError: If the run stands still, or crawls after the ignition, see :func:`check_solver_progress`.
+            SolverStoppedError: If the solver stops with an error, and in the second try too, see :meth:`_run_with_second_try`.
         """
         max_idt = self._horizon(max_idt)
-        model = ct.Solution(infile=infile)
+        known_idt, known = self._known_ignition(r, t, p, phi, energy, max_idt)
+        if known is not None and known.refusal is not None:
+            # There is no run with sensitivities, and a second try and passed samples are those of the run without them.
+            return None, dict(), dict(), replace(known, passed_over=0, stall_was_steepest=False, second_try_atol=None)
+        watches_temperature = self.idt_criterion == 'max_dTdt'
+        watchable = self._watchable_species()
+        series = 0 if known is None or watches_temperature else watchable.index(known.watched)
+        point = f'reactor {r}, T={t} K, P={p} bar, phi={phi}'
+        observable = self._forward_observable(sa_observable)
+        run = partial(self._integrate_forward_sa, t, p, x, infile, energy, max_idt, observable, watchable, series,
+                      known_idt)
+        (time_history, rows, ended), second_try_atol = self._run_with_second_try(run, f'{point}, in the run with sensitivities')
+        n_reactions, n_species = time_history.n_reactions, time_history.n_species
+
+        radical = self._select_idt_radical(time_history)
+        if ended:
+            # The guards were passed by the run without sensitivities, but the stalls are those of this run, up to its end.
+            trace = time_history.T if watches_temperature else time_history.X[:, time_history.species_index(watchable[series])]
+            passed_over, stall_was_steepest = _find_stalls(time_history.t, trace)
+            detection = replace(known, index=int(rows.indices[series]), passed_over=passed_over,
+                                stall_was_steepest=stall_was_steepest)
+        else:
+            detection = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
+        detection = replace(detection, second_try_atol=second_try_atol)  # Of this run, whatever the known one had.
+        if detection.index is None:
+            return None, dict(), dict(), detection
+
+        idt_idx = detection.index
+        idt = _ignition_time(time_history, detection)
+        values = time_history.T if observable == 'temperature' \
+            else time_history.X[:, time_history.species_index(observable)]
+        slope = log_slope(time_history.t, values, idt_idx)
+        detection = replace(detection, observable_slope=slope)
+        if ended:
+            (self.logger or py_logger).info(f'Forward IDT SA at {point}: ignition at {idt:.6g} s, the run ended at '
+                                            f'{time_history.t[-1]:.6g} s, {len(time_history.t) - 1 - idt_idx} steps after the ignition.')
+        elif known is not None and abs(idt - known_idt) > KNOWN_IDT_AGREES * known_idt:
+            (self.logger or py_logger).warning(
+                f'Forward IDT SA at {point}: the steepest rise is at {idt:.6g} s, over {KNOWN_IDT_AGREES:.0%} from the ignition '
+                f'time of the run without sensitivities, {known_idt:.6g} s. The run went to max_idt = {max_idt:g} s.')
+        if detection.slope_is_unusable:
+            return idt, dict(), dict(), detection
+
+        sa_at_idt = rows.row(idt_idx) / -slope
+        sa_at_idt[n_reactions:] *= 1e6  # Cantera's are per J/kmol, T3's per kJ/mol.
+        kinetics_sa: dict[int, float] = dict()
+        thermo_sa: dict[int, float] = dict()
+        for j in range(n_reactions):
+            if abs(sa_at_idt[j]) > 1e-20:
+                kinetics_sa[j] = float(sa_at_idt[j])
+        for j in range(n_species):
+            if abs(sa_at_idt[n_reactions + j]) > 1e-20:
+                thermo_sa[j] = float(sa_at_idt[n_reactions + j])
+
+        return idt, kinetics_sa, thermo_sa, detection
+
+    def _integrate_forward_sa(self,
+                              t: float,
+                              p: float,
+                              x: dict,
+                              infile: str,
+                              energy: str,
+                              max_idt: float,
+                              obs_name: str,
+                              watchable: list[str],
+                              series: int,
+                              known_idt: float | None,
+                              atol: float,
+                              ) -> tuple[ct.SolutionArray, SteepestRiseRows, bool]:
+        """
+        Integrate one point with sensitivities from its start, for :meth:`_simulate_idt_forward_sa`, which says when it ends.
+
+        Args:
+            t (float): Initial temperature, K.
+            p (float): Initial pressure, bar.
+            x (dict): Initial mole fractions keyed by Cantera species name.
+            infile (str): The Cantera model.
+            energy (str): Cantera reactor energy mode.
+            max_idt (float): The integration horizon, seconds.
+            obs_name (str): The species, or ``'temperature'``, whose sensitivities are read.
+            watchable (list[str]): The species of the watched series; empty if the temperature is the one series.
+            series (int): The series of the known ignition, by its place.
+            known_idt (float | None): The known ignition time, seconds; ``None``: the run goes to ``max_idt``.
+            atol (float): The absolute tolerance of this run.
+
+        Returns:
+            tuple[ct.SolutionArray, SteepestRiseRows, bool]: The trace, the coefficients at the steepest rise of each series, and
+            whether the run ended after the known ignition.
+        """
+        model = load_model(infile)
         model.TPX = t, p * 1e5, x
         reactor = self._create_reactor(model, energy)
         net = ct.ReactorNet([reactor])
-        net.atol, net.rtol = self.atol, self.rtol
+        net.atol, net.rtol = atol, self.rtol
         net.atol_sensitivity, net.rtol_sensitivity = self.sa_atol, self.sa_rtol
 
         n_reactions = len(model.reactions())
@@ -1138,14 +1646,15 @@ class CanteraIDT(SimulateAdapter):
 
         time_history = ct.SolutionArray(model, extra='t')
         watches_temperature = self.idt_criterion == 'max_dTdt'
-        watched_indices = [model.species_index(label) for label in self._watchable_species()]
+        watched_indices = [model.species_index(label) for label in watchable]
         rows = SteepestRiseRows(n_series=1 if watches_temperature else len(watched_indices))
 
-        obs_name = self._forward_observable(sa_observable)
-
-        time_, step = 0.0, 0
+        time_, step, times, temperatures = 0.0, 0, list(), list()
         while time_ < max_idt:
-            time_ = net.step()
+            with solver_step():
+                time_ = net.step()
+            times.append(time_)
+            temperatures.append(reactor.T)
             time_history.append(reactor.thermo.state, t=time_)
             # Extract SA for the observable at this time step
             n_params = n_reactions + n_species
@@ -1159,26 +1668,43 @@ class CanteraIDT(SimulateAdapter):
             values = np.array([reactor.thermo.T]) if watches_temperature else reactor.thermo.X[watched_indices]
             rows.update(time_, values, sa_row)
             step += 1
+            if known_idt is not None and time_ >= known_idt * (1 - KNOWN_IDT_REACHED) \
+                    and abs(times[rows.indices[series]] - known_idt) <= KNOWN_IDT_AGREES * known_idt \
+                    and rows.last_slope_share(series) < self.idt_sa_end_slope:
+                return time_history, rows, True
+            check_solver_progress(times, temperatures, reactor.thermo.P, self.sa_atol, end=max_idt, logger=self.logger)
+        return time_history, rows, False
 
-        radical = self._select_idt_radical(time_history)
-        detection = find_idt_index(time_history, radical_label=radical, criterion=self.idt_criterion)
-        if detection.index is None:
-            return None, dict(), dict(), detection
+    def _known_ignition(self,
+                        r: int,
+                        t: float,
+                        p: float,
+                        phi: float | None,
+                        energy: str,
+                        max_idt: float,
+                        ) -> tuple[float | None, Detection | None]:
+        """
+        Return the ignition time and the :class:`Detection` that :meth:`simulate` found for a point, for the end of the
+        forward run with sensitivities. The time is ``None`` for a point that the detection refused.
 
-        idt_idx = detection.index
-        idt = float(time_history.t[idt_idx])
-        sa_at_idt = rows.row(idt_idx)
+        Both are ``None``, and the run goes to ``max_idt``, if :attr:`idt_sa_end_slope` is ``None``, if the ignition times
+        did not come from :meth:`simulate`, or if it ran the point another way, e.g. to another end
+        (:meth:`_point_horizon`).
 
-        kinetics_sa: dict[int, float] = dict()
-        thermo_sa: dict[int, float] = dict()
-        for j in range(n_reactions):
-            if abs(sa_at_idt[j]) > 1e-20:
-                kinetics_sa[j] = float(sa_at_idt[j])
-        for j in range(n_species):
-            if abs(sa_at_idt[n_reactions + j]) > 1e-20:
-                thermo_sa[j] = float(sa_at_idt[n_reactions + j])
-
-        return idt, kinetics_sa, thermo_sa, detection
+        Args:
+            r (int): The reactor index.
+            t (float): Initial temperature, K.
+            p (float): Initial pressure, bar.
+            phi (float | None): The equivalence ratio, ``None`` if the reactor has none.
+            energy (str): Cantera reactor energy mode; :meth:`simulate` has it on.
+            max_idt (float): The integration horizon, seconds.
+        """
+        key_phi = phi if phi is not None else 0
+        detection = self.detections.get((r, key_phi, p, t))
+        if self.idt_sa_end_slope is None or detection is None or energy != 'on' \
+                or max_idt != self._point_horizon((r, key_phi, p, t)):
+            return None, None
+        return self.reactor_idt_dict[r][key_phi][p][t], detection
 
     def _forward_observable(self, sa_observable: str | None) -> str:
         """
@@ -1197,7 +1723,8 @@ class CanteraIDT(SimulateAdapter):
     def _get_sa_coefficients_forward(self) -> dict | None:
         """
         Run forward (Cantera built-in) IDT sensitivity analysis. A single simulation per
-        condition extracts dln[observable]/dln[k_i] at t=IDT.
+        condition gives the sensitivities of the observable at t=IDT, and :meth:`_simulate_idt_forward_sa`
+        turns them into the coefficients of the ignition delay, in the units of the brute-force path.
 
         A working point where no ignition is detected (``_simulate_idt_forward_sa``
         returns ``None``) is skipped with one info log line: it gets no entry under its
@@ -1205,18 +1732,26 @@ class CanteraIDT(SimulateAdapter):
         brute-force path, where :func:`compute_idt_sa` skips a point whose nominal IDT
         is ``None``. Stopping instead would void SA for every other point of the reactor
         because one point (typically a low temperature) did not ignite within the horizon.
+        An igniting point where the observable changes too slowly to say how the ignition moves
+        (:attr:`Detection.slope_is_unusable`) gets no entry either; one warning per reactor names
+        these points and their slopes.
 
         One observable is held per reactor (under ``max_radical_dt``, the prescan's pick at
-        the median point), so every row of the matrix is the same quantity. A point whose
-        own pick differs still locates its ignition by its own pick: its coefficients are
-        d ln[observable]/d ln p at another species' ignition time. Each such point logs
+        the median point). A point whose own pick differs still locates its ignition by its own
+        pick: its coefficients say how the trace of the held observable moves in time at another
+        species' ignition time. Each such point logs
         one info line, and each reactor with any logs one warning carrying their count.
-        The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and
-        each point's ``idt_species``.
+        The run report ``SA/sa_idt_report.yaml`` records each reactor's observable and what its
+        coefficients are, each point's ``idt_species`` and, if it ignited, its ``observable_slope``,
+        and the runs of a point that ran to a later end.
+
+        Raises:
+            RuntimeError: If there are igniting points, and none of them in any reactor has coefficients. The files in
+                ``SA/`` are written before.
         """
         top_SA_species, top_SA_reactions, _, save_yaml = self._sa_opts()
         if self.logger is not None:
-            self.logger.info('Running forward IDT SA...')
+            self.logger.info(f'Running forward IDT SA using {type(self).__name__}, sensitivity atol = {self.sa_atol:g}...')
         if not self.reactor_idt_dict:
             self.simulate()
 
@@ -1251,49 +1786,74 @@ class CanteraIDT(SimulateAdapter):
 
             # For max_radical_dt, run a quick prescan simulation at the median
             # condition to identify the best radical before the SA loop.
-            sa_observable = None
+            sa_observable, prescan_second_try = None, dict()
             if self.idt_criterion == 'max_radical_dt' and points:
                 mid = len(points) // 2
-                T_mid, P_mid, X_mid, _ = points[mid]
-                sa_observable = self._prescan_radical(infile=infile, T=T_mid, P=P_mid, X=X_mid, max_idt=self.max_idt)
+                T_mid, P_mid, X_mid, phi_mid = points[mid]
+                mid_key = (r, phi_mid if phi_mid is not None else 0, P_mid, T_mid)
+                sa_observable = self._prescan_radical(infile=infile, T=T_mid, P=P_mid, X=X_mid,
+                                                      max_idt=self._point_horizon(mid_key))
                 py_logger.info(f'Forward SA: prescan selected radical "{sa_observable}" '
                                f'at T={T_mid} K, P={P_mid} bar')
+                if self.prescan_second_try_atol is not None:
+                    prescan_second_try = {'prescan_second_try_atol': self.prescan_second_try_atol}
             observable = self._forward_observable(sa_observable)
-            reactor_report = {'reactor': r, 'observable': observable, 'igniting': 0, 'mismatched': 0,
-                              'points': list()}
+            reactor_report = {'reactor': r, 'observable': observable,
+                              'coefficients': f'd ln(IDT) / d p, by conversion from {observable} at the ignition '
+                                              f'sample',
+                              'igniting': 0, 'mismatched': 0, **prescan_second_try, 'points': list()}
             report['reactors'].append(reactor_report)
 
+            without_coefficients = list()
             for T, P, X, phi in points:
                 key_phi = phi if phi is not None else 0
+                nominal = self.detections.get((r, key_phi, P, T))
+                partial_ignition = {'partial_ignition': describe_longer_runs(nominal)} \
+                    if nominal is not None and nominal.runs else dict()
+                end = self._point_horizon((r, key_phi, P, T))
                 idt, kin_sa, thermo_sa, detection = self._simulate_idt_forward_sa(
-                    r=r, t=T, p=P, x=X, phi=phi, infile=infile, max_idt=self.max_idt,
+                    r=r, t=T, p=P, x=X, phi=phi, infile=infile, max_idt=end,
                     sa_observable=sa_observable,
                 )
                 reactor_report['points'].append({'phi': key_phi, 'P': P, 'T': T, 'idt': idt,
                                                  'idt_species': detection.watched,
                                                  'refusal': None if detection.refusal is None else detection.refusal.value,
-                                                 'horizon_ended': detection.horizon_ended})
+                                                 'horizon_ended': detection.horizon_ended,
+                                                 **describe_stall(detection),
+                                                 **describe_second_try(detection.second_try_atol),
+                                                 **partial_ignition})
                 if idt is None:
-                    horizon = (f'; the trace ended while the mixture was still heating at max_idt = {self.max_idt:g} s, '
+                    horizon = (f'; the trace ended while the mixture was still heating at max_idt = {end:g} s, '
                                f'raise sensitivity.max_idt' if detection.horizon_ended else '')
                     py_logger.info(f'Forward SA: no ignition detected for reactor {r} at T={T} K, '
                                    f'P={P} bar, phi={phi} ({describe_refusal(detection)}{horizon}); point skipped')
                     continue
                 reactor_report['igniting'] += 1
+                reactor_report['points'][-1]['observable_slope'] = detection.observable_slope
                 if detection.watched is not None and detection.watched != observable:
                     reactor_report['mismatched'] += 1
                     py_logger.info(f'Forward SA, reactor {r}, T={T} K, P={P} bar, phi={phi}: ignition located by '
-                                   f'{detection.watched}; coefficients are for {observable} at that time.')
+                                   f'{detection.watched}; how it moves in time is read from {observable} at that time.')
+                if detection.slope_is_unusable:
+                    without_coefficients.append(f'T={T} K, P={P} bar, phi={phi}: {detection.observable_slope:.3g}')
+                    continue
 
                 for token, sa_data in [('kinetics', kin_sa), ('thermo', thermo_sa)]:
                     sa_node = idt_sa_dict[token]['IDT'][r]
                     sa_node.setdefault(key_phi, {}).setdefault(P, {}).setdefault(T, {})
                     sa_node[key_phi][P][T].update(sa_data)
+            if without_coefficients:
+                (self.logger or py_logger).warning(
+                    f"Forward SA, reactor {r}: no coefficients at {len(without_coefficients)} of "
+                    f"{reactor_report['igniting']} igniting points, so T3 cannot tell what these ignition delays are "
+                    f"sensitive to. {observable} does not show there how the ignition moves: d ln({observable}) / "
+                    f"d ln(t) has to be a finite number with a size of at least {MIN_OBSERVABLE_SLOPE:g}. It is, at "
+                    f"{'; '.join(without_coefficients)}.")
             if reactor_report['mismatched']:
                 py_logger.warning(f"Forward SA, reactor {r}: at {reactor_report['mismatched']} of "
                                   f"{reactor_report['igniting']} igniting points the ignition was located by another "
-                                  f"species than the held observable {observable}; their coefficients are "
-                                  f"d ln[{observable}]/d ln p at that species' ignition time (see the info lines"
+                                  f"species than the held observable {observable}; their coefficients say how "
+                                  f"{observable} moves in time at that species' ignition time (see the info lines"
                                   f"{' and SA/sa_idt_report.yaml' if save_yaml else ''}).")
 
         self.idt_sa_dict = get_top_sa_coefficients(idt_sa_dict=idt_sa_dict,
@@ -1304,6 +1864,16 @@ class CanteraIDT(SimulateAdapter):
             save_yaml_file(path=self.paths['SA IDT dict'], content=idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT dict top X'], content=self.idt_sa_dict)
             save_yaml_file(path=self.paths['SA IDT report'], content=report)
+        n_igniting = sum(reactor_report['igniting'] for reactor_report in report['reactors'])
+        if n_igniting and not any(idt_sa_dict['kinetics']['IDT'].values()):
+            listed = f" Their slopes are listed in {self.paths['SA IDT report']}." if save_yaml else ''
+            message = (f'The forward IDT SA gave no coefficients at any of the {n_igniting} igniting points, so T3 '
+                       f'cannot pick what to calculate by the ignition delay. This does not mean that nothing is '
+                       f'sensitive.{listed} Use sensitivity.idt_sa_method: brute_force, or another '
+                       f'sensitivity.idt_criterion.')
+            # The error stops T3, so t3.log has to say why before it is raised.
+            (self.logger or py_logger).error(message)
+            raise RuntimeError(message)
         return self.idt_sa_dict
 
     def _map_experimental_composition(self, composition) -> tuple[dict | None, str | None]:
@@ -1370,8 +1940,24 @@ class CanteraIDT(SimulateAdapter):
 
     def _simulate_rcm_volume_history(self, point, composition: dict, reactive: bool = True,
                                     sample_times=None) -> ct.SolutionArray:
+        """
+        Return the trace of :meth:`_integrate_rcm_volume_history`, with ``meta`` as in :meth:`_integrate_point` if it is that of a
+        second try.
+        """
+        T = convert_temperature_to_kelvin(point.initial_temperature.value, point.initial_temperature.units)
+        P = convert_pressure_to_bar(point.initial_pressure.value, point.initial_pressure.units)
+        history, second_try_atol = self._run_with_second_try(
+            partial(self._integrate_rcm_volume_history, point, composition, reactive, sample_times),
+            f'T={T} K, P={P} bar, with a volume history{"" if reactive else ", in the run without chemistry"}',
+            stops_t3=False)  # The point is refused then, and T3 goes on with the next one.
+        history.meta = describe_second_try(second_try_atol)
+        return history
+
+    def _integrate_rcm_volume_history(self, point, composition: dict, reactive: bool, sample_times, atol: float) -> ct.SolutionArray:
         """Drive an RCM reactor through each linear-volume segment and a constant-volume tail.
 
+        The time axis can start anywhere, also before zero. A reactive run whose solver stands still ends with an error
+        (:func:`check_run_moves`); the reference runs go by advance(), whose steps Cantera limits.
         A unit-area wall has velocity minus the forward volume slope. Keeping each
         segment's slope constant until its boundary, then reinitializing CVODE,
         prevents internal integration steps from smearing slope discontinuities.
@@ -1385,22 +1971,23 @@ class CanteraIDT(SimulateAdapter):
                           for values in point.volume_history.to_si())
         compression_time = point.volume_history.end_of_compression
         horizon = point.volume_history_horizon
-        model = ct.Solution(infile=self.paths['cantera annotated'])
+        model = load_model(self.paths['cantera annotated'])
         model.TPX = (convert_temperature_to_kelvin(point.initial_temperature.value, point.initial_temperature.units),
                      convert_pressure_to_bar(point.initial_pressure.value, point.initial_pressure.units) * 1e5,
                      composition)
-        reactor = ct.IdealGasReactor(model, energy='on', volume=volumes[0])
+        reactor = ct.IdealGasReactor(model, energy='on', volume=volumes[0], clone=False)
         reactor.chemistry_enabled = reactive
-        reservoir = ct.Reservoir(model)
+        reservoir = ct.Reservoir(model, clone=False)
         wall = ct.Wall(reservoir, reactor, A=1.0, velocity=0.0)
         network = ct.ReactorNet([reactor])
-        network.atol, network.rtol = self.atol, self.rtol
+        network.atol, network.rtol = atol, self.rtol
         network.initial_time = times[0]
         history = ct.SolutionArray(model, extra=['t', 'volume'])
         history.append(reactor.thermo.state, t=times[0], volume=reactor.volume)
         boundaries = np.unique(np.concatenate((times, [compression_time, horizon])))
         samples = (None if sample_times is None else
                    np.unique(np.concatenate((boundaries, np.asarray(sample_times, dtype=np.float64)))))
+        step_times = list()
         for start, end in zip(boundaries, boundaries[1:]):
             segment = int(np.searchsorted(times, start, side='right') - 1)
             velocity = (-(volumes[segment + 1] - volumes[segment]) / (times[segment + 1] - times[segment])
@@ -1413,14 +2000,16 @@ class CanteraIDT(SimulateAdapter):
                 first = np.searchsorted(samples, start, side='right')
                 last = np.searchsorted(samples, end, side='right')
                 for sample in samples[first:last]:
-                    network.advance(float(sample))
+                    with solver_step():
+                        network.advance(float(sample))
                     history.append(reactor.thermo.state, t=float(sample), volume=reactor.volume)
                 continue
             while network.time < end:
                 previous_time = network.time
                 previous_state = reactor.thermo.state
                 previous_volume = reactor.volume
-                sample = network.step()
+                with solver_step():
+                    sample = network.step()
                 if sample > end:
                     reactor.thermo.state = previous_state
                     reactor.volume = previous_volume
@@ -1431,9 +2020,12 @@ class CanteraIDT(SimulateAdapter):
                         network.initial_time = float(end)
                     else:
                         network.initial_time = previous_time
-                        network.advance(float(end))
+                        with solver_step():
+                            network.advance(float(end))
                     sample = end
                 history.append(reactor.thermo.state, t=float(sample), volume=reactor.volume)
+                step_times.append(float(sample))
+                check_run_moves(step_times, reactor.T, reactor.thermo.P, start=float(times[0]))
         return history
 
     @staticmethod
@@ -1455,13 +2047,18 @@ class CanteraIDT(SimulateAdapter):
                 return False
             excess = float(np.interp(event, times, temperatures - reference_temperatures))
             return math.isfinite(excess) and excess > 1.0
-        peak = int(np.argmax(np.gradient(trace, times) if criterion_type in
+        peak = int(np.argmax(_counting_gradient(times, trace) if criterion_type in
                              ('d/dt max', 'd/dt max extrapolated') else trace))
         excess = float(temperatures[peak] - reference_temperatures[peak])
         return math.isfinite(excess) and excess > 1.0
 
     def _compare_versioned_experiment(self, exp: dict) -> dict:
-        """Validate and score version-1 experimental points independently."""
+        """
+        Validate and score version-1 experimental points independently.
+
+        A compared point without a volume history whose run reached under :data:`PARTIAL_REACTION` of the full reaction
+        gets a mark, ``partial_ignition``, and a warning. It does not run longer, and its time stays.
+        """
         # Local import avoids schema -> simulate factory -> adapter import cycles.
         from t3.schema import ExperimentalIDTFile, ExperimentalIDTRefusalReason
 
@@ -1540,25 +2137,35 @@ class CanteraIDT(SimulateAdapter):
                     time_history = self._simulate_rcm_volume_history(point, mapped_composition)
                     reference_history = self._simulate_rcm_volume_history(point, mapped_composition, reactive=False,
                                                                           sample_times=time_history.t)
+                    run_meta = time_history.meta  # A slice of a trace has none.
+                    comparison.update({**reference_history.meta, **run_meta})
                     post_compression = time_history.t >= point.volume_history.end_of_compression
                     time_history = time_history[post_compression]
                     reference_temperatures = reference_history.T[post_compression]
                     detection_times = time_history.t - point.volume_history.end_of_compression
                 else:
+                    temperature = convert_temperature_to_kelvin(point.temperature.value, point.temperature.units)
+                    pressure = convert_pressure_to_bar(point.pressure.value, point.pressure.units)
+                    end = max(self.max_idt, 10.0 * experimental_idt)
                     time_history = self.simulate_idt_for_a_point(
                         r=0,
-                        t=convert_temperature_to_kelvin(point.temperature.value, point.temperature.units),
-                        p=convert_pressure_to_bar(point.pressure.value, point.pressure.units),
+                        t=temperature,
+                        p=pressure,
                         x=mapped_composition,
                         phi=None,
                         infile=self.paths['cantera annotated'],
                         save_fig=False,
-                        max_idt=max(self.max_idt, 10.0 * experimental_idt),
+                        max_idt=end,
                         apparatus=point.apparatus,
                         return_time_history=True,
                     )
+                    run_meta = time_history.meta
+                    comparison.update(run_meta)
                     detection_times = time_history.t
                 trace, _ = self._experimental_target_trace(time_history, target)
+                passed_over, stall_was_steepest = _find_stalls(detection_times, trace)
+                if passed_over:
+                    comparison.update({'samples_passed_over': passed_over, 'stall_was_steepest': stall_was_steepest})
                 simulated_idt = compute_source_defined_idt(
                     detection_times,
                     trace,
@@ -1590,13 +2197,18 @@ class CanteraIDT(SimulateAdapter):
                 comparisons.append(comparison)
                 continue
 
+            # The solver chooses the samples, and most of them are just after the ignition, so the end of a run is its last three
+            # samples and not a share of them. Not so for the criterion 'max' without a volume history: at the flat end of a run
+            # the noise of the solver decides where the maximum is, and with three samples a time far after the ignition could pass.
+            end_is_three_samples = (point.volume_history is not None
+                                    or point.ignition_definition.type.value != 'max')
             if (simulated_idt is not None
                     and not source_defined_idt_is_resolved(
                         detection_times,
                         trace,
                         point.ignition_definition.type,
                         target,
-                        adaptive_sampling=point.volume_history is not None,
+                        adaptive_sampling=end_is_three_samples,
                     )):
                 reason = ExperimentalIDTRefusalReason.ignition_not_resolved.value
                 comparison['refusal'] = {
@@ -1613,6 +2225,30 @@ class CanteraIDT(SimulateAdapter):
                 refusals[reason] = refusals.get(reason, 0) + 1
                 comparisons.append(comparison)
                 continue
+
+            # With a volume history, all of these are of the trace after the compression. The absolute tolerance is that
+            # of the run, which is a tighter one if it was a second try.
+            fault = find_event_fault(simulated_idt, detection_times, trace, time_history.T,
+                                     point.ignition_definition.type, target,
+                                     rtol=self.rtol, atol=run_meta.get('second_try_atol', self.atol))
+            if fault is not None:
+                reason = ExperimentalIDTRefusalReason.event_apart_from_heating.value
+                comparison['refusal'] = {'reason': reason, 'detail': fault}
+                refusals[reason] = refusals.get(reason, 0) + 1
+                comparisons.append(comparison)
+                continue
+
+            if point.volume_history is None:  # With one, the compression heats the mixture too.
+                highest_rise, part = self._part_of_full_reaction(
+                    time_history, temperature, pressure, mapped_composition, self.paths['cantera annotated'],
+                    point.apparatus)
+                comparison.update({'highest_rise': highest_rise, 'part_of_full_reaction': part})
+                if part is not None and part < PARTIAL_REACTION:
+                    comparison['partial_ignition'] = True
+                    (self.logger or py_logger).warning(
+                        f'Experimental IDT point {len(comparisons) + 1} (T={temperature:g} K, P={pressure:g} bar): the '
+                        f'run to {end:g} s ended with {part:.2g} of the temperature rise at full reaction, so the '
+                        f'ignition in it could be the first of two stages. A larger sensitivity.max_idt would show it.')
 
             log_error = math.log10(simulated_idt / experimental_idt)
             comparison['idt_sim'] = simulated_idt
@@ -1676,10 +2312,10 @@ class CanteraIDT(SimulateAdapter):
         source points are not silently cut at the horizon. A target event that has not peaked or
         settled by that horizon is returned as a typed refusal rather than a
         truncated IDT.
-        ``1/2 max`` is the first rising-side half-peak crossing. ``d/dt max
-        extrapolated`` intersects the maximum-slope tangent with the initial
-        target value. See :func:`compute_source_defined_idt` for the numerical
-        definition.
+        ``1/2 max`` is the first crossing of half of the rise, from the first
+        value of the target to its peak. ``d/dt max extrapolated`` intersects
+        the maximum-slope tangent with the initial target value. See
+        :func:`compute_source_defined_idt` for the numerical definition.
 
         Returns:
             A comparison dictionary. Legacy files retain all existing keys.
@@ -1783,9 +2419,26 @@ class _InProcessExecutor(cf.Executor):
         return future
 
 
+@contextmanager
+def _cancel_on_error(*submitted: dict[cf.Future, tuple]):
+    """
+    If anything leaves the block, also a ``SystemExit`` of a task or a Ctrl-C, cancel the tasks that no worker has yet,
+    and let it go on. A pool runs all its tasks before it closes, so without this T3 would stop only after the last one.
+
+    Args:
+        submitted (dict): Dictionaries with the futures of the tasks as keys. The block fills them.
+    """
+    try:
+        yield
+    except BaseException:
+        for futures in submitted:
+            for future in futures:
+                future.cancel()
+        raise
+
+
 def worker(task: tuple,
            model_path: str,
-           work_dir: str,
            t3: dict,
            paths: dict,
            rmg: dict,
@@ -1795,62 +2448,64 @@ def worker(task: tuple,
            delta_k: float = DELTA_K,
            atol: float = 1e-16,
            rtol: float = 1e-8,
-           sa_atol: float = 1e-6,
+           sa_atol: float | None = None,
            sa_rtol: float = 1e-4,
            adapter_class: type[CanteraIDT] = CanteraIDT,
            points: set | None = None,
+           horizons: dict | None = None,
+           radicals: dict | None = None,
            ) -> WorkerResult:
     """
     Worker function (must be picklable for ProcessPoolExecutor) that perturbs a single
-    parameter, builds a temporary ``adapter_class`` adapter against the perturbed model, and
+    parameter in memory, in each model that its temporary ``adapter_class`` adapter loads, and
     returns the IDT dictionary for that perturbation with the refusal of every point
     the detection voided, as a :class:`WorkerResult`. It logs no detection: it reruns
     the whole grid once per parameter, and the parent tallies the refusals once per run.
 
     The integration tolerances are passed through so the perturbed run uses the same
     ``atol``/``rtol`` as the baseline run; otherwise the finite-difference SA
-    ``(IDT_pert - IDT) / (IDT * delta)`` would be biased by differing integrator accuracy.
+    ``(IDT_pert - IDT) / (IDT * delta)`` would be biased by differing integrator accuracy. Only a second try, after the
+    solver stopped with an error or stood still, has a tighter ``atol``; ``second_tries`` of the result lists such
+    points.
 
     ``adapter_class`` is the class of the adapter that submits the task, so that the perturbed
     run uses the same reactor type as the baseline run. It defaults to ``CanteraIDT`` and must
     be importable by its qualified name, to pickle.
 
     ``points`` holds the ``(r, φ, P, T)`` keys to rerun, the whole grid when ``None``.
+
+    ``horizons`` maps such a key to the end of the point's run, seconds, where the time of the baseline is that of a run
+    to another end than ``max_idt``. A perturbed run is made once, to this end, whatever part of the full reaction it
+    reaches.
+
+    ``radicals`` maps such a key to the species that the baseline watched there, see :meth:`CanteraIDT._held_radicals`.
+    If this species gives no time in the perturbed run, the point is refused.
     """
     if not isinstance(task, tuple) or len(task) != 2:
         raise ValueError(f'Task must be a tuple of length 2, got: {task}')
-    perturbed_model_path = os.path.join(work_dir, f'{task[0]}_{task[1]}.yaml')
     kind, index = task
-    try:
-        if kind == 'thermo':
-            success = perturb_enthalpy(original_path=model_path,
-                                       perturbed_path=perturbed_model_path,
-                                       species_index=index,
-                                       logger=logger,
-                                       delta_h=delta_h,
-                                       )
-        elif kind == 'kinetics':
-            success = perturb_reaction_rate_coefficient(original_path=model_path,
-                                                        perturbed_path=perturbed_model_path,
-                                                        reaction_index=index,
-                                                        logger=logger,
-                                                        delta_k=delta_k,
-                                                        )
-        else:
-            raise ValueError(f'Unknown task type {kind}')
-        if success:
-            new_paths = {**paths, 'cantera annotated': perturbed_model_path}
-            ct_idt_adapter = adapter_class(t3=t3, paths=new_paths, rmg=rmg, logger=logger,
-                                           atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
+    if kind == 'thermo':
+        change = partial(perturb_enthalpy, species_index=index, delta_h=delta_h)
+    elif kind == 'kinetics':
+        change = partial(perturb_reaction_rate_coefficient, reaction_index=index, delta_k=delta_k)
+    else:
+        raise ValueError(f'Unknown task type {kind}')
+    with no_thermo_report():  # The nominal run has reported on the thermo already.
+        # Once on a model of its own, to see and log a form that cannot be changed.
+        if not change(load_model(model_path), logger=logger):
+            return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
+        with changed_model(change):
+            ct_idt_adapter = adapter_class(t3=t3, paths={**paths, 'cantera annotated': model_path}, rmg=rmg,
+                                           logger=logger, atol=atol, rtol=rtol, sa_atol=sa_atol, sa_rtol=sa_rtol)
+            ct_idt_adapter.is_sa_worker = True
             idt_dict, detections = ct_idt_adapter.detect_idt_for_all_reactors(save_fig=False, energy='on',
-                                                                              max_idt=max_idt, points=points)
-            refusals = {key: (detection.refusal, detection.horizon_ended)
-                        for key, detection in detections.items() if detection.refusal is not None}
-            return WorkerResult(idt=idt_dict, refusals=refusals, perturbed=True)
-        return WorkerResult(idt=dict(), refusals=dict(), perturbed=False)
-    finally:
-        if os.path.exists(perturbed_model_path):
-            os.remove(perturbed_model_path)
+                                                                              max_idt=max_idt, points=points,
+                                                                              horizons=horizons, radicals=radicals)
+    refusals = {key: (detection.refusal, detection.horizon_ended)
+                for key, detection in detections.items() if detection.refusal is not None}
+    second_tries = {key: detection.second_try_atol for key, detection in detections.items()
+                    if detection.second_try_atol is not None}
+    return WorkerResult(idt=idt_dict, refusals=refusals, perturbed=True, second_tries=second_tries)
 
 
 def get_atomic_number(label: str) -> int:
@@ -1895,18 +2550,97 @@ def get_electron_count(species: ct.Species) -> int:
     return round(electrons - species.charge)
 
 
-def _steepest_rise_index(times: np.ndarray, values: np.ndarray) -> int:
+def _find_stalls(times: np.ndarray, values: np.ndarray) -> tuple[int, bool]:
     """
-    Return the index of the steepest rise of ``values`` over ``times``: the argmax of the forward difference
-    quotient, with a zero time step replaced by the smallest positive float.
+    Return the number of samples at which the solver stood still, and whether one of them has a steeper rise of ``values`` than
+    every sample that counts.
 
     Args:
         times (np.ndarray): The sample times, at least two.
         values (np.ndarray): The sampled quantity, one value per time.
     """
-    dt = np.diff(times)
-    dt = np.where(dt == 0, np.finfo(float).tiny, dt)
-    return int(np.argmax(np.diff(values) / dt))
+    stalled = ~counting_samples(times)
+    if not stalled.any():
+        return 0, False
+    with np.errstate(divide='ignore', invalid='ignore'):
+        slopes = np.diff(values) / np.diff(times)
+    index = _steepest_rise_index(times, values)
+    steepest = 0 if index is None else slopes[index]
+    return int(np.count_nonzero(stalled)), bool(np.any(slopes[stalled[:-1]] > steepest))
+
+
+def find_time_of_steepest_rise(times: np.ndarray, values: np.ndarray, index: int) -> float:
+    """
+    Return the time of the steepest rise of ``values``, between the samples too.
+
+    The solver chooses other steps in each run, so the time of the steepest sample moves by up to a step from run to
+    run. A brute-force sensitivity divides such a move by the small change of its parameter, and takes it for an effect.
+    So the time is the vertex of a parabola through the slope of the steepest interval and those of up to
+    :data:`SLOPES_BESIDE` intervals on each side. Each slope belongs to the middle of its interval. A slope at which the
+    solver stood still is left out (:func:`t3.utils.cantera_network.slope_counts`). The time never leaves the range of
+    the middles that are used. With under three slopes, or a parabola without a highest point, it is the middle of the
+    steepest interval.
+
+    Args:
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time.
+        index (int): The sample at the start of the steepest interval, see :func:`_steepest_rise_index`.
+    """
+    first = max(index - SLOPES_BESIDE, 0)
+    used = first + np.flatnonzero(counting_samples(times)[:-1][first:index + SLOPES_BESIDE + 1])
+    middle = float(times[index] + times[index + 1]) / 2
+    if len(used) < 3:
+        return middle
+    middles = (times[used] + times[used + 1]) / 2
+    slopes = (values[used + 1] - values[used]) / (times[used + 1] - times[used])
+    scale = middles[-1] - middles[0]
+    curvature, slope, _ = np.polyfit((middles - middle) / scale, slopes / np.max(np.abs(slopes)), 2)
+    if not curvature < 0:  # Also true if it is not a number.
+        return middle
+    return float(np.clip(middle - slope / (2 * curvature) * scale, middles[0], middles[-1]))
+
+
+def _ignition_time(time_history: ct.SolutionArray, detection: Detection) -> float:
+    """
+    Return the ignition time of a trace, seconds: that of the steepest rise of the quantity that the detection watched.
+
+    Args:
+        time_history (ct.SolutionArray): The trace, with a ``t`` extra column.
+        detection (Detection): The detection of an ignition on this trace.
+    """
+    watched = time_history.T if detection.watched is None \
+        else time_history.X[:, time_history.species_index(detection.watched)]
+    return find_time_of_steepest_rise(time_history.t, watched, detection.index)
+
+
+def _counting_gradient(times: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """
+    Return ``np.gradient`` of ``values`` over ``times``, and minus infinity at each sample at which the solver stood still.
+
+    Args:
+        times (np.ndarray): The sample times, at least two.
+        values (np.ndarray): The sampled quantity, one value per time.
+    """
+    with np.errstate(divide='ignore', invalid='ignore'):
+        slopes = np.gradient(values, times)
+    return np.where(counting_samples(times), slopes, -np.inf)
+
+
+def log_slope(times: np.ndarray, values: np.ndarray, index: int) -> float:
+    """
+    Return d ln(value) / d ln(time) at a sample. It is taken from the tangent there, by the samples on both sides
+    (:func:`_counting_gradient`): the difference over the step to the next sample is off where the slope changes fast.
+
+    Args:
+        times (np.ndarray): The sample times, at least two.
+        values (np.ndarray): The sampled quantity, one value per time.
+        index (int): The sample.
+
+    Returns:
+        float: The slope. It is not a finite number if the value is zero, or if the solver stood still at the sample.
+    """
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return float(_counting_gradient(times, values)[index] * times[index] / np.float64(values[index]))
 
 
 class SteepestRiseRows:
@@ -1915,8 +2649,8 @@ class SteepestRiseRows:
     that the coefficients of every other sample can go.
 
     The steepest rise is the one of :func:`_steepest_rise_index`: the slope between samples ``i`` and ``i + 1`` belongs
-    to ``i``, the first maximum wins, a NaN wins over any number, and a zero time step counts as the smallest positive
-    float. There is no slope before the second sample; until then ``indices`` is 0 and ``rows`` is empty.
+    to ``i``, the first maximum wins, a NaN wins over any number, and a slope at which the solver stood still does not count.
+    Until there is a slope that counts, ``indices`` is 0 and ``rows`` is empty.
 
     Args:
         n_series (int): The number of series; with 0, nothing is kept.
@@ -1930,8 +2664,10 @@ class SteepestRiseRows:
         self.indices: np.ndarray = np.zeros(n_series, dtype=int)
         self.rows: dict[int, np.ndarray] = dict()
         self._slopes: np.ndarray | None = None  # The steepest slope of each series so far.
+        self._last_slopes: np.ndarray | None = None  # The last slope of each series that counts.
         # The last sample: its index, time, values and row.
         self._last: tuple[int, float, np.ndarray, np.ndarray] | None = None
+        self._last_step = np.inf  # The time between the last sample and the one before it.
 
     def update(self, time: float, values: np.ndarray, row: np.ndarray) -> None:
         """
@@ -1947,7 +2683,11 @@ class SteepestRiseRows:
             return
         last_index, last_time, last_values, last_row = self._last
         self._last = (last_index + 1, time, values, row)
-        slopes = (values - last_values) / ((time - last_time) or np.finfo(float).tiny)
+        last_step, self._last_step = self._last_step, time - last_time
+        if not slope_counts(last_time, last_step, self._last_step):
+            return
+        slopes = (values - last_values) / self._last_step
+        self._last_slopes = slopes
         if self._slopes is None:
             self._slopes = slopes
             steeper = np.ones(len(slopes), dtype=bool)
@@ -1958,6 +2698,18 @@ class SteepestRiseRows:
             self.indices[steeper] = last_index
             self.rows[last_index] = last_row
             self.rows = {index: self.rows[index] for index in set(self.indices.tolist())}
+
+    def last_slope_share(self, series: int) -> float:
+        """
+        Return the last slope of a series as a part of its steepest one: 1 while it still gets steeper, negative while the
+        series falls, and infinite if it has not risen yet.
+
+        Args:
+            series (int): The series, by its place in the values.
+        """
+        if self._slopes is None or not self._slopes[series] > 0:
+            return math.inf
+        return float(self._last_slopes[series] / self._slopes[series])
 
     def row(self, index: int) -> np.ndarray:
         """
@@ -1974,15 +2726,98 @@ class SteepestRiseRows:
         return self.rows[index]
 
 
-def _is_late_index(index: int, n_samples: int) -> bool:
+def _first_time_at_part_of_rise(times: np.ndarray, values: np.ndarray, part: float) -> float:
     """
-    The late-index rule: whether a steepest-rise index falls within the last 10 samples of a trace.
+    Return the first time at which a trace reaches a part of its rise, on the line between two samples.
 
     Args:
-        index (int): The steepest-rise index, as :func:`_steepest_rise_index` returns it.
-        n_samples (int): The number of samples in the trace.
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The sampled quantity, one value per time. It rises from the first value to the highest one.
+        part (float): The part of the rise, from 0 to 1.
     """
-    return index > n_samples - 10
+    level = values[0] + part * (np.max(values) - values[0])
+    upper = int(np.argmax(values >= level))
+    if upper == 0:
+        return float(times[0])
+    lower = upper - 1
+    fraction = (level - values[lower]) / (values[upper] - values[lower])
+    return float(times[lower] + fraction * (times[upper] - times[lower]))
+
+
+def is_on_temperature_rise(time: float, times: np.ndarray, temperatures: np.ndarray) -> bool:
+    """
+    Whether a time lies on the temperature rise of its trace: not before the first time at :data:`HEATING_START` of the
+    rise, and not after the first one at :data:`HEATING_END` of it, each with the margin :data:`HEATING_MARGIN`. The
+    rise goes from the first temperature to the highest one. On a trace that is never hotter than at its start, no time
+    does.
+
+    A rise of any height counts, since a thin mixture can ignite with a few kelvin. A time on the rise can still be far
+    from the steepest heating.
+
+    Args:
+        time (float): The time, on the axis of ``times``.
+        times (np.ndarray): The sample times.
+        temperatures (np.ndarray): The temperature, one value per time.
+    """
+    if not np.max(temperatures) > temperatures[0]:
+        return False
+    start = _first_time_at_part_of_rise(times, temperatures, HEATING_START) / HEATING_MARGIN
+    end = _first_time_at_part_of_rise(times, temperatures, HEATING_END) * HEATING_MARGIN
+    return start <= time <= end
+
+
+def find_event_fault(time: float,
+                     times: np.ndarray,
+                     values: np.ndarray,
+                     temperatures: np.ndarray,
+                     criterion_type: str,
+                     target: str,
+                     rtol: float,
+                     atol: float,
+                     ) -> str | None:
+    """
+    Say why the time that an experiment's criterion gives on a trace is not one of the ignition, or return ``None``.
+
+    - ``max``: the highest value has to be a peak and not a sample of a flat end, where the noise of the solver decides
+      which one is the highest. It is accepted if it comes within :data:`HEATING_MARGIN` of the first time at
+      :data:`HEATING_END` of the target's own rise, or if a species falls after it by more than
+      :data:`PEAK_FALL_OVER_RTOL` times ``rtol``, as a part of that rise. For an ``rtol`` outside
+      :data:`PEAK_FALL_RTOL_RANGE`, that part is :data:`PEAK_FALL_OUTSIDE_RANGE`. A species whose whole rise is less
+      than :data:`MIN_RISE_OVER_ATOL` times ``atol`` has no time.
+    - each criterion on a species: the event has to lie on the temperature rise (:func:`is_on_temperature_rise`). It is
+      the time itself, also for ``1/2 max``, whose peak can come long after the heat. For ``d/dt max extrapolated``,
+      whose time is a crossing before the rise, it is the steepest sample.
+
+    Args:
+        time (float): The time that :func:`compute_source_defined_idt` gives for the trace.
+        times (np.ndarray): The sample times.
+        values (np.ndarray): The target, one value per time.
+        temperatures (np.ndarray): The temperature, one value per time.
+        criterion_type (str): The criterion, see :func:`compute_source_defined_idt`.
+        target (str): The target of the experiment.
+        rtol (float): The relative tolerance of the solver in the run that made the trace.
+        atol (float): The absolute tolerance of the solver in this run.
+    """
+    criterion_type, target = getattr(criterion_type, 'value', criterion_type), getattr(target, 'value', target)
+    is_species = target not in ('pressure', 'temperature')
+    if criterion_type == 'max':
+        peak = int(np.argmax(values))
+        rise = values[peak] - values[0]
+        if is_species and rise < MIN_RISE_OVER_ATOL * atol:
+            return (f'The mole fraction of {target} rises by {rise:.3g} only, less than {MIN_RISE_OVER_ATOL} times the '
+                    f'absolute tolerance of the solver, {atol:g}, so its highest value can be noise of the solver.')
+        lowest_rtol, highest_rtol = PEAK_FALL_RTOL_RANGE
+        part = PEAK_FALL_OVER_RTOL * rtol if lowest_rtol <= rtol <= highest_rtol else PEAK_FALL_OUTSIDE_RANGE
+        falls = is_species and values[peak] - np.min(values[peak:]) > part * rise
+        if not falls and time > HEATING_MARGIN * _first_time_at_part_of_rise(times, values, HEATING_END):
+            return (f'The highest value of the {target}, at {time:.4g} s, is on a flat end of the run, where the noise '
+                    f'of the solver sets its time.')
+    if not is_species:
+        return None
+    event = compute_source_defined_idt(times, values, 'd/dt max') if criterion_type == 'd/dt max extrapolated' else time
+    if not is_on_temperature_rise(event, times, temperatures):
+        return f'The event of {target}, at {event:.4g} s, is not on the temperature rise of the run.'
+    return None
 
 
 def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
@@ -1997,19 +2832,20 @@ def trace_ended_heating(time_history: ct.SolutionArray) -> bool:
     Blind under ``energy='off'``: the temperature is held, so it never rises and this is always False. No IDT
     call site integrates with ``energy='off'``.
     Also blind to a horizon that ends between two heat-release stages: the first stage's steepest rise sits
-    mid-trace, so this is False and that stage can be reported as the ignition.
+    mid-trace, so this is False. :meth:`CanteraIDT._run_longer` runs such a point again to a later end. Other callers,
+    e.g. the plain adapters, still take that stage for the ignition.
 
     Args:
         time_history (ct.SolutionArray): The trace, with a ``t`` extra column.
 
     Returns:
-        bool: False for a trace of fewer than two samples.
+        bool: False for a trace of fewer than two samples, and for one at whose every sample the solver stood still.
     """
     times, temperatures = time_history.t, time_history.T
     if len(times) < 2:
         return False
-    late = _is_late_index(_steepest_rise_index(times, temperatures), len(times))
-    return bool(late and temperatures[-1] > temperatures[0])
+    index = _steepest_rise_index(times, temperatures)
+    return bool(index is not None and _is_late_index(index, times, temperatures) and temperatures[-1] > temperatures[0])
 
 
 def find_idt_index(time_history: ct.SolutionArray,
@@ -2035,49 +2871,54 @@ def find_idt_index(time_history: ct.SolutionArray,
         in this order:
 
         - every criterion: fewer than two samples.
-        - ``max_dTdt``: the steepest rise falls within the last 10 samples (late index);
-          it falls before 1e-12 s; the temperature at that sample is under 50 K above
-          the initial one.
-        - radical criteria: no radical label; an all-zero trace; late index; before
-          1e-12 s; the peak is under 100 times the first sample (growth clause); the
-          peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor);
-          the trace ended while the mixture was still heating (``horizon_ended``). The
-          last clause is physical and independent of the watched species: a completed
+        - ``max_dTdt``: the solver stood still at every sample; the steepest rise falls
+          within the last 9 samples (late index); it falls before 1e-12 s; the
+          temperature at that sample is under 50 K above the initial one.
+        - radical criteria: no radical label; an all-zero trace; the solver stood still
+          at every sample; late index; before 1e-12 s; the peak is under 100 times the
+          first sample (growth clause); the peak mole fraction is under ``MIN_RADICAL_PEAK_MOLE_FRACTION`` (radical floor);
+          the trace ended while the mixture was still heating (``horizon_ended``); the
+          steepest rise is not on the temperature rise (:func:`is_on_temperature_rise`). The
+          last but one is physical and independent of the watched species: a completed
           ignition puts the steepest temperature rise at the ignition, not at the end of
           the window, so a radical peak found on such a trace precedes the ignition
           (780 K reduced CH4 under ``max_radical_dt``: CH3OO at 0.232 s, against a true
-          ignition at 2.827 s).
+          ignition at 2.827 s). The last one refuses an event of the radicals alone: in
+          99.9 % argon, OH rises with the hydrogen still there and the gas no hotter.
 
         ``horizon_ended`` is computed on every trace of two or more samples, under every criterion.
+        The slopes at which the solver stood still are passed over, and the guards judge the steepest
+        of the others. In the last 9 samples, a stall counts as one sample (:func:`_is_late_index`).
     """
     times = time_history.t
     watched = None if criterion == 'max_dTdt' else radical_label
     if len(times) < 2:
         return Detection(index=None, refusal=Refusal.FEW_SAMPLES, horizon_ended=False, watched=watched, peak=None)
     horizon_ended = trace_ended_heating(time_history)
+    passed_over, stall_was_steepest = _find_stalls(times, time_history.T)
 
     def refused(refusal: Refusal, peak: float | None = None) -> Detection:
-        return Detection(index=None, refusal=refusal, horizon_ended=horizon_ended, watched=watched, peak=peak)
+        return Detection(index=None, refusal=refusal, horizon_ended=horizon_ended, watched=watched, peak=peak,
+                         passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 
     if criterion == 'max_dTdt':
-        T_data = time_history.T
-        idt_index = _steepest_rise_index(times, T_data)
-        if _is_late_index(idt_index, len(times)):
-            return refused(Refusal.LATE_INDEX)
-        if float(times[idt_index]) < 1e-12:
-            return refused(Refusal.BEFORE_1E_12_S)
-        if T_data[idt_index] - T_data[0] < 50:  # less than 50K rise → no real ignition
-            return refused(Refusal.SMALL_RISE)
-        return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=None, peak=None)
+        idt_index, refusal = find_steepest_heating(times, time_history.T)
+        if refusal is not None:
+            return refused(refusal)
+        return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=None, peak=None,
+                         passed_over=passed_over, stall_was_steepest=stall_was_steepest)
 
     if radical_label is None:
         return refused(Refusal.NO_RADICAL_LABEL)
     concentration = np.asarray(time_history.X[:, time_history.species_index(radical_label)], dtype=np.float64)
     if all(c == 0 for c in concentration):
         return refused(Refusal.ALL_ZERO, peak=0.0)
+    passed_over, stall_was_steepest = _find_stalls(times, concentration)
     idt_index = _steepest_rise_index(times, concentration)
     peak = float(max(concentration))
-    if _is_late_index(idt_index, len(times)):
+    if idt_index is None:
+        return refused(Refusal.STALLED, peak=peak)
+    if _is_late_index(idt_index, times, concentration):
         return refused(Refusal.LATE_INDEX, peak=peak)
     if float(times[idt_index]) < 1e-12:
         return refused(Refusal.BEFORE_1E_12_S, peak=peak)
@@ -2087,7 +2928,44 @@ def find_idt_index(time_history: ct.SolutionArray,
         return refused(Refusal.BELOW_RADICAL_FLOOR, peak=peak)
     if horizon_ended:
         return refused(Refusal.HORIZON_ENDED, peak=peak)
-    return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=watched, peak=peak)
+    if not is_on_temperature_rise(float(times[idt_index]), times, time_history.T):
+        return refused(Refusal.APART_FROM_HEATING, peak=peak)
+    return Detection(index=idt_index, refusal=None, horizon_ended=horizon_ended, watched=watched, peak=peak,
+                     passed_over=passed_over, stall_was_steepest=stall_was_steepest)
+
+
+def describe_stall(detection: Detection) -> dict:
+    """
+    Return what the record of a point says on the samples that were passed over; empty when there are none.
+
+    Args:
+        detection (Detection): The detection of the point.
+    """
+    if not detection.passed_over:
+        return dict()
+    return {'samples_passed_over': detection.passed_over, 'stall_was_steepest': detection.stall_was_steepest}
+
+
+def describe_second_try(atol: float | None) -> dict:
+    """
+    Return what the record of a run says on its second try; empty when there was none.
+
+    Args:
+        atol (float | None): The absolute tolerance of the second try, see :attr:`Detection.second_try_atol`.
+    """
+    return dict() if atol is None else {'second_try_atol': atol}
+
+
+def describe_longer_runs(detection: Detection) -> dict:
+    """
+    Return what the record of a point that ran to a later end says on it: all its runs, whether its ignition time moved
+    from that of the first one, and whether that time is independent of the end of the run.
+
+    Args:
+        detection (Detection): The detection of the point, with :attr:`Detection.runs`.
+    """
+    return {'runs': [dict(run) for run in detection.runs], 'moved': detection.max_idt is not None,
+            'independent_of_end': detection.independent_of_end}
 
 
 def describe_refusal(detection: Detection) -> str:
@@ -2118,13 +2996,18 @@ def report_detection(detection: Detection, point: str, max_idt: float) -> None:
       refused it, and the advice to raise ``sensitivity.max_idt``;
     - otherwise, a trace refused by the radical floor, since a very dilute mixture can truly ignite below it.
 
-    Any other refusal logs one info line; an ignition logs nothing.
+    Any other refusal logs one info line; an ignition logs nothing. A point at which samples were passed over because the
+    solver stood still logs one more info line.
 
     Args:
         detection (Detection): The detection of one working point.
         point (str): The working point, for the message (``'T=800.0 K, P=10.0 bar, phi=1.0'``).
         max_idt (float): The integration horizon the trace was run to, seconds.
     """
+    if detection.passed_over:
+        steepest = ' One of them had the steepest rise of the trace.' if detection.stall_was_steepest else ''
+        py_logger.info(f'The solver stood still at {point}: {detection.passed_over} samples were passed over in the search '
+                       f'for the ignition.{steepest}')
     if detection.refusal is not None and detection.horizon_ended:
         clause = '' if detection.refusal is Refusal.HORIZON_ENDED else f'; {describe_refusal(detection)}'
         py_logger.warning(f'No ignition within max_idt = {max_idt:g} s at {point}: the trace ended while the '
@@ -2166,7 +3049,7 @@ def detect_idt(time_history: ct.SolutionArray,
                fig_name: str | None = None,
                ) -> tuple[float | None, Detection]:
     """
-    Run the shared detection on a trace, convert its index to a time, and optionally plot the trace.
+    Run the shared detection on a trace, find the time of the steepest rise there, and optionally plot the trace.
 
     The detection itself, with all its guards, is :func:`find_idt_index`.
 
@@ -2190,7 +3073,7 @@ def detect_idt(time_history: ct.SolutionArray,
     if detection.index is None:
         return None, detection
     idt_index = detection.index
-    idt = float(times[idt_index])
+    idt = _ignition_time(time_history, detection)
 
     if criterion == 'max_dTdt':
         if figs_path is not None and fig_name is not None:
@@ -2198,7 +3081,7 @@ def detect_idt(time_history: ct.SolutionArray,
             fig, ax = plt.subplots()
             try:
                 ax.plot(times, T_data)
-                ax.plot(times[idt_index], T_data[idt_index], 'o')
+                ax.plot(idt, np.interp(idt, times, T_data), 'o')
                 ax.set_xlabel('Time (s)')
                 ax.set_ylabel('Temperature (K)')
                 ax.set_title(f'IDT = {idt:.2e} s (max dT/dt)')
@@ -2219,7 +3102,7 @@ def detect_idt(time_history: ct.SolutionArray,
         fig, ax = plt.subplots()
         try:
             ax.plot(times, concentration)
-            ax.plot(times[idt_index_dc_dt], concentration[idt_index_dc_dt], 'o')
+            ax.plot(idt, np.interp(idt, times, concentration), 'o')
             ax.set_xlabel('Time (s)')
             ax.set_ylabel(f'[{radical_label}]')
             ax.set_title(f'IDT = {idt:.2e} s')
@@ -2249,14 +3132,18 @@ def compute_source_defined_idt(times,
     Locate ignition on an experimental source target trace.
 
     ``'1/2 max'`` is the first, linearly interpolated time at which the
-    rising trace reaches half of its absolute peak value. ``'d/dt max
+    trace reaches half of its rise, midway between its first value and its
+    peak. An experiment that means half of the highest value itself is then
+    compared with something else, unless the target starts at zero. ``'d/dt max
     extrapolated'`` is the time where the tangent at the sample with the
     maximum numerical slope intersects the pre-ignition baseline, defined as
     the target's initial value. Species target traces are mole fractions;
     pressure and temperature retain Cantera's native Pa and K units.
+    A slope at which the solver stood still does not count
+    (:func:`t3.utils.cantera_network.slope_counts`).
 
     Args:
-        times: Strictly increasing trace times in seconds.
+        times: Trace times in seconds, which never fall and are not all the same.
         values: Target values at the corresponding times.
         criterion_type: One of ``d/dt max``, ``max``, ``1/2 max``, or
             ``d/dt max extrapolated``.
@@ -2273,7 +3160,8 @@ def compute_source_defined_idt(times,
             or len(times_array) < 2
             or not np.all(np.isfinite(times_array))
             or not np.all(np.isfinite(values_array))
-            or np.any(np.diff(times_array) <= 0)):
+            or np.any(np.diff(times_array) < 0)
+            or times_array[0] == times_array[-1]):
         return None
 
     peak_index = int(np.argmax(values_array))
@@ -2281,7 +3169,7 @@ def compute_source_defined_idt(times,
         return float(times_array[peak_index])
 
     if criterion_type == '1/2 max':
-        threshold = 0.5 * float(values_array[peak_index])
+        threshold = 0.5 * float(values_array[0] + values_array[peak_index])
         rising_values = values_array[:peak_index + 1]
         crossings = np.flatnonzero(rising_values >= threshold)
         if not len(crossings):
@@ -2296,9 +3184,9 @@ def compute_source_defined_idt(times,
         fraction = (threshold - values_array[lower]) / value_delta
         return float(times_array[lower] + fraction * (times_array[upper] - times_array[lower]))
 
-    slopes = np.gradient(values_array, times_array)
+    slopes = _counting_gradient(times_array, values_array)
     slope_index = int(np.argmax(slopes))
-    slope = float(slopes[slope_index])
+    slope = float(slopes[slope_index])  # Minus infinity if no slope counts.
     if not math.isfinite(slope) or slope <= 0:
         return None
     if criterion_type == 'd/dt max':
@@ -2320,10 +3208,14 @@ def source_defined_idt_is_resolved(times,
                                    ) -> bool:
     """Return whether a source-defined target event is complete within its trace.
 
-    Adaptive traces use the final three samples plus a time-normalized end rate for
-    a boundary peak's settled-tail check. A fixed sample count can cover only a
-    fraction of a millisecond when solver steps cluster at the horizon, despite the
-    trace still rising. Fixed-grid, history-free traces retain their existing behavior.
+    With ``adaptive_sampling``, the end of the trace is its final three samples, plus a
+    time-normalized end rate for a boundary peak's settled-tail check. A fixed sample
+    count can cover only a fraction of a millisecond when solver steps cluster at the
+    horizon, despite the trace still rising. Without it, the end is the last tenth of the
+    samples, at least three. The solver chooses the samples of every trace, also of one
+    without a volume history, and the last tenth of them can begin just after the ignition.
+    The end rate is read at the last samples at which the solver did not stand still. For ``max`` and ``1/2 max``, the
+    trace ends at the last sample at which the time moved: a solver that stands still after it shows nothing more.
     """
     criterion_type = getattr(criterion_type, 'value', criterion_type)
     target = getattr(target, 'value', target)
@@ -2331,6 +3223,11 @@ def source_defined_idt_is_resolved(times,
     values_array = np.asarray(values, dtype=np.float64)
     if len(times_array) < 3 or len(times_array) != len(values_array):
         return False
+    if criterion_type in ('max', '1/2 max'):
+        moved = np.flatnonzero(slope_counts(times_array, np.append(np.inf, np.diff(times_array)), np.inf))
+        times_array, values_array = times_array[:moved[-1] + 1], values_array[:moved[-1] + 1]
+        if len(times_array) < 3:
+            return False
 
     span = float(np.ptp(values_array))
     minimum_span = (max(abs(float(values_array[0])), 1.0) * 1e-6
@@ -2347,15 +3244,21 @@ def source_defined_idt_is_resolved(times,
             trace_duration = float(times_array[-1] - times_array[0])
             if not math.isfinite(trace_duration) or trace_duration <= 0:
                 return False
-            slopes = np.gradient(values_array, times_array)
+            slopes = _counting_gradient(times_array, values_array)
+            slopes = slopes[slopes > -np.inf]
+            if not len(slopes):
+                return False
             tail_slope = float(np.max(np.abs(slopes[-tail_length:])))
             return (float(np.ptp(tail)) <= plateau_tolerance
                     and tail_slope * trace_duration <= plateau_tolerance)
         return peak_index < len(values_array) - 1 or float(np.ptp(tail)) <= plateau_tolerance
 
-    slopes = np.gradient(values_array, times_array)
+    slopes = _counting_gradient(times_array, values_array)
     slope_index = int(np.argmax(slopes))
     peak_slope = abs(float(slopes[slope_index]))
+    slopes = slopes[slopes > -np.inf]
+    if not len(slopes):
+        return False
     tail_slope = float(np.max(np.abs(slopes[-tail_length:])))
     return slope_index < len(values_array) - tail_length and tail_slope <= max(peak_slope * 0.1,
                                                                                 np.finfo(float).eps)
@@ -2420,71 +3323,54 @@ def plot_idt_vs_temperature(idt_dict: dict,
                 plt.close(fig)
 
 
-def perturb_enthalpy(original_path: str,
-                     perturbed_path: str,
+def perturb_enthalpy(model: ct.Solution,
                      species_index: int,
                      logger: Logger | None = None,
                      delta_h: float = DELTA_H,
                      ) -> bool:
     """
-    Add ``delta_h`` (kJ/mol) to the constant term of one species' NASA7 polynomial(s).
-    Returns ``False`` if the species' thermo is not in NASA7 form.
+    Add ``delta_h`` (kJ/mol) to the enthalpy of one species of a loaded model, at all temperatures.
+    Returns ``False``, and changes nothing, if the species' thermo is not in NASA7 form.
 
     NASA7 polynomials store enthalpy in dimensionless form: ``H(T)/(R*T)``.
-    The 6th coefficient (``a6``) is the integration constant with units of K
-    (effectively ``H_ref / R``). To shift enthalpy by ``delta_h`` kJ/mol we
-    convert to J/mol (``* 1e3``) then divide by ``R`` to match the
-    dimensionless convention: ``a6 += delta_h * 1e3 / R``.
+    The 6th coefficient (``a6``) of each of the two temperature ranges is the
+    integration constant with units of K (effectively ``H_ref / R``). To shift
+    enthalpy by ``delta_h`` kJ/mol we convert to J/mol (``* 1e3``) then divide by
+    ``R`` to match the dimensionless convention: ``a6 += delta_h * 1e3 / R``.
     """
-    content = read_yaml_file(original_path)
-    for i in range(len(content['species'])):
-        if i != species_index:
-            continue
-        if content['species'][i]['thermo']['model'] != 'NASA7':
-            if logger is not None:
-                logger.warning(f"Species '{content['species'][i]['name']}' does not use the expected NASA "
-                               f"polynomials format for thermo, not perturbing it.")
-            return False
-        content['species'][i]['thermo']['data'][0][5] += delta_h * 1e3 / R
-        if len(content['species'][i]['thermo']['data']) == 2:
-            content['species'][i]['thermo']['data'][1][5] += delta_h * 1e3 / R
-        break
-    save_yaml_file(perturbed_path, content)
+    species = model.species(species_index)
+    thermo = species.thermo
+    if type(thermo) is not ct.NasaPoly2:
+        if logger is not None:
+            logger.warning(f"Species '{species.name}' does not use the expected NASA "
+                           f"polynomials format for thermo, not perturbing it.")
+        return False
+    coefficients = thermo.coeffs  # The switch temperature, 7 of the high range, 7 of the low range.
+    coefficients[[6, 13]] += delta_h * 1e3 / R
+    species.thermo = ct.NasaPoly2(thermo.min_temp, thermo.max_temp, thermo.reference_pressure, coefficients)
+    model.modify_species(species_index, species)
     return True
 
 
-def perturb_reaction_rate_coefficient(original_path: str,
-                                      perturbed_path: str,
+def perturb_reaction_rate_coefficient(model: ct.Solution,
                                       reaction_index: int,
                                       logger: Logger | None = None,
                                       delta_k: float = DELTA_K,
                                       ) -> bool:
     """
-    Multiply the pre-exponential factor of one reaction's rate expression by ``(1 + delta_k)``.
-    Handles Arrhenius / three-body, falloff, PLOG, and Chebyshev forms.
+    Multiply the rate coefficient of one reaction of a loaded model by ``(1 + delta_k)``, forward and reverse, at all
+    temperatures and pressures. Handles Arrhenius / three-body, falloff, PLOG, and Chebyshev forms.
+    Returns ``False``, and changes nothing, for any other form.
     """
-    content = read_yaml_file(original_path)
-    for i in range(len(content['reactions'])):
-        if i != reaction_index:
-            continue
-        rxn = content['reactions'][i]
-        if 'rate-constant' in rxn and 'A' in rxn['rate-constant']:
-            rxn['rate-constant']['A'] *= (1 + delta_k)
-        elif rxn.get('type') == 'falloff':
-            rxn['low-P-rate-constant']['A'] *= (1 + delta_k)
-            rxn['high-P-rate-constant']['A'] *= (1 + delta_k)
-        elif rxn.get('type') == 'pressure-dependent-Arrhenius':
-            for j in range(len(rxn['rate-constants'])):
-                rxn['rate-constants'][j]['A'] *= (1 + delta_k)
-        elif rxn.get('type') == 'Chebyshev':
-            rxn['data'][0][0] += math.log10(1 + delta_k)
-        else:
-            if logger is not None:
-                logger.warning(f"Reaction '{rxn['equation']}' does not use a recognized "
-                               f"rate expression, not perturbing it.")
-            return False
-        break
-    save_yaml_file(perturbed_path, content)
+    reaction = model.reaction(reaction_index)
+    data = reaction.input_data
+    if 'A' not in data.get('rate-constant', dict()) \
+            and data.get('type') not in ('falloff', 'pressure-dependent-Arrhenius', 'Chebyshev'):
+        if logger is not None:
+            logger.warning(f"Reaction '{reaction.equation}' does not use a recognized "
+                           f"rate expression, not perturbing it.")
+        return False
+    model.set_multiplier(1 + delta_k, reaction_index)
     return True
 
 

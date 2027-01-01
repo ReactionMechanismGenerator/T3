@@ -270,6 +270,16 @@ def test_max_idt_refusal_fraction():
             T3Sensitivity(max_idt_refusal_fraction=bad_fraction)
 
 
+def test_idt_sa_end_slope():
+    """Where a forward IDT run with sensitivities ends: 0.1 by default, above 0 and below 1, None runs to max_idt."""
+    assert T3Sensitivity().idt_sa_end_slope == 0.1
+    for slope in (1e-3, 0.5, None):
+        assert T3Sensitivity(idt_sa_end_slope=slope).idt_sa_end_slope == slope
+    for bad_slope in (0, 1, -0.1, 1.5, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(idt_sa_end_slope=bad_slope)
+
+
 def test_idt_criterion_enum():
     """Test IDTCriterionEnum values, defaults, and validation."""
     assert IDTCriterionEnum.max_dOHdt.value == 'max_dOHdt'
@@ -753,6 +763,14 @@ def test_rmg_species_role_fields():
         RMGSpecies(label='O2', smiles='[O][O]', role='oxidizer', oxidizer_fraction=0)
 
 
+@pytest.mark.parametrize('time', [float('nan'), float('inf'), 0, -1.0])
+def test_termination_time_that_is_not_a_finite_time_is_refused(time):
+    """The termination time of a reactor is a finite number above zero, however large."""
+    with pytest.raises(ValidationError, match='termination_time'):
+        RMGReactor(type='gas batch constant T P', T=1000, P=1, termination_time=[time, 's'])
+    assert RMGReactor(type='gas batch constant T P', T=1000, P=1, termination_time=[1e307, 's']).termination_time == (1e307, 's')
+
+
 def test_rmg_reactors_schema():
     """Test creating an instance of RMGReactor"""
     rmg_reactor = RMGReactor(type='gas batch constant T P',
@@ -836,6 +854,19 @@ def test_rmg_reactors_schema():
     with pytest.raises(ValidationError):
         # check that conditions_per_iteration is constrained to > 0
         RMGSpecies(conditions_per_iteration=0)
+
+
+@pytest.mark.parametrize('volume', [[1, 10], [1]])
+def test_liquid_reactor_refuses_a_volume_range(volume):
+    """A volume range of a liquid reactor should be refused, all of its points would be the same RMG run"""
+    with pytest.raises(ValidationError, match='RMG takes the volume from the concentrations'):
+        RMGReactor(type='liquid batch constant T V', T=300, V=volume)
+
+
+def test_liquid_reactor_accepts_one_volume_or_none():
+    """A liquid reactor may have one volume, or none"""
+    assert RMGReactor(type='liquid batch constant T V', T=300, V=1).V == 1
+    assert RMGReactor(type='liquid batch constant T V', T=300).V is None
 
 
 def test_rmg_model_schema():
@@ -1178,8 +1209,9 @@ def test_qm_schema():
 def test_qm_level_validators_apply_to_the_main_input_path():
     """The main T3 QM path shares PES's level guardrails without becoming strict."""
     input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'pressure_dependence', 'input.yml'))
-    qm = dict(input_dict['qm'], arc_specific_key='preserved',
-              level_of_theory='b3lyp/6-31g(d,p)')
+    levels = ('opt_level', 'freq_level', 'sp_level', 'irc_level', 'scan_level')
+    qm = {key: value for key, value in input_dict['qm'].items() if key not in levels}  # This example gives two of them.
+    qm.update(arc_specific_key='preserved', level_of_theory='b3lyp/6-31g(d,p)')
 
     with pytest.raises(ValidationError, match='undashed'):
         InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
@@ -1190,8 +1222,7 @@ def test_qm_level_validators_apply_to_the_main_input_path():
                       t3=input_dict['t3'], rmg=input_dict['rmg'], qm=qm)
     assert valid.qm.arc_specific_key == 'preserved'
     assert valid.qm.level_of_theory == 'b3lyp/6-31g(d,p)'
-    assert not any(level in valid.qm.model_dump() for level in
-                   ('opt_level', 'freq_level', 'sp_level', 'irc_level', 'scan_level'))
+    assert not any(level in valid.qm.model_dump() for level in levels)
 
     orca_sp = InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
                         t3=input_dict['t3'], rmg=input_dict['rmg'], qm=dict(
@@ -1217,7 +1248,7 @@ def test_genuine_dunning_levels_are_allowed_on_guarded_fields():
 
     main = InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
                      t3=input_dict['t3'], rmg=input_dict['rmg'], qm=dict(
-                         input_dict['qm'], opt_level=dunning))
+                         input_dict['qm'], opt_level=dunning, freq_level=dunning))
     assert main.qm.opt_level == dunning
 
     pes = PESLoopConfig(pes={'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}},

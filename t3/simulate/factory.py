@@ -38,7 +38,7 @@ def simulate_factory(simulate_method: str,
                      atol: float,
                      rtol: float,
                      observable_list: list | None = None,
-                     sa_atol: float = 1e-6,
+                     sa_atol: float | None = None,
                      sa_rtol: float = 1e-4,
                      global_observables: list[str] | None = None,
                      ) -> SimulateAdapter:
@@ -55,7 +55,7 @@ def simulate_factory(simulate_method: str,
         atol (float): The absolute tolerance used when integrating.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA. Entries are species labels as strings. Example: ['OH']
-        sa_atol (float, optional): The absolute tolerance used when performing sensitivity analysis.
+        sa_atol (float, optional): The absolute tolerance used when performing sensitivity analysis. ``None``: the adapter's own.
         sa_rtol (float, optional): The relative tolerance used when performing sensitivity analysis.
         global_observables (Optional[List[str]]): List of global observables ['IDT', 'ESR', 'SL'] used by Cantera.
 

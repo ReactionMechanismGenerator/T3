@@ -35,6 +35,51 @@ _EXPLORER_WARNING_STDERR = (
     "  thermo = wilhoit.to_nasa(Tmin=100.0, Tmax=5000.0, Tint=1000.0)\n"
 )
 
+# Lines that tools which Arkane calls write to stderr beside a good run: first one that T3 ignores, then conda's and
+# fontconfig's, which it does not know. The explorer's and the ME solver's tests use these lines too.
+TOOL_STDERR_LINES = ['Open Babel Warning  in PerceiveBondOrders',
+                     '',
+                     'PackageNotInstalledError: Package is not installed in prefix.',
+                     '  prefix: /opt/conda',
+                     '  package name: rmg',
+                     '',
+                     'Fontconfig error: No writable cache directories']
+TRACEBACK_LINES = ['Traceback (most recent call last):',
+                   '  File "arkane/main.py", line 286, in execute',
+                   'ValueError: Impossible multiplicity for molecule']
+# A traceback that another program quotes, here conda in its own error report.
+QUOTED_TRACEBACK_LINES = ['# >>>>>>>>>>>>>>>>>>>>>> ERROR REPORT <<<<<<<<<<<<<<<<<<<<<<',
+                          '',
+                          '    Traceback (most recent call last):',
+                          '      File "conda/exception_handler.py", line 18, in __call__',
+                          '    KeyError: 1']
+# What ``conda run`` (26.11.0) writes if its command ends with a non-zero status, and the reason that T3 gives for it.
+CONDA_RUN_FAILURE = ('ERROR conda.cli.main_run:execute(172): `conda run python -m arkane input.py` failed. '
+                     '(See above for error)')
+CONDA_RUN_FAILURE_REASON = 'The command that ran Arkane ended with a non-zero status (reported by conda).'
+# A line of a tool with two bytes that are no valid text.
+UNDECODABLE_STDERR = b'Fontconfig error: \xff\xfe No writable cache directories\n'
+
+
+class RecordingLogger:
+    """A stand-in for T3's logger that keeps the warnings and the errors that it gets."""
+
+    def __init__(self):
+        self.warnings = list()
+        self.errors = list()
+
+    def debug(self, message):
+        pass
+
+    def info(self, message):
+        pass
+
+    def warning(self, message):
+        self.warnings.append(message)
+
+    def error(self, message):
+        self.errors.append(message)
+
 
 def test_real_stderr_lines_drops_python_warnings_and_their_source_echo():
     """A run that only printed scipy/RMG LinAlgWarnings to stderr succeeded; the warnings module's
@@ -212,16 +257,51 @@ def test_nonzero_exit_code_fails_even_with_a_well_formed_payload():
 
 
 def test_real_stderr_fails_even_with_a_well_formed_payload():
-    """Test that non-ignorable stderr text fails the job even when the payload parses clean.
+    """Test that a Python traceback on stderr fails the job even when the payload parses clean.
 
     Regression this guards: the same discard-on-success bug as above, reached via stderr rather
-    than the exit status.
+    than the exit status. The error line without the traceback's first line is a warning, see
+    ``test_stderr_text_beside_a_good_run_is_a_warning`` of the explorer and of the ME solver.
     """
     result = check_arkane_me_success(output_path=SUCCESS_OUTPUT,
-                                     stderr='rmgpy.exceptions.NetworkError: boom',
+                                     stderr='Traceback (most recent call last):\n'
+                                            'rmgpy.exceptions.NetworkError: boom',
                                      )
     assert result.succeeded is False
     assert any('boom' in reason for reason in result.reasons)
+
+
+def test_stderr_text_joins_the_reasons_of_a_nonzero_exit_code():
+    """Text that fails no run on its own is told in the reasons of a run that fails otherwise, not as a warning."""
+    result = check_arkane_me_success(output_path=SUCCESS_OUTPUT, exit_code=1, stderr='\n'.join(TOOL_STDERR_LINES))
+    assert result.succeeded is False
+    assert len(result.reasons) == 2, result.reasons
+    assert any('non-zero' in reason for reason in result.reasons), result.reasons
+    assert any('Fontconfig error' in reason for reason in result.reasons), result.reasons
+    assert result.warnings == tuple()
+
+
+def test_stderr_traceback_is_known_by_its_first_line():
+    """A line that starts with the traceback's header counts; an indented one is quoted by another program."""
+    from t3.pdep.me_success import has_traceback
+    assert has_traceback('\n'.join(TOOL_STDERR_LINES + TRACEBACK_LINES)) is True
+    assert has_traceback('\n'.join(QUOTED_TRACEBACK_LINES)) is False
+    assert has_traceback('') is False
+
+
+def test_died_run_is_known_by_the_line_of_conda():
+    """The number is a line of conda's own code and may be another one. The word "failed" alone does not count."""
+    from t3.pdep.me_success import has_conda_run_failure
+    assert has_conda_run_failure('\n'.join(TOOL_STDERR_LINES + [CONDA_RUN_FAILURE, 'one more line'])) is True
+    assert has_conda_run_failure(CONDA_RUN_FAILURE.replace('172', '49')) is True
+    for text in ('',
+                 '    ' + CONDA_RUN_FAILURE,
+                 '\n'.join(TOOL_STDERR_LINES),
+                 '\n'.join(QUOTED_TRACEBACK_LINES),
+                 'Fontconfig error: failed to write the cache',
+                 'ERROR conda.core.link:_execute(945): An error occurred while a package was linked, it failed.',
+                 '`conda run python -m arkane input.py` failed. (See above for error)'):
+        assert has_conda_run_failure(text) is False, text
 
 
 def test_empty_reactants_and_products_are_rejected(tmp_path):

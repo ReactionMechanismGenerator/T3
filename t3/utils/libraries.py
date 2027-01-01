@@ -256,10 +256,10 @@ def _first_adjlist(molecule_field: object) -> str | None:
     return None
 
 
-def find_covering_entries(library_path: str,
-                          molecules: dict[str, Molecule | None],
-                          logger: "Logger",
-                          ) -> dict[str, str | None]:
+def find_covering_thermo(library_path: str,
+                         molecules: dict[str, Molecule | None],
+                         logger: "Logger",
+                         ) -> dict[str, rmg_shim.Entry | None]:
     """
     Find the entry of a thermo library that covers each of the given species: the entry with the
     label of the species or, if there is none, an entry with an isomorphic structure.
@@ -271,10 +271,10 @@ def find_covering_entries(library_path: str,
         logger (Logger): The T3 logger. An existing file that cannot be parsed is logged as an error.
 
     Returns:
-        dict[str, str | None]: The label of the covering entry per species label, ``None`` if there is none.
+        dict[str, rmg_shim.Entry | None]: The covering entry per species label, ``None`` if there is none.
     """
-    covering: dict[str, str | None] = {label: None for label in molecules}
-    if not os.path.isfile(library_path):
+    covering: dict[str, rmg_shim.Entry | None] = {label: None for label in molecules}
+    if not molecules or not os.path.isfile(library_path):
         return covering
     try:
         with open(library_path, "r", encoding="utf-8") as f:
@@ -283,6 +283,7 @@ def find_covering_entries(library_path: str,
         logger.error(f"Could not read the thermo library {library_path}, taking it as having no entries: {e}")
         return covering
 
+    entries = {entry.label: entry for entry in library.entries}
     entry_molecules: dict[str, Molecule | None] = {}
     for entry in library.entries:
         adj_list = _first_adjlist(entry.molecule)
@@ -292,14 +293,29 @@ def find_covering_entries(library_path: str,
             entry_molecules[entry.label] = None
 
     for label, molecule in molecules.items():
-        if label in entry_molecules:
-            covering[label] = label
+        if label in entries:
+            covering[label] = entries[label]
         elif molecule is not None:
             for entry_label, entry_molecule in entry_molecules.items():
                 if entry_molecule is not None and entry_molecule.is_isomorphic(molecule.copy(deep=True)):
-                    covering[label] = entry_label
+                    covering[label] = entries[entry_label]
                     break
     return covering
+
+
+def find_covering_entries(library_path: str,
+                          molecules: dict[str, Molecule | None],
+                          logger: "Logger",
+                          ) -> dict[str, str | None]:
+    """
+    Find the label of the entry of a thermo library that covers each of the given species.
+    See ``find_covering_thermo()``, which has the same arguments.
+
+    Returns:
+        dict[str, str | None]: The label of the covering entry per species label, ``None`` if there is none.
+    """
+    covering = find_covering_thermo(library_path=library_path, molecules=molecules, logger=logger)
+    return {label: entry.label if entry is not None else None for label, entry in covering.items()}
 
 
 def read_kinetics_library_labels(library_path: str) -> set[str]:
@@ -425,6 +441,9 @@ def append_to_rmg_libraries(
     paths: dict[str, str],
     logger: "Logger",
     not_shared: set[str] | None = None,
+    replaced: dict[str, str] | None = None,
+    not_wanted: set[str] | None = None,
+    failed_before: set[str] | None = None,
 ) -> None:
     """
     Creates RMG libraries in the RMG database repository if they don't already exist,
@@ -438,20 +457,27 @@ def append_to_rmg_libraries(
         paths: The T3 paths dictionary.
         logger: The T3 logger.
         not_shared: The labels of thermo entries that stay out of the shared library. The project's
-                    own library gets them.
+                    own library gets them, unless they are in ``not_wanted``.
+        replaced: The thermo entries of the project's own library that make room for a new one, since ARC
+                  marked them, or may have marked them, in an earlier iteration: their labels by the label of
+                  ARC's entry that takes the place. An entry stays if ARC's entry is refused. The shared
+                  library never had a marked entry.
+        not_wanted: The labels of thermo entries that stay out of the project's own library.
+        failed_before: The labels of ARC's entries in ``replaced`` for which it is not known whether ARC had
+                       marked the old entry, since T3 had stored the species as failed. For the log only.
     """
     for token in ["thermo", "kinetics"]:
         arc_lib_path = paths.get(f"ARC {token} lib")
         t3_lib_path = paths.get(f"T3 {token} lib")
         shared_lib_path = paths.get(f"shared T3 {token} lib")
 
-        # (Destination Path, Library Name, Should Lock?, Labels Of Thermo Entries To Leave Out)
+        # (Destination Path, Library Name, Should Lock?, Labels Of Thermo Entries To Leave Out, Thermo Entries To Replace)
         targets = [
-            (shared_lib_path, library_name, True, not_shared or set()),
-            (t3_lib_path, shared_library_name, False, set()),
+            (shared_lib_path, library_name, True, not_shared or set(), dict()),
+            (t3_lib_path, shared_library_name, False, not_wanted or set(), replaced or dict()),
         ]
 
-        for dest_path, lib_name, use_lock, excluded_labels in targets:
+        for dest_path, lib_name, use_lock, excluded_labels, replaced_labels in targets:
             if dest_path is None or arc_lib_path is None:
                 continue
             if not os.path.exists(arc_lib_path):
@@ -481,6 +507,8 @@ def append_to_rmg_libraries(
                         lib_type=token,
                         logger=logger,
                         excluded_labels=excluded_labels,
+                        replaced_labels=replaced_labels,
+                        failed_before_labels=failed_before,
                     )
                     continue
 
@@ -547,14 +575,22 @@ def append_to_rmg_library(
     lib_type: str,
     logger: "Logger",
     excluded_labels: set[str] | None = None,
+    replaced_labels: dict[str, str] | None = None,
+    failed_before_labels: set[str] | None = None,
 ) -> None:
     """
     Append entries from an ARC-generated library to an RMG library.
     Assumes external locking handled by caller.
 
     ``excluded_labels`` are the labels of thermo entries of the source that are not appended.
+    ``replaced_labels`` are the labels of thermo entries of the destination that make room, by the label of the
+    source entry that takes the index and the place of each. If that one is refused, the old entry stays.
+    ``failed_before_labels`` are the labels of those source entries that take the place of an entry of which it is
+    not known whether ARC had marked it. The log says so.
     """
     excluded_labels = excluded_labels or set()
+    replaced_labels = replaced_labels or dict()
+    failed_before_labels = failed_before_labels or set()
     if lib_type == "thermo":
         to_py_path = destination_lib_path
         from_py_path = source_lib_path
@@ -608,10 +644,14 @@ def append_to_rmg_library(
                 pass
 
         batch_mols: list[Molecule] = []
+        replacing_labels: list[str] = []
+        positions = {e.label: i for i, e in enumerate(destination_lib.entries)}
         for entry in source_lib.entries:
             if entry.label in excluded_labels:
                 continue
-            if entry.label in existing_labels:
+            old_label = replaced_labels.get(entry.label)
+            old_position = positions.get(old_label)
+            if entry.label in existing_labels and (old_position is None or entry.label != old_label):
                 logger.warning(f"Thermo entry {entry.label} skipped (duplicate label).")
                 continue
 
@@ -629,7 +669,7 @@ def append_to_rmg_library(
             # Check isomorphic duplicates against pre-existing destination species (log with dest label)
             is_dup = False
             for dest_label, dest_mol in dest_species_by_label.items():
-                if entry_mol.is_isomorphic(dest_mol):
+                if dest_label != old_label and entry_mol.is_isomorphic(dest_mol):
                     logger.info(f"Thermo species {entry.label} is isomorphic to existing {dest_label}. Skipping.")
                     is_dup = True
                     break
@@ -644,16 +684,28 @@ def append_to_rmg_library(
             if is_dup:
                 continue
 
-            max_index += 1
-            new_entry = replace(entry, index=max_index)
-            entries_to_add.append(new_entry)
+            if old_position is not None:
+                old_index = destination_lib.entries[old_position].index
+                destination_lib.entries[old_position] = replace(entry, index=old_index)
+                replacing_labels.append(entry.label)
+                del positions[old_label]
+            else:
+                max_index += 1
+                entries_to_add.append(replace(entry, index=max_index))
             batch_mols.append(entry_mol)
             existing_labels.add(entry.label)
 
-        if entries_to_add:
+        if entries_to_add or replacing_labels:
             destination_lib.entries.extend(entries_to_add)
             content = rmg_shim.write_library_to_string(destination_lib)
             write_atomic(to_py_path, content)
+        for label in replacing_labels:
+            if label in failed_before_labels:
+                logger.info(f"The thermo of {label} takes the place of the value of an earlier iteration. T3 had stored "
+                            f"this species as failed, so it is not known whether ARC had marked that value.")
+            else:
+                logger.info(f"The thermo of {label} takes the place of the value of an earlier iteration, "
+                            f"which ARC had marked as not reliable.")
 
     elif lib_type == "kinetics":
         existing_rxn_labels = {e.label for e in destination_lib.entries}

@@ -658,21 +658,16 @@ def test_radical_floor_refusal_is_silent_in_the_sa_worker(caplog):
     """
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [800, 2000])
     adapter.rmg['reactors'][0]['T'] = 780.0
-    work_dir = tempfile.mkdtemp()
-    try:
-        with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
-            result = worker(task=('kinetics', 0),
-                              model_path=adapter.paths['cantera annotated'],
-                              work_dir=work_dir,
-                              t3=adapter.t3,
-                              paths=adapter.paths,
-                              rmg=adapter.rmg,
-                              logger=adapter.logger,
-                              atol=adapter.atol,
-                              rtol=adapter.rtol,
-                              )
-    finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+    with caplog.at_level(logging.WARNING, logger='t3.simulate.cantera_idt'):
+        result = worker(task=('kinetics', 0),
+                        model_path=adapter.paths['cantera annotated'],
+                        t3=adapter.t3,
+                        paths=adapter.paths,
+                        rmg=adapter.rmg,
+                        logger=adapter.logger,
+                        atol=adapter.atol,
+                        rtol=adapter.rtol,
+                        )
     assert result.perturbed is True
     assert result.idt[0][1.0][10.0][780.0] is None
     assert result.refusals == {(0, 1.0, 10.0, 780.0): (Refusal.BELOW_RADICAL_FLOOR, True)}
@@ -899,6 +894,44 @@ def test_mixture_allows_one_amount_per_species_without_equivalence_ratios():
     assert adapter.get_concentration_combinations() == (None, None)
 
 
+def _plain_amounts(*labels: str) -> list[dict]:
+    """Return methane, O2 and N2 at phi = 1 as input species with the given labels, by plain amounts without roles."""
+    return [{'label': label, 'smiles': smiles, 'concentration': amount}
+            for label, smiles, amount in zip(labels, ('C', '[O][O]', 'N#N'), (1.0, 2.0, 7.52), strict=True)]
+
+
+def _idt_at_1400_k(species: list[dict]) -> float | None:
+    """Return the ignition time that the methane model gives for the input species at 1400 K and 10 bar."""
+    adapter = _mixture_adapter(species)
+    adapter.rmg['reactors'][0]['T'] = 1400
+    idts = adapter.simulate_idt_for_all_reactors(save_fig=False)
+    (idt,) = [idt for by_p in idts[0].values() for by_t in by_p.values() for idt in by_t.values()]
+    return idt
+
+
+def test_plain_amounts_give_one_time_however_the_mixture_is_written():
+    """One mixture by plain amounts with the model's names, by plain amounts with short labels, and by roles."""
+    by_names = _idt_at_1400_k(_plain_amounts('methane(1)', 'O2(2)', 'N2'))
+    assert by_names is not None and by_names > 0
+    assert _idt_at_1400_k([METHANE_FUEL, O2_OXIDIZER, N2_DILUENT]) == pytest.approx(by_names, rel=1e-6)
+    assert _idt_at_1400_k(_plain_amounts('methane', 'O2', 'N2')) == by_names
+
+
+def test_plain_amount_of_a_species_the_model_does_not_hold():
+    """A plain amount whose label matches no model species is T3's own error, with the label."""
+    with pytest.raises(ValueError, match="Species 'argon' not found in the Cantera model"):
+        idt = _idt_at_1400_k(_plain_amounts('methane', 'O2', 'argon'))
+        print(f'ignition time without an error: {idt}')
+
+
+def test_plain_amounts_refuse_a_second_entry_for_one_model_species():
+    """A short label and the model's name of one species, each with an amount, are an error: no amount is dropped."""
+    species = _plain_amounts('methane', 'O2', 'N2') + [{'label': 'O2(2)', 'smiles': '[O][O]', 'concentration': 0.5}]
+    with pytest.raises(ValueError, match="'O2\\(2\\)' gives a second input entry for the model species 'O2\\(2\\)'"):
+        idt = _idt_at_1400_k(species)
+        print(f'ignition time without an error: {idt}')
+
+
 def test_full_name_selects_its_own_isomer(tmp_path):
     """The full name of an isomer returns that isomer, and an index the model does not hold returns nothing."""
     adapter = _shared_name_adapter(tmp_path, species=[])
@@ -949,14 +982,13 @@ def test_perturb_enthalpy():
     Test the ``perturb_enthalpy()`` function.
     """
     model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4.yaml')
-    perturbed_model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4_perturbed.yaml')
     model = ct.Solution(model_path)
     assert almost_equal(model.species('N2(2)').thermo.h(298), -0.0405687)
     assert almost_equal(model.species('N2(2)').thermo.s(298), 191501.4639)
     assert almost_equal(model.species('N2(2)').thermo.cp(298), 29083.8382)
-    success = perturb_enthalpy(original_path=model_path, perturbed_path=perturbed_model_path, species_index=3)
+    perturbed_model = ct.Solution(model_path)
+    success = perturb_enthalpy(perturbed_model, species_index=3)
     assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
     assert almost_equal(perturbed_model.species('N2(2)').thermo.h(298), 99999.959431)
     assert almost_equal(perturbed_model.species('N2(2)').thermo.s(298), 191501.4639)
     assert almost_equal(perturbed_model.species('N2(2)').thermo.cp(298), 29083.8382)
@@ -969,56 +1001,28 @@ def test_perturb_enthalpy():
 
     original, modified = 87426041.87140828, 87526041.8714083
     assert almost_equal(model.species('H4N2(1)').thermo.h(0.1), original)
-    success = perturb_enthalpy(original_path=model_path, perturbed_path=perturbed_model_path, species_index=2)
+    perturbed_model = ct.Solution(model_path)
+    success = perturb_enthalpy(perturbed_model, species_index=2)
     assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
     assert almost_equal(perturbed_model.species('H4N2(1)').thermo.h(0.1), modified)
     assert almost_equal(modified - original, DELTA_H * 1e6)  # this is 0.1 kJ/mol in J/kmol units
-    if os.path.exists(perturbed_model_path):
-        os.remove(perturbed_model_path)
 
 
-def test_perturb_reaction_rate_coefficient():
+@pytest.mark.parametrize('reaction_index', [1, 2, 5], ids=['Arrhenius', 'falloff', 'pressure-dependent-Arrhenius'])
+def test_perturb_reaction_rate_coefficient(reaction_index):
     """
-    Test the ``perturb_reaction_rate_coefficient()`` function.
+    Test the ``perturb_reaction_rate_coefficient()`` function: the one rate coefficient changes, forward and reverse.
     """
     model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4.yaml')
-    perturbed_model_path = os.path.join(TEST_DATA_BASE_PATH, 'models', 'N2H4_perturbed.yaml')
-    original_model = ct.Solution(model_path)
-
-    # Test Simple Arrhenius
-    reaction_index = 1
-    original_A = original_model.reaction(reaction_index).rate.pre_exponential_factor
-    success = perturb_reaction_rate_coefficient(model_path, perturbed_model_path, reaction_index)
+    original_model, perturbed_model = ct.Solution(model_path), ct.Solution(model_path)
+    success = perturb_reaction_rate_coefficient(perturbed_model, reaction_index)
     assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
-    perturbed_A = perturbed_model.reaction(reaction_index).rate.pre_exponential_factor
-    assert almost_equal(perturbed_A, original_A * (1 + DELTA_K))
-
-    # Test Falloff reaction
-    reaction_index = 2
-    original_low_A = original_model.reaction(reaction_index).rate.low_rate.pre_exponential_factor
-    original_high_A = original_model.reaction(reaction_index).rate.high_rate.pre_exponential_factor
-    success = perturb_reaction_rate_coefficient(model_path, perturbed_model_path, reaction_index)
-    assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
-    perturbed_low_A = perturbed_model.reaction(reaction_index).rate.low_rate.pre_exponential_factor
-    perturbed_high_A = perturbed_model.reaction(reaction_index).rate.high_rate.pre_exponential_factor
-    assert almost_equal(perturbed_low_A, original_low_A * (1 + DELTA_K))
-    assert almost_equal(perturbed_high_A, original_high_A * (1 + DELTA_K))
-
-    # Test Pressure-Dependent Arrhenius
-    reaction_index = 5
-    original_rates = [rc[1].pre_exponential_factor for rc in original_model.reaction(reaction_index).rate.rates]
-    success = perturb_reaction_rate_coefficient(model_path, perturbed_model_path, reaction_index)
-    assert success is True
-    perturbed_model = ct.Solution(perturbed_model_path)
-    perturbed_rates = [rc[1].pre_exponential_factor for rc in perturbed_model.reaction(reaction_index).rate.rates]
-    for original_A, perturbed_A in zip(original_rates, perturbed_rates):
-        assert almost_equal(perturbed_A, original_A * (1 + DELTA_K))
-
-    if os.path.exists(perturbed_model_path):
-        os.remove(perturbed_model_path)
+    expected = np.ones(original_model.n_reactions)
+    expected[reaction_index] = 1 + DELTA_K
+    for model in (original_model, perturbed_model):
+        model.TPX = 1200, 1e6, np.ones(model.n_species)
+    for name in ('forward_rate_constants', 'reverse_rate_constants'):
+        np.testing.assert_allclose(getattr(perturbed_model, name), expected * getattr(original_model, name), rtol=1e-12)
 
 
 def test_get_h298():
@@ -1341,7 +1345,7 @@ def test_compute_idt_radical_resize_safe():
     numpy-2.x ``cannot resize`` SolutionArray error, and return a positive IDT."""
     model = ct.Solution('h2o2.yaml')
     model.TPX = 1100, 10 * 1e5, 'H2:2, O2:1, AR:4'
-    reactor = ct.IdealGasReactor(model)
+    reactor = ct.IdealGasReactor(model, clone=False)
     net = ct.ReactorNet([reactor])
     time_history = ct.SolutionArray(model, extra='t')
     t = 0.0
@@ -1624,7 +1628,7 @@ def test_forward_sa_skips_point_the_shared_detection_voids(caplog):
     At 800 K, 10 bar, phi = 1 on the reduced CH4 model, the point does not ignite within the horizon.
     Before R1, ``max_radical_dt`` selected O2(2), which never grows: the production path voided the point by the
     growth clause, while the forward SA path reported the first sample time (1.1095359569543538e-11 s) with 29
-    kinetic and 8 thermo coefficients. Under R1 the pick is CH3OO(26), whose d[X]/dt peaks in the last 10
+    kinetic and 8 thermo coefficients. Under R1 the pick is CH3OO(26), whose d[X]/dt peaks in the last 9
     samples, so the late-index clause voids it. Either way the forward path shares the production detection, so
     the point must be skipped: no crash (the call returns), no silent zero (no entry at all under 800 K, neither
     real nor zero coefficients), and one log line.
@@ -1729,30 +1733,41 @@ def test_forward_sa_raises_when_a_coefficient_cannot_be_read(error):
 
 def test_steepest_rise_rows_keeps_the_row_that_the_detection_selects():
     """Each kept index is the one ``_steepest_rise_index`` returns, with one row per series at most."""
-    times = [0.0, 1.0, 1.0, 2.5, 3.0]  # one zero time step
-    series = [[1.0, 2.0, 2.0, 5.0, 5.5],  # the steepest rise in the middle
-              [0.0, 3.0, 3.0, 4.0, 4.2],  # at the first sample
-              [0.0, 1.0, 1.0, 2.5, 2.5],  # slope 1 at samples 0 and 2: the first one wins
-              [0.0, 1.0, 2.0, 5.0, 9.0],  # at the zero time step
-              [0.0, 1.0, math.nan, 5.0, 9.0],  # the first NaN wins
-              [5.0, 4.0, 4.0, 2.5, 2.4]]  # no rise at all
-    rows = SteepestRiseRows(n_series=len(series))
-    for k, time_ in enumerate(times):
-        rows.update(time_, np.array([values[k] for values in series]), np.array([10.0 * k]))
-    expected = [_steepest_rise_index(np.array(times), np.array(values)) for values in series]
-    assert expected == [2, 0, 0, 1, 1, 1]
-    assert rows.indices.tolist() == expected
-    assert sorted(rows.rows) == [0, 1, 2]
-    assert [rows.row(index)[0] for index in expected] == [20.0, 0.0, 0.0, 10.0, 10.0, 10.0]
-    with pytest.raises(RuntimeError, match='No row was kept for sample 3'):
-        rows.row(3)
+    series = [[1.0, 2.0, 2.0, 5.0, 5.5],
+              [0.0, 3.0, 3.0, 4.0, 4.2],
+              [0.0, 1.0, 1.0, 2.5, 2.5],
+              [0.0, 1.0, 2.0, 5.0, 9.0],
+              [0.0, 1.0, math.nan, 5.0, 9.0],
+              [5.0, 4.0, 4.0, 2.5, 2.4]]
+
+    def follow(times):
+        rows = SteepestRiseRows(n_series=len(series))
+        for k, time_ in enumerate(times):
+            rows.update(time_, np.array([values[k] for values in series]), np.array([10.0 * k]))
+        expected = [_steepest_rise_index(np.array(times), np.array(values)) for values in series]
+        assert rows.indices.tolist() == expected
+        assert sorted(rows.rows) == sorted(set(expected))
+        assert [rows.row(index)[0] for index in expected] == [10.0 * index for index in expected]
+        return rows, expected
+
+    # Every step counts. In the order of the series: the steepest rise in the middle; at the first sample; slope 1 at samples 0
+    # and 2, of which the first one wins; at the last slope; the first NaN wins; no rise at all, the flat part.
+    rows, expected = follow([0.0, 1.0, 2.0, 3.5, 4.0])
+    assert expected == [2, 0, 0, 3, 1, 1]
+
+    # A zero step from sample 1 to sample 2: neither counts, so the first or the last slope is the steepest, and no NaN is seen.
+    rows, expected = follow([0.0, 1.0, 1.0, 2.5, 3.0])
+    assert expected == [0, 0, 0, 3, 3, 3]
+    with pytest.raises(RuntimeError, match='No row was kept for sample 2'):
+        rows.row(2)
 
 
 @pytest.mark.parametrize('criterion, n_series', [('max_dTdt', 1), ('max_dOHdt', 1), ('max_radical_dt', None)])
 def test_forward_sa_reports_the_row_of_the_ignition_sample(criterion, n_series):
     """
-    On a real point, 1600 K, the coefficients reported are those read at the detection's own sample, and each series'
-    kept index is the steepest rise of the stored trace. A recorder keeps every row, which the product does not.
+    On a real point, 1600 K, the coefficients reported are those read at the detection's own sample, divided by minus
+    the slope of the observable there, the enthalpies per kJ/mol; and each series' kept index is the steepest rise of
+    the stored trace. A recorder keeps every row, which the product does not.
     """
     adapter = _ch4_phi1_adapter(criterion, [1600.0])
     adapter.simulate()
@@ -1776,8 +1791,9 @@ def test_forward_sa_reports_the_row_of_the_ignition_sample(criterion, n_series):
         returned, _ = _run_forward_sa_with_spy(adapter)
     (_, kinetics_sa, thermo_sa, detection), = returned.values()
     (rows,), (trace,) = recorded, traces
-    row = rows.every_row[detection.index]
     n_reactions = adapter.num_ct_reactions
+    row = rows.every_row[detection.index] / -detection.observable_slope
+    row[n_reactions:] *= 1e6
     assert kinetics_sa == {i: v for i, v in enumerate(row[:n_reactions]) if abs(v) > 1e-20}
     assert thermo_sa == {i: v for i, v in enumerate(row[n_reactions:]) if abs(v) > 1e-20}
     assert len(kinetics_sa) > 0 and len(thermo_sa) > 0
@@ -1942,7 +1958,7 @@ REFUSAL_LIMIT_GRID = [780.0, 800.0, 1200.0, 1400.0, 1600.0]
 REFUSAL_LIMIT_LIST = [{'reactor': 0, 'T': 780.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'BELOW_RADICAL_FLOOR',
                        'refusal': 'peak under MIN_RADICAL_PEAK_MOLE_FRACTION', 'horizon_ended': True},
                       {'reactor': 1, 'T': 800.0, 'P': 10.0, 'phi': 1.0, 'refusal_name': 'LATE_INDEX',
-                       'refusal': 'steepest rise in the last 10 samples', 'horizon_ended': True}]
+                       'refusal': 'steepest rise in the last 9 samples', 'horizon_ended': True}]
 
 
 def test_refusal_limit_above_the_share_passes_and_lists_the_refused_points():
@@ -2011,7 +2027,7 @@ def test_refusal_limit_does_not_count_perturbed_runs():
     """At a limit of 0, ``worker`` still returns the refusal of its perturbed run as data and raises nothing."""
     adapter, path = _refusal_limit_adapter([800.0, 1600.0], limit=0)
     os.makedirs(adapter.paths['SA'], exist_ok=True)
-    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.t3,
                     adapter.paths, adapter.rmg, adapter.logger, atol=adapter.atol, rtol=adapter.rtol)
     assert result.perturbed is True
     assert result.refusals == {(0, 1.0, 10.0, 800.0): (Refusal.LATE_INDEX, True)}
@@ -2221,7 +2237,7 @@ def test_worker_defaults_to_cantera_idt():
     adapter = _idt_grid_adapter(4, ('methane', 'C'), [1600, 1600])
     adapter.simulate()
     os.makedirs(adapter.paths['SA'], exist_ok=True)
-    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.paths['SA'], adapter.t3,
+    result = worker(('kinetics', 0), adapter.paths['cantera annotated'], adapter.t3,
                     adapter.paths, adapter.rmg, adapter.logger, delta_k=0, atol=adapter.atol, rtol=adapter.rtol)
     assert result.idt[0][1.0][10.0][1600.0] == pytest.approx(adapter.reactor_idt_dict[0][1.0][10.0][1600.0], rel=1e-6)
 
@@ -2366,7 +2382,7 @@ def test_forward_sa_reports_a_point_read_at_another_species_ignition(caplog):
     """
     NH3, 1500 K, 1 bar, phi in {0.5, 1.0}, ``max_radical_dt``: the median point (phi = 1.0) prescans OH(27), which
     the forward SA path holds as the reactor's observable. At phi = 0.5 the point's own pick is NO(14), which
-    outpeaks OH in the lean mixture, so that row is d ln[OH(27)]/d ln p read at NO(14)'s ignition time. Both points
+    outpeaks OH in the lean mixture, so that row says how OH(27) moves in time at NO(14)'s ignition time. Both points
     ignite (counted first); the row is kept, one info line names the point, one warning per reactor carries the
     count, and the run report records the observable and each point's ``idt_species``. The sensitivity extraction
     is skipped (see ``_detection_only_forward_point``); the prescan, detection and reporting are real.
@@ -2436,15 +2452,18 @@ def _run_brute_force(adapter: CanteraIDT, worker_function=worker) -> tuple[dict,
         tuple[dict, dict, list]: The untruncated coefficients and the report, both as written to disk, and one
         ``(kind, index, T)`` for every perturbed integration.
     """
-    integrate, integrations = CanteraIDT._integrate_point, list()
+    integrate, integrations, started = CanteraIDT._integrate_point, list(), list()
+
+    def noted_worker(task, *args, **kwargs):
+        started.append(task)
+        return worker_function(task, *args, **kwargs)
 
     def spy(self, *args, **kwargs):
-        kind, index = os.path.basename(kwargs['infile']).removesuffix('.yaml').split('_')
-        integrations.append((kind, int(index), kwargs['t']))
+        integrations.append((*started[-1], kwargs['t']))
         return integrate(self, *args, **kwargs)
 
     with patch('t3.simulate.cantera_idt.cf.ProcessPoolExecutor', _InlineExecutor), \
-            patch('t3.simulate.cantera_idt.worker', worker_function), \
+            patch('t3.simulate.cantera_idt.worker', noted_worker), \
             patch.object(CanteraIDT, '_integrate_point', spy):
         adapter._get_sa_coefficients_brute_force()
     return read_yaml_file(adapter.paths['SA IDT dict']), read_yaml_file(adapter.paths['SA IDT report']), integrations

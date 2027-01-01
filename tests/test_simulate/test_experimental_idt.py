@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
+from unittest import mock
 
 import cantera as ct
 import numpy as np
@@ -309,7 +310,8 @@ def test_rcm_volume_history_ignition_does_not_depend_on_time_origin():
     point['volume_history']['time']['values'] = [5.0, 6.0, 7.0, 25.0]
     shifted = adapter._compare_versioned_experiment({'version': 1, 'points': [point]})
     assert original['n_matched'] == shifted['n_matched'] == 1
-    assert shifted['points'][0]['idt_sim'] == pytest.approx(original['points'][0]['idt_sim'], rel=1e-6)
+    # An input that differs in its last digit alone moves this time by some 1e-6, since the solver then takes other steps.
+    assert shifted['points'][0]['idt_sim'] == pytest.approx(original['points'][0]['idt_sim'], rel=1e-4)
 
 
 def test_rcm_volume_history_long_tail_does_not_hide_fast_ignition():
@@ -637,7 +639,7 @@ def test_pressure_trace_derivative_criteria_have_hand_known_answers(criterion_ty
     ],
 )
 def test_temperature_trace_peak_criteria_have_hand_known_answers(criterion_type, expected):
-    """The peak is 4 at 3 s and its rising-side half-value crossing is exactly 2 s."""
+    """The peak is 4 at 3 s, and half of the rise, from 0 to 4, is reached at exactly 2 s."""
     times = [0.0, 1.0, 2.0, 3.0, 4.0]
     temperature = [0.0, 1.0, 2.0, 4.0, 3.0]
 
@@ -795,6 +797,126 @@ def _compare(adapter: CanteraIDT, tmp_path, points: list[dict]) -> dict:
     path = tmp_path / 'points.yaml'
     path.write_text(yaml.safe_dump({'version': 1, 'points': points}))
     return adapter.compare_with_experiment(str(path))
+
+
+def _shock_tube_points(criterion: str, conditions: list[tuple[float, float]]) -> list[dict]:
+    """Return one point for each temperature and pressure [bar], for a criterion on the temperature."""
+    points = list()
+    for temperature, pressure in conditions:
+        point = _point()
+        point['temperature']['value'], point['pressure']['value'] = temperature, pressure
+        point['ignition_definition']['type'] = criterion
+        points.append(point)
+    return points
+
+
+@pytest.mark.parametrize('criterion, expected', [('d/dt max', [6.684e-3, 3.385e-3, 1.794e-3, 0.9761e-3, 0.5402e-3]),
+                                                 ('d/dt max extrapolated', None)])
+def test_ignition_time_long_before_the_end_is_compared(tmp_path, criterion, expected):
+    """Points that ignite within 7 ms of a run of 1 s are compared, though most samples are just after the ignition."""
+    conditions = [(temperature, 40.0) for temperature in (1000.0, 1050.0, 1100.0, 1150.0, 1200.0)]
+    result = _compare(_adapter(), tmp_path, _shock_tube_points(criterion, conditions))
+    assert [point['refusal'] for point in result['points']] == [None] * 5
+    if expected is not None:
+        assert [point['idt_sim'] for point in result['points']] == pytest.approx(expected, rel=1e-3)
+
+
+def test_ignition_time_at_a_tight_tolerance_is_compared(tmp_path):
+    """At an absolute tolerance of 1e-20 the samples stand even closer together after the ignition: 14 of 14 points are compared."""
+    conditions = [(1000.0 + 50.0 * i, pressure) for pressure in (10.0, 40.0) for i in range(7)]
+    made = _adapter()
+    adapter = CanteraIDT(t3={}, rmg=made.rmg, paths=made.paths, logger=None, atol=1e-20)
+    result = _compare(adapter, tmp_path, _shock_tube_points('d/dt max', conditions))
+    refused = [condition for condition, point in zip(conditions, result['points']) if point['refusal'] is not None]
+    assert refused == [] and result['n_matched'] == 14
+
+
+@pytest.mark.parametrize('make_point, stand_in, marked', [(_point, None, False), (_point, 0.3, True),
+                                                          (_rcm_history_point, 0.3, False)],
+                         ids=['whole_ignition', 'part_of_0.3', 'volume_history'])
+def test_first_stage_mark_of_an_experimental_point(tmp_path, monkeypatch, make_point, stand_in, marked):
+    """
+    The record of a point has the part of full reaction, and under a half of it a mark, with one warning in T3's log. A
+    point with a volume history has none of it, since its compression heats it too.
+    """
+    adapter = _adapter()
+    adapter.logger = mock.MagicMock()
+    if stand_in is not None:
+        monkeypatch.setattr(adapter, '_part_of_full_reaction', lambda *args: (500.0, stand_in))
+    result = _compare(adapter, tmp_path, [make_point()])
+    (record,) = result['points']
+    assert record['refusal'] is None and result['rmse_log'] == abs(record['log10_error'])
+    assert record.get('partial_ignition') is (True if marked else None)
+    if make_point is _rcm_history_point:
+        assert 'highest_rise' not in record and 'part_of_full_reaction' not in record
+    elif stand_in is None:
+        assert record.get('part_of_full_reaction') == pytest.approx(1, abs=0.02) and record['highest_rise'] > 1000
+    else:
+        assert (record['highest_rise'], record['part_of_full_reaction']) == (500.0, stand_in)
+    warnings = [call.args[0] for call in adapter.logger.warning.call_args_list]
+    assert len(warnings) == marked
+    if marked:
+        assert 'point 1 ' in warnings[0] and 'first of two stages' in warnings[0]
+        assert 'sensitivity.max_idt' in warnings[0]
+
+
+def test_first_stage_mark_of_an_experimental_point_whose_run_ended_too_early(tmp_path):
+    """
+    The run of a point ends at 0.3 ms, between the two stages. The time is that of the first one, as before, and one run
+    is made: the comparison only marks it.
+    """
+    point = _point()
+    point['temperature']['value'], point['idt'] = 1300.0, {'value': 0.01, 'units': 'ms'}
+    point['ignition_definition'] = {'target': 'OH', 'type': 'd/dt max'}
+    adapter = _adapter()
+    adapter.logger, adapter.max_idt = mock.MagicMock(), 3e-4
+    with mock.patch.object(adapter, '_integrate_point', side_effect=adapter._integrate_point) as integrate:
+        (record,) = _compare(adapter, tmp_path, [point])['points']
+    assert integrate.call_count == 1
+    assert record['refusal'] is None and record['idt_sim'] == pytest.approx(1.27e-4, rel=0.02)
+    assert record.get('partial_ignition') is True and record['part_of_full_reaction'] < 0.05
+    ((line,),) = [call.args for call in adapter.logger.warning.call_args_list]
+    assert 'to 0.0003 s' in line
+
+
+def _compare_trace(tmp_path, monkeypatch, history: ct.SolutionArray, criterion: str) -> dict:
+    """Compare one point whose simulation returns the given trace, and return its record."""
+    adapter = _adapter()
+    monkeypatch.setattr(adapter, 'simulate_idt_for_a_point', lambda **kwargs: history)
+    return _compare(adapter, tmp_path, _shock_tube_points(criterion, [(1200.0, 10.0)]))['points'][0]
+
+
+def test_ignition_time_of_a_run_cut_in_the_ignition_is_refused(tmp_path, monkeypatch):
+    """A run that ends at its steepest rise, or five samples after it, did not show that this is the ignition."""
+    adapter = _adapter()
+    mixture = {'methane(1)': 0.095057, 'O2(2)': 0.190114, 'N2': 0.714829}
+    history = adapter.simulate_idt_for_a_point(r=0, t=1200.0, p=10.0, x=mixture, phi=None, infile=adapter.paths['cantera annotated'],
+                                               save_fig=False, max_idt=1.0, apparatus='shock tube', return_time_history=True)
+    steepest = int(np.argmax(np.gradient(history.T, history.t)))
+    assert history.t[steepest] == pytest.approx(2.62e-3, rel=1e-2) and len(history.t) > steepest + 100
+    for criterion in ('d/dt max', 'd/dt max extrapolated', '1/2 max'):
+        for more_samples in (0, 5):
+            point = _compare_trace(tmp_path, monkeypatch, history[:steepest + 1 + more_samples], criterion)
+            assert point['refusal']['reason'] == 'ignition not resolved', (criterion, more_samples)
+            assert point['idt_sim'] is None
+
+
+@pytest.mark.parametrize('criterion, expected', [('max', None), ('1/2 max', 1.0502e-3)])
+def test_ignition_time_of_a_trace_whose_last_samples_are_far_apart(tmp_path, monkeypatch, criterion, expected):
+    """
+    A made-up trace, highest at its last sample: 40 samples, of which the last three are flat and the last four are not.
+    For half of the rise, at 1650 K, the end is the last three samples. For the maximum itself it is the last tenth, so
+    that its time, 1 s, is refused.
+    """
+    times = np.concatenate((np.linspace(0, 1e-3, 20), np.linspace(1.1e-3, 1e-2, 17), [0.95, 0.975, 1.0]))
+    temperatures = np.concatenate((np.full(20, 300.0), np.linspace(2990.0, 2995.0, 17), [2999.99, 2999.995, 3000.0]))
+    history = ct.SolutionArray(ct.Solution(_adapter().paths['cantera annotated']), len(times), extra={'t': times})
+    history.TPX = temperatures, 1e6, {'N2': 1.0}
+    point = _compare_trace(tmp_path, monkeypatch, history, criterion)
+    if expected is None:
+        assert point['refusal']['reason'] == 'ignition not resolved'
+    else:
+        assert point['refusal'] is None and point['idt_sim'] == pytest.approx(expected, rel=1e-4)
 
 
 def _errors(caplog) -> list[str]:

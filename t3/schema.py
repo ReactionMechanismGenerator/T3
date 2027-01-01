@@ -190,6 +190,7 @@ class ExperimentalIDTRefusalReason(str, Enum):
     target_species_absent = 'target species absent'
     ambiguous_species = 'ambiguous species'
     ignition_not_resolved = 'ignition not resolved'
+    event_apart_from_heating = 'target event apart from the heating'
     simulation_failed = 'simulation failed'
 
 
@@ -445,9 +446,19 @@ class T3Sensitivity(BaseModel):
     A class for validating input.T3.sensitivity arguments
     """
     adapter: Annotated[str, Field(max_length=255)] | None = 'CanteraConstantTP'
-    atol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-6
+    # None: by the adapter, each names its own default. A value goes to every adapter.
+    atol: Annotated[float, Field(gt=0, lt=1e-1)] | None = None
     rtol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-4
+    # If a run with sensitivities crawls or stands still, a closed reactor with the energy on runs once more, with atol
+    # times this.
+    atol_second_try_factor: Annotated[float, Field(gt=1, allow_inf_nan=False)] = 100
+    # Compare the coefficients of the chosen parameters with finite differences. After a first try it reports, and the
+    # choice stays. After a second try, see atol_second_try_factor, T3 does not use them if there is a mismatch.
+    check_coefficients: bool = True
     global_observables: list[Annotated[str, Field(min_length=2, max_length=3)]] | None = None
+    # The smallest size of a coefficient by which T3 takes a parameter. For an observable x it is d ln(x) / d ln(k), and
+    # for reactions alone: the species are ranked by enthalpy without a threshold. For the ignition delay, by either
+    # idt_sa_method, it is d ln(IDT) / d ln(k) for reactions and d ln(IDT) / dH for species, with H in kJ/mol.
     SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] = 0.01
     max_sa_workers: Annotated[int, Field(ge=1)] = 24
     pdep_SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] | None = 0.001
@@ -468,8 +479,12 @@ class T3Sensitivity(BaseModel):
     # of progress at ignition; None is all. `strict=True` refuses `true`, which would otherwise validate as 1.
     idt_sa_top_rop_reactions: Annotated[int, Field(ge=0, strict=True)] | None = None
     idt_sa_top_rop_species: Annotated[int, Field(ge=0, strict=True)] | None = None
+    # A forward IDT run with sensitivities ends when it has reached the known ignition time and the slope of the watched
+    # series is below this part of its largest value. None runs to max_idt.
+    idt_sa_end_slope: Annotated[float, Field(gt=0, lt=1)] | None = 0.1
     # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
-    # A horizon ending between two heat-release stages is not detected; set it well above the longest expected IDT.
+    # A point whose run ends with under half of the temperature rise at full reaction, e.g. between two heat-release
+    # stages, runs again to 10 and then to 100 times this end; a larger value saves these runs.
     max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
     # An IDT simulation fails when more than this fraction of its working points is refused; 1 never fails. It is the
     # default because points that do not ignite are the right answer on a cold or low-pressure grid.
@@ -740,7 +755,7 @@ class RMGReactor(BaseModel):
     P: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     V: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     termination_conversion: dict[str, Annotated[float, Field(gt=0, lt=1)]] | None = None
-    termination_time: tuple[Annotated[float, Field(gt=0)], TerminationTimeEnum] | None = None
+    termination_time: tuple[Annotated[float, Field(gt=0, allow_inf_nan=False)], TerminationTimeEnum] | None = None
     termination_rate_ratio: Annotated[float, Field(gt=0, lt=1)] | None = None
     conditions_per_iteration: Annotated[int, Field(gt=0)] = 12
     idt_mode: IDTModeEnum = IDTModeEnum.matrix
@@ -791,10 +806,13 @@ class RMGReactor(BaseModel):
     @classmethod
     def check_v(cls, value, info: ValidationInfo):
         """RMGReactor.V validator"""
+        reactor_type = info.data.get('type')
+        if reactor_type and 'liquid' in reactor_type and isinstance(value, list):
+            raise ValueError(f'A volume range cannot be specified for a liquid-phase reactor: RMG takes the volume '
+                             f'from the concentrations, so all points of the range would be the same run. Got: {value}.')
         if isinstance(value, list) and len(value) < 2:
             raise ValueError(f'When specifying the volume as a list, at least two values are required,\n'
                              f'got {len(value)} values: {value}.')
-        reactor_type = info.data.get('type')
         if reactor_type and 'liquid' in reactor_type and value is None:
             raise ValueError('The reactor volume must be specified for a liquid-phase reactor.')
         if reactor_type and 'gas' in reactor_type and value is not None:

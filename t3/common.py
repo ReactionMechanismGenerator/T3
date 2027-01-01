@@ -4,6 +4,8 @@ t3 common module
 
 import re
 import datetime
+import itertools
+import math
 import os
 import string
 
@@ -21,6 +23,24 @@ SCRATCH_BASE_PATH = os.path.join(t3_path, 'tests', 'scratch')
 IPYTHON_SIMULATOR_EXAMPLES_PATH = os.path.join(t3_path, 'ipython', 'simulator_adapter_examples')
 PROJECTS_BASE_PATH = os.path.join(t3_path, 'Projects')
 VALID_CHARS = "-_=.,%s%s" % (string.ascii_letters, string.digits)
+
+# The default absolute tolerances of the sensitivity coefficients; each simulate adapter names its own. At a given temperature the
+# coefficients of a trace radical are about 1, and the leading ones can be noise at 1e-6, and in a cold run still at 1e-12. A stirred
+# reactor stands at its steady state for many residence times, where the solver crawls at a tighter value than 1e-12, and its
+# leading ones are right at that. With the energy on, those in the front of an ignition are 200 to 1,000,000, far above such noise,
+# and at a tight tolerance the solver can crawl for hours after it.
+SA_ATOL_FIXED_TEMPERATURE = 1e-14  # A closed reactor.
+SA_ATOL_STIRRED = 1e-12
+SA_ATOL_ENERGY_ON = 1e-6
+SA_ATOL_RMG = 1e-6  # Not measured.
+# At a tolerance that is tighter than these, a run of the same kind of reactor may take a very long time.
+SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL = 1e-16
+SA_ATOL_STIRRED_MAY_CRAWL = 1e-12
+SA_ATOL_ENERGY_ON_MAY_CRAWL = 1e-9
+
+# The loosest absolute tolerance of the solver itself in a Cantera run with the energy on: at 1e-16 it now and then lost the time of the
+# ignition on one model of 184 species (n-octane, 20 bar, 750.00 to 750.15 K), and at 1e-18 and tighter it did not.
+ATOL_ENERGY_ON = 1e-20
 
 # The master-equation methods T3 knows how to ask Arkane for, mapping the shorthand a user writes
 # in ``T3.sensitivity.ME_methods`` to Arkane's own name for it. It lives here rather than beside
@@ -248,11 +268,13 @@ def get_values_within_range(value_range: int | float | list | tuple,
     """
     Get evenly dispersed values within a given range.
     If ``value_range`` is a number, the function returns it as a single-entry list.
+    More than two values are no range, and are returned as they are, in their order.
 
     Args:
          value_range (Union[list, tuple]): A range of values, represented by two numbers (min, max).
          num (int): The number of desired repetitions within the value range.
-         use_log_scale (bool, optional): Whether to disperse the points logarithmically (e.g., 0.1, 1, 10, 100).
+         use_log_scale (bool, optional): Whether to disperse the points evenly in the logarithm, both ends included
+                                         (e.g., 1, 10, 100), a single point in the middle.
                                          If not, points are dispersed linearly (e.g., 0, 5, 10).
 
     Returns:
@@ -262,14 +284,42 @@ def get_values_within_range(value_range: int | float | list | tuple,
         return [value_range] if isinstance(value_range, (int, float)) else value_range
     if num <= 0:
         raise ValueError(f'num must be a positive value, got: {num}')
-    min_val = min(value_range)
+    if len(value_range) > 2:
+        return list(value_range)
+    min_val, max_val = min(value_range), max(value_range)
     if use_log_scale:
-        max_val = max(value_range)
-        return [min_val * 10 ** i for i in range(num) if min_val * 10 ** i <= max_val]
+        return np.geomspace(min_val, max_val, num=num).tolist() if num > 1 else [math.sqrt(min_val * max_val)]
     interval = get_interval(value_range=value_range, num=num)
     if num <= 2:
         return [min_val + (i + 1) * interval for i in range(num)]
     return [min_val + i * interval for i in range(num)]
+
+
+def expand_amounts(species: list[dict],
+                   options: dict,
+                   ) -> list[dict]:
+    """
+    Turn the amounts of the input species, some of which may be ranges, into the mixtures to simulate.
+
+    Args:
+        species (list[dict]): The input species, each with a ``label`` and a ``concentration``.
+        options (dict): The ``t3.options`` block, which says how many amounts a range has and how ranges are combined.
+
+    Returns:
+        list[dict]: One dictionary per mixture. Keys are the labels of all species in the order of the input,
+                    values are their amounts. Without a range there is one mixture.
+    """
+    amounts = {spc['label']: spc['concentration'] for spc in species}
+    ranges = {label: get_values_within_range(amount, num=options['num_sa_per_concentration_range'])
+              for label, amount in amounts.items() if isinstance(amount, (list, tuple))}
+    if len(ranges) == 2 and options['modify_concentration_ranges_in_reverse']:
+        first, second = ranges.values()
+        combinations = zip(first, second[::-1])
+    elif ranges and options['modify_concentration_ranges_together']:
+        combinations = zip(*ranges.values())
+    else:
+        combinations = itertools.product(*ranges.values())
+    return [{**amounts, **dict(zip(ranges, combination))} for combination in combinations]
 
 
 def get_interval(value_range: list | tuple,
@@ -292,50 +342,6 @@ def get_interval(value_range: list | tuple,
     """
     num_of_intervals = num + 1 if num <= 2 else num - 1
     return (max(value_range) - min(value_range)) / num_of_intervals
-
-
-def get_chem_to_rmg_rxn_index_map(chem_annotated_path: str) -> dict[int, int]:
-    """
-    Get a dictionary that maps "Chemkin" reaction indices to "RMG" reaction indices.
-    A Chemkin file counts duplicate reactions by design, while RMG treats duplicate reactions as a single reaction
-    with two rate coefficients (or more) that are summed up.
-    When T3 reads the reactions from an RMG run, it gets N reactions, N being the number of reactions by the RMG count.
-    However, when RMG performs SA, it gives the Chemkin reaction index to each rate coefficient it perturbs
-    (it actually perturbs each of the duplicate reaction rate coefficients).
-
-    An example Chemkin file that highlights the different indexing:
-
-        ! Reaction index: Chemkin #4; RMG #4
-        ! Library reaction: primaryH2O2
-        ! Flux pairs: O2(2), HO2(8); H2(5), HO2(8); O2(2), HO2(8);
-        O2(2)+O2(2)+H2(5)=HO2(8)+HO2(8)                     2.000000e+17 0.000     25.830
-
-        ! Reaction index: Chemkin #5; RMG #5
-        ! Library reaction: primaryH2O2
-        HO2(8)+HO2(8)=O2(2)+H2O2(9)                         1.030000e+14 0.000     11.040
-        DUPLICATE
-        ! Reaction index: Chemkin #6; RMG #5
-        ! Library reaction: primaryH2O2
-        HO2(8)+HO2(8)=O2(2)+H2O2(9)                         1.940000e+11 0.000     -1.409
-        DUPLICATE
-
-        ! Reaction index: Chemkin #7; RMG #6
-        ! Library reaction: primaryH2O2
-        ! Flux pairs: HO2(8), O2(2); OH(10), H2O(6);
-        OH(10)+HO2(8)=O2(2)+H2O(6)                          2.140000e+06 1.650     2.180
-
-    Returns:
-        Dict[int, int]: A map between Chemkin to RMG reaction indices.
-    """
-    rxn_map = dict()
-    if os.path.isfile(chem_annotated_path):
-        with open(chem_annotated_path) as f:
-            lines = f.readlines()
-        for line in lines:
-            if 'Reaction index:' in line:
-                splits = line.split()
-                rxn_map[int(splits[4].split('#')[1].split(';')[0])] = int(splits[-1].split('#')[1])
-    return rxn_map
 
 
 def get_observable_label_from_header(header: str) -> str:
@@ -442,7 +448,7 @@ def sa_dict_to_yaml(sa_dict: dict,
     return result
 
 
-def sa_dict_from_yaml(raw: dict) -> dict:
+def sa_dict_from_yaml(raw: dict) -> dict | None:
     """
     Convert a YAML-loaded SA dictionary back into the in-memory format
     expected by T3 (with numpy arrays for coefficient data).
@@ -455,8 +461,11 @@ def sa_dict_from_yaml(raw: dict) -> dict:
                     ``sa_coefficients.yml`` file.
 
     Returns:
-        dict: An SA dictionary with per-condition lists.
+        dict | None: An SA dictionary with per-condition lists. ``None`` if the
+                     metadata have ``no_coefficients``: the simulation gave none.
     """
+    if 'no_coefficients' in raw.get('metadata', dict()):
+        return None
     sa_dict: dict[str, list] = {'time': [], 'kinetics': [], 'thermo': []}
 
     if 'conditions' in raw:

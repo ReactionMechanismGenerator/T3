@@ -5,6 +5,7 @@ Used to run mechanism analysis with Cantera as ideal gases in a batch reactor at
 
 import cantera as ct
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 
@@ -16,10 +17,13 @@ class CanteraConstantTP(CanteraBase):
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
+    supports_sa_check = True
 
     def create_reactor(self):
         """Create a constant-pressure reactor with the energy equation disabled (constant T)."""
-        return ct.IdealGasConstPressureReactor(self.model, energy='off')
+        return ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """

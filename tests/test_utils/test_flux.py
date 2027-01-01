@@ -118,11 +118,25 @@ def test_jsr_physics_and_profiles(hocho_simulation_data):
     assert almost_equal(profiles[keys[2]]['P'], 1.0e5, places=2)
     assert profiles[keys[0]]['T'] == 1000.0
     assert isinstance(profiles[keys[1]]['X'], dict)
-    assert almost_equal(profiles[keys[1]]['X']['CO(8)'], 7.53994e-6)
-    assert almost_equal(profiles[keys[1]]['X']['HOCHO(1)'], 0.99998358)
+    # The steady state, from Cantera alone on the model with joined thermo (as it is: 0.0662054 and 0.7587960).
+    assert almost_equal(profiles[keys[1]]['X']['CO(8)'], 0.0662074, places=6)
+    assert almost_equal(profiles[keys[1]]['X']['HOCHO(1)'], 0.7587831, places=6)
     assert len(profiles[keys[1]]['X']) == 152
     assert len(profiles[keys[1]]['ROPs']) == 152
     assert len(profiles[keys[1]]['ROPs']['H(3)']) == 842
+
+
+@pytest.mark.parametrize('time, name', [(float('nan'), 'nan'), (float('inf'), 'inf'), (0, '0'), (-1.0, '-1.0'), (1e307, '1e+307')])
+def test_jsr_refuses_a_time_that_is_not_finite_before_the_first_run(monkeypatch, time, name):
+    """All residence times are looked at before the first one runs: here the second one is not finite, or 100 times it is not."""
+    def run(**_):
+        raise AssertionError('a reactor was made')
+
+    monkeypatch.setattr(flux, 'set_jsr', run)
+    gas = ct.Solution(os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml'))
+    with pytest.raises(ValueError, match='residence time') as error:
+        flux.run_jsr(gas=gas, times=[0.5, time], composition={'N2': 1.0}, T=1000, P=1)
+    assert f'time: {name}. ' in str(error.value)
 
 
 def test_pfr_physics_and_profiles():
@@ -527,10 +541,12 @@ def test_get_flux_graph(hocho_simulation_data):
             assert nodes_to_explore == {'H2(4)', '2 H3N2(6)', 'ammonia(9)', 'H(3)', 'H2N2(7)', '2 NH2(5)',
                                         'HN2(10)', 'N2(2)', 'NH2(5)', 'H3N2(6)'}
             assert almost_equal(min_rop, 5.14e-14, ratio=100)
-            assert almost_equal(max_rop, 20.3659, places=3)
-            assert list(flux_graph.keys()) == ['H4N2(1)', 'NH2(5)', 'HN2(10)', 'H(3)', 'H2N2(7)', 'H2(4)', 'ammonia(9)', 'H3N2(6)']
+            # The steady state, from Cantera alone on the model with joined thermo (as it is: 0.2197975).
+            assert almost_equal(max_rop, 0.2197982, places=6)
+            assert list(flux_graph.keys()) == ['H4N2(1)', 'NH2(5)', 'HN2(10)', 'N2(2)', 'H(3)', 'H2N2(7)', 'H2(4)', 'ammonia(9)',
+                                               'H3N2(6)']
             assert flux_graph['H4N2(1)']['H4N2(1) + NH2(5) <=> H3N2(6) + ammonia(9)'][0] == ['H3N2(6)', 'ammonia(9)']
-            assert almost_equal(flux_graph['H4N2(1)']['H4N2(1) + NH2(5) <=> H3N2(6) + ammonia(9)'][1], -1.0)
+            assert almost_equal(flux_graph['H4N2(1)']['H4N2(1) + NH2(5) <=> H3N2(6) + ammonia(9)'][1], -0.5039058, places=6)
         all_rop_values = list()
         for rxn_dict in flux_graph.values():
             for rxn, value in rxn_dict.items():
