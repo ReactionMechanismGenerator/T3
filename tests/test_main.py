@@ -5872,7 +5872,8 @@ def make_species_of_a_stopped_arc_run() -> list[ARCSpecies]:
     ethane.rotors_dict[0].update({'success': True, 'symmetry': 3})
     ts = ARCSpecies(label='TS0', is_ts=True, multiplicity=2, charge=0, xyz=[H_TRANSFER_XYZ])
     ts.final_xyz, ts.chosen_ts, ts.chosen_ts_method = str_to_xyz(H_TRANSFER_XYZ), 0, 'user guess 0'
-    ts.ts_checks['freq'], ts.ts_adapter_failures = True, [{'method': 'autotst', 'cause': 'no guess'}]
+    ts.ts_checks['freq'] = True
+    ts.ts_adapter_failures = [{'adapter': 'autotst', 'exception_type': 'ValueError', 'message': 'no guess'}]
     return [water, ethane, ts]
 
 
@@ -5910,6 +5911,33 @@ def test_a_resumed_arc_run_keeps_what_arc_had_computed(minimal_project_directory
     assert alone[2]['chosen_ts'] == 0 and alone[2]['ts_adapter_failures']
     assert [spc.as_dict() for spc in got['species']] == alone
     assert got['reactions'] == [reaction]
+
+
+def test_a_resumed_arc_run_passes_arcs_own_constructor(minimal_project_directory, monkeypatch):
+    """
+    ARC's own constructor takes a restart file in the form that ARC writes, with a species that has an energy and a
+    transition state for which a search adapter failed. Only ARC's execution is left out: no job is started and no
+    server is asked.
+    """
+    t3 = run_minimal(project_directory=minimal_project_directory, iteration=1, set_paths=True)
+    species = [ARCSpecies(label='CH4', smiles='C'), ARCSpecies(label='H', smiles='[H]'),
+               ARCSpecies(label='CH3', smiles='[CH3]'), ARCSpecies(label='H2', smiles='[H][H]')]
+    water, _, ts = make_species_of_a_stopped_arc_run()
+    reaction = ARCReaction(label='CH4 + H <=> CH3 + H2', ts_label='TS0', r_species=species[:2], p_species=species[2:])
+    stopped = t3_main.ARC(project='T3', project_directory=t3.paths['ARC'], species=[water, *species, ts],
+                          reactions=[reaction], ess_settings={'gaussian': ['local']}, level_of_theory='wb97xd/def2tzvp')
+    save_yaml_file(path=t3.paths['ARC restart'], content=stopped.as_dict())
+    resumed = []
+    monkeypatch.setattr(t3_main.ARC, 'execute', lambda self: resumed.append(self))
+    t3.run_arc(input_file_path=t3.paths['ARC restart'])
+    arc, = resumed
+    assert arc is not stopped
+    assert [spc.label for spc in arc.species] == ['s0_water', 'CH4', 'H', 'CH3', 'H2', 'TS0']
+    assert (arc.species[0].e_elect, arc.species[0].final_xyz) == (-2.0e5, str_to_xyz(WATER_XYZ))
+    assert arc.species[-1].ts_adapter_failures == [
+        {'adapter': 'autotst', 'exception_type': 'ValueError', 'message': 'no guess'}]
+    assert (arc.species[-1].chosen_ts, arc.species[-1].final_xyz) == (0, str_to_xyz(H_TRANSFER_XYZ))
+    assert [(rxn.label, rxn.ts_label) for rxn in arc.reactions] == [('CH4 + H <=> CH3 + H2', 'TS0')]
 
 
 def test_a_resumed_arc_run_goes_on_with_an_optimized_species(minimal_project_directory, monkeypatch):
