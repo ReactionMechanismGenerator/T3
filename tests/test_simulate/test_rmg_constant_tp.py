@@ -1116,13 +1116,17 @@ def test_a_list_of_pressures_that_no_reactor_can_use_is_named():
     assert 'P_list' in warnings[0]
 
 
-def _run_rmg(folder, pressure, **sensitivity):
+def _run_rmg(folder, pressure, amounts=None, **sensitivity):
     """Run RMG's own simulation on the small H2 model at 1200 K, and get the last coefficients of OH per condition."""
     shutil.copytree(os.path.join(TEST_DIR, 'iteration_0', 'RMG'), folder / 'iteration_0' / 'RMG')
     t3 = run_minimal(project_directory=str(folder))
     t3.set_paths()
     t3.rmg['reactors'][0].update(T=1200.0, P=pressure, termination_conversion=None, termination_time=(0.01, 's'))
     t3.t3['sensitivity'].update(sensitivity)
+    t3.t3['options']['num_sa_per_concentration_range'] = 1
+    for spc in t3.rmg['species']:
+        if spc['label'] in (amounts or dict()):
+            spc.update(concentration=amounts[spc['label']], balance=spc['label'] == 'O2')
     adapter = RMGConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger, observable_list=['OH'])
     adapter.simulate()
     coefficients = adapter.get_sa_coefficients()
@@ -1142,6 +1146,21 @@ def test_real_rmg_runs_each_pressure(tmp_path):
     for found, single in zip(of_list, [singles[0], singles[2]], strict=True):
         assert found == pytest.approx(single, rel=1e-6)
     assert max(singles[0].values()) != pytest.approx(max(singles[2].values()), rel=1e-2)
+
+
+def test_real_rmg_divides_the_amounts_by_their_sum(tmp_path, caplog):
+    """The H2 of the range is 0.8. The balance species O2 keeps its 0.4, and is not lowered to 0.2."""
+    of_range = _run_rmg(tmp_path / 'range', 1.0, amounts={'H2': (0.7, 0.9), 'O2': 0.4})
+    warnings = [record.getMessage() for record in caplog.records if 'sum to' in record.getMessage()]
+    divided = _run_rmg(tmp_path / 'divided', 1.0, amounts={'H2': 0.8 / 1.2, 'O2': 0.4 / 1.2})[0]
+    rest = _run_rmg(tmp_path / 'rest', 1.0, amounts={'H2': 0.8, 'O2': 0.2})[0]
+    assert len(of_range) == 1
+    assert of_range[0] == pytest.approx(divided, rel=1e-6)
+    assert max(of_range[0].values()) != pytest.approx(max(rest.values()), rel=1e-2)
+    assert len(warnings) == 1
+    assert '1.2000' in warnings[0]
+    assert 'divides each by this sum' in warnings[0]
+    assert 'Cantera' not in warnings[0]
 
 
 # ===========================================================================

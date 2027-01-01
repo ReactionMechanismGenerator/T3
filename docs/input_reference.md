@@ -407,6 +407,8 @@ rmg:
         2 N u0 p1 c0 {1,T}
       concentration: 13.16  # mole fraction (e.g., 3.5 * 3.76 for air)
       balance: true  # optional, only for gas phase simulations, default: False
+                     # RMGConstantTP does not adjust the amount of this species: if another species has a
+                     # range, each mixture has the amount given here, and RMG divides all by their sum
       # note: 'constant' is only allowed in liquid phase simulations
       # note: 'solvent' is only allowed in liquid phase simulations
 

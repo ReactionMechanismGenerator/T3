@@ -98,8 +98,8 @@ class RMGConstantTP(SimulateAdapter):
         else:
             self.logger.info('Running a simulation using RMGConstantTP...')
 
-        # 2. Inject Sensitivity Settings into Reactors
-        # This ensures the writer generates: simpleReactor(..., sensitivity=['A'], sensitivityThreshold=0.01)
+        # 2. Add the sensitivity settings to the reactors. The RMG input file does not get them from here:
+        # the observables and the threshold go to RMG by the call in simulate().
         if self.observable_list:
             for reactor in rmg_config['reactors']:
                 reactor['sensitivity'] = self.observable_list
@@ -261,7 +261,7 @@ class RMGConstantTP(SimulateAdapter):
             if total > 1.0 or total <= 0:
                 logging.getLogger(__name__).warning(
                     f'Species concentrations sum to {total:.4f}, expected (0, 1]. '
-                    f'Cantera will normalize mole fractions.')
+                    f'In a gas phase RMG divides each by this sum, and T3 adjusts no balance species.')
             species_list.sort(key=lambda spc: spc['concentration'], reverse=True)
         return species_lists
 
