@@ -357,7 +357,7 @@ class CanteraIDT(SimulateAdapter):
         self.partial_ignition_summary = self._summarize_partial_ignitions()
         for summary in (self.refusal_summary, self.partial_ignition_summary):
             if summary is not None:
-                # T3's logger writes t3.log, the log a user reads; py_logger does not reach it.
+                # T3's logger writes t3.log, the log a user reads; py_logger reaches it only while T3 runs.
                 (self.logger or py_logger).warning(summary)
 
     @property

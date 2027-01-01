@@ -693,6 +693,10 @@ class T3:
         observables and of the IDT points that were refused or ran to a later end, and what was not refined, are logged
         in each of these cases.
 
+        Execute one T3 at a time in a process: what the modules of T3 write goes to the log of each T3 that runs, so
+        two in threads of one process would have each other's messages. T3 runs in processes of their own do not touch
+        each other.
+
         Raises:
             RMGStoppedWithoutModelError: If RMG was stopped before it wrote its model.
             Exception: Any other error that ended the iterations.
