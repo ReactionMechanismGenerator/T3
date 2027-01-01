@@ -289,3 +289,35 @@ def test_an_input_that_a_simulation_cannot_run_is_refused(example, change, words
 def test_an_input_that_the_simulations_can_run_is_accepted(example, change):
     """A limit of one adapter does not stop an input for another one."""
     assert _input(example, change).rmg.reactors
+
+
+def _amounts(h2, o2, n2, balance=True):
+    """A change of the amounts of H2, O2 and N2, and of whether N2 is the balance species."""
+    def change(content):
+        by_label = {spc['label']: spc for spc in content['rmg']['species']}
+        for label, amount in (('H2', h2), ('O2', o2), ('N2', n2)):
+            by_label[label]['concentration'] = amount
+        by_label['N2']['balance'] = balance
+    return change
+
+
+@pytest.mark.parametrize('h2, o2, n2', [
+    ([0.1, 0.67], [0.1, 0.33], 0.57),
+    ([0.1, 0.67], 0.33, 0.5),
+], ids=['two ranges', 'one range'])
+def test_ranges_wider_than_the_balance_species_are_refused(h2, o2, n2):
+    """The widths of all ranges count together."""
+    with pytest.raises(ValueError, match=r'wide together.*N2 as the balance species'):
+        _input('ranged_conditions', _amounts(h2, o2, n2))
+
+
+@pytest.mark.parametrize('h2, o2, n2, balance', [
+    ([0.1, 0.28], [0.05, 0.15], 0.57, True),
+    ([1, 1.75], 3.5, 13.16, True),
+    ([0.25, 0.75], 0.25, 0.5, True),
+    (1, 3.5, 0.1, True),
+    ([0.1, 0.67], [0.1, 0.33], 0.57, False),
+], ids=['narrow', 'relative amounts', 'just as wide', 'no range', 'no balance species'])
+def test_ranges_no_wider_than_the_balance_species_are_accepted(h2, o2, n2, balance):
+    """The widths count and not the amounts, and only beside a balance species."""
+    assert _input('ranged_conditions', _amounts(h2, o2, n2, balance)).rmg.species

@@ -436,7 +436,9 @@ rmg:
       balance: true  # optional, only for gas phase simulations, default: False
                      # The simulations of the sensitivities do not adjust the amount of this species: if
                      # another species has a range, each mixture has the amount given here, and all are
-                     # divided by their sum, over 1 (T3 warns of it) and under 1 (T3 does not)
+                     # divided by their sum, over 1 (T3 warns of it) and under 1 (T3 does not).
+                     # The ranges of other species may together be no wider than the amount given here,
+                     # since RMG stops on such an input: T3 refuses it
       # note: 'constant' is only allowed in liquid phase simulations
       # note: no Cantera adapter holds a species constant, and T3 warns of it
       # note: 'solvent' is only allowed in liquid phase simulations

@@ -1216,6 +1216,17 @@ class RMG(BaseModel):
                                  f'if gas phase reactors are defined.')
             if len(balance_species) > 1:
                 raise ValueError(f'Only a single species may be defined as balance,\ngot: {balance_species}')
+            if balance_species:
+                # RMG stops if the ranges could bring the amount of its balance species below 0.
+                amount = next(s.concentration for s in self.species if s.balance)
+                ranged = [s for s in self.species if isinstance(s.concentration, tuple)]
+                width = sum(s.concentration[1] - s.concentration[0] for s in ranged)
+                if width > amount * (1 + 1e-9):  # The margin is for the rounding of the widths.
+                    raise ValueError(f'The concentration ranges of {", ".join(s.label for s in ranged)} are {width:g} '
+                                     f'wide together. With {balance_species[0]} as the balance species, whose '
+                                     f'concentration is {amount:g}, RMG accepts at most that width. Narrow the '
+                                     f'ranges, give {balance_species[0]} a larger concentration, or set no balance '
+                                     f'species.')
             if len(solvent_species) > 1:
                 raise ValueError(f'Only a single species may be defined as a solvent,\ngot: {solvent_species}')
             species_labels = {s.label for s in self.species}
