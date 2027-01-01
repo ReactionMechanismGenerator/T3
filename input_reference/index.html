@@ -809,8 +809,12 @@ together for reference purposes.</p>
 <span class="w">                              </span><span class="c1"># At a given temperature, a rate coefficient changes by 1 % and an enthalpy</span>
 <span class="w">                              </span><span class="c1"># by 0.1 kJ/mol. For 'CanteraConstantHP' and 'CanteraConstantUV' the changes</span>
 <span class="w">                              </span><span class="c1"># are smaller, since 1 % moves an ignition by more than its width, and all</span>
-<span class="w">                              </span><span class="c1"># values are divided by the leading one before they are compared, so an error</span>
-<span class="w">                              </span><span class="c1"># that all of them have in common is not seen.</span>
+<span class="w">                              </span><span class="c1"># values are divided by the leading one of their condition before they are</span>
+<span class="w">                              </span><span class="c1"># compared, so an error that all of them have in common is not seen. The leading</span>
+<span class="w">                              </span><span class="c1"># one of each condition at which T3 takes a parameter is compared too, also if</span>
+<span class="w">                              </span><span class="c1"># T3 does not take it there, and so is the next one if the leading one would be</span>
+<span class="w">                              </span><span class="c1"># alone. One that still has no other to be compared with is counted as not</span>
+<span class="w">                              </span><span class="c1"># checked.</span>
 <span class="w">                              </span><span class="c1"># A parameter whose own run fails is counted as not checked.</span>
 <span class="w">                              </span><span class="c1"># Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and</span>
 <span class="w">                              </span><span class="c1"># 'RMGConstantTP'.</span>
@@ -844,9 +848,17 @@ together for reference purposes.</p>
 <span class="w">                                </span><span class="c1"># any combination of 'CSE', 'RS', 'MSC', default: ['CSE', 'MSC'].</span>
 <span class="w">                                </span><span class="c1"># Case-insensitive; entries are normalized to upper case, which is</span>
 <span class="w">                                </span><span class="c1"># the spelling used for the per-method output sub-directory.</span>
-<span class="w">    </span><span class="nt">top_SA_species</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span><span class="w">  </span><span class="c1"># optional, used per observable to determine thermo to calculate, default: 10</span>
+<span class="w">    </span><span class="nt">top_SA_species</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span><span class="w">  </span><span class="c1"># optional, used per observable to determine thermo to calculate, default: 10.</span>
+<span class="w">                        </span><span class="c1"># With several temperatures or pressures a species takes one place for an observable, by</span>
+<span class="w">                        </span><span class="c1"># its largest coefficient over all conditions (at equal values, that of the first</span>
+<span class="w">                        </span><span class="c1"># condition): a species that matters at one of the conditions is worth computing.</span>
+<span class="w">                        </span><span class="c1"># For ignition times this number is taken at each condition, so over all conditions</span>
+<span class="w">                        </span><span class="c1"># there can be more different species.</span>
 <span class="w">    </span><span class="nt">top_SA_reactions</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">10</span><span class="w">  </span><span class="c1"># optional, used per observable to determine rates to calculate as well as</span>
-<span class="w">                          </span><span class="c1"># thermo of species participating in these reactions, default: 10</span>
+<span class="w">                          </span><span class="c1"># thermo of species participating in these reactions, default: 10.</span>
+<span class="w">                          </span><span class="c1"># With several temperatures or pressures a reaction takes one place for an</span>
+<span class="w">                          </span><span class="c1"># observable, by the same rule as a species above. For ignition times this number</span>
+<span class="w">                          </span><span class="c1"># is taken at each condition, so there can be more different reactions.</span>
 <span class="w">    </span><span class="nt">max_sa_workers</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">24</span><span class="w">  </span><span class="c1"># optional, max worker processes for brute-force SA in the Cantera IDT</span>
 <span class="w">                        </span><span class="c1"># adapter (one perturbation per worker), default: 24.</span>
 <span class="w">                        </span><span class="c1"># 1 runs them one by one in T3's own process, without a process pool</span>
