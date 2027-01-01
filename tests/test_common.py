@@ -195,6 +195,15 @@ def test_points_of_a_range_even_in_the_logarithm(ends, num, expected):
         assert (points[0], points[-1]) == (min(ends), max(ends))
 
 
+@pytest.mark.parametrize('use_log_scale', [False, True], ids=['linear', 'logarithm'])
+def test_more_than_two_values_are_the_points(use_log_scale):
+    """More than two values are no range, and should be returned as they are, in a list of its own"""
+    given = [800, 1000, 900, 1500]
+    points = common.get_values_within_range(given, 3, use_log_scale=use_log_scale)
+    assert points == [800, 1000, 900, 1500]
+    assert points is not given
+
+
 def test_get_interval():
     """Test thew get_interval() function"""
     assert common.get_interval([0, 10], 1) == 5

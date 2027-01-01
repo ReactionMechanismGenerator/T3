@@ -1046,6 +1046,15 @@ def test_a_pressure_range_under_one_decade_has_all_its_points():
     assert warnings == []
 
 
+@pytest.mark.parametrize('reactor, expected', [
+    ({'T': [800, 900, 1000, 1500], 'P': 1}, [(t, 1, None) for t in (800, 900, 1000, 1500)]),
+    ({'T': 1000, 'P': [1, 2, 5, 20]}, [(1000, p, None) for p in (1, 2, 5, 20)])], ids=['T', 'P'])
+def test_each_value_of_a_longer_list_is_run(reactor, expected):
+    """More than two temperatures or pressures of a reactor should be the points, and no range."""
+    points, _ = _run_points([{'type': GAS, **reactor}])
+    assert points == expected
+
+
 def _run_rmg(folder, pressure):
     """Run RMG's own simulation on the small H2 model at 1200 K, and get the last coefficients of OH per condition."""
     shutil.copytree(os.path.join(TEST_DIR, 'iteration_0', 'RMG'), folder / 'iteration_0' / 'RMG')

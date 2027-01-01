@@ -455,8 +455,9 @@ rmg:
   # users may specify multiple reactors, but all must be the same phase
   reactors:
     - type: gas batch constant T P
-      T: [800, 1750]  # float (single T) or list (T range), Units: K
-      P: 1e0  # float (single P) or list (P range), Units: bar
+      T: [800, 1750]  # float (single T) or list of two (T range), Units: K. The SA runs each value of a
+                      # longer list as it is, but RMG-Py accepts only a range of two values
+      P: 1e0  # float (single P) or list of two (P range), Units: bar. A longer list: see T
       termination_conversion:
         ethane: 0.2
       termination_time: [5, 's']  # allowed units: 'micro-s', 'ms', 's', 'hours', 'days'

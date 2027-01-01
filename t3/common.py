@@ -268,6 +268,7 @@ def get_values_within_range(value_range: int | float | list | tuple,
     """
     Get evenly dispersed values within a given range.
     If ``value_range`` is a number, the function returns it as a single-entry list.
+    More than two values are no range, and are returned as they are, in their order.
 
     Args:
          value_range (Union[list, tuple]): A range of values, represented by two numbers (min, max).
@@ -283,6 +284,8 @@ def get_values_within_range(value_range: int | float | list | tuple,
         return [value_range] if isinstance(value_range, (int, float)) else value_range
     if num <= 0:
         raise ValueError(f'num must be a positive value, got: {num}')
+    if len(value_range) > 2:
+        return list(value_range)
     min_val, max_val = min(value_range), max(value_range)
     if use_log_scale:
         return np.geomspace(min_val, max_val, num=num).tolist() if num > 1 else [math.sqrt(min_val * max_val)]
