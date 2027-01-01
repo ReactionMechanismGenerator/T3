@@ -868,12 +868,12 @@ def _expected(*conditions):
 @pytest.mark.parametrize('species, reactors, options, expected', [
     pytest.param([O2, FUEL, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}], None,
                  _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
-                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                             for p in (1, 10 ** 0.5, 10) for x in (0.1, 0.2, 0.3)]),
                  id='N1-fixed_species_before_ranged'),
     pytest.param([O2, FUEL, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}],
                  {'modify_concentration_ranges_together': False},
                  _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
-                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                             for p in (1, 10 ** 0.5, 10) for x in (0.1, 0.2, 0.3)]),
                  id='N2-fixed_species_before_ranged_combinations'),
     pytest.param([O2, N2], [{'type': GAS, 'T': [800, 1200], 'P': 1}], None,
                  _expected(*[(t, 1, None, {'O2': 0.2, 'N2': 0.4}) for t in (800, 1000, 1200)]),
@@ -890,6 +890,7 @@ def _expected(*conditions):
                  id='N6-liquid_ranged_T_single_V'),
     pytest.param([O2, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}, {'type': LIQUID, 'T': 300}], None,
                  _expected((1000, 1, None, {'O2': 0.2, 'N2': 0.4}),
+                           (1000, 10 ** 0.5, None, {'O2': 0.2, 'N2': 0.4}),
                            (1000, 10, None, {'O2': 0.2, 'N2': 0.4}),
                            (300, None, None, {'O2': 0.2, 'N2': 0.4})),
                  id='N7-gas_ranged_P_and_liquid'),
@@ -906,20 +907,21 @@ def test_generate_reactors_uses_each_entry_own_values(species, reactors, options
 @pytest.mark.parametrize('species, reactors, options, expected', [
     pytest.param([FUEL, O2, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}], None,
                  _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
-                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                             for p in (1, 10 ** 0.5, 10) for x in (0.1, 0.2, 0.3)]),
                  id='G1-ranged_species_first'),
     pytest.param([FUEL, O2, N2], [{'type': GAS, 'T': 1000, 'P': [1, 10]}],
                  {'modify_concentration_ranges_together': False},
                  _expected(*[(1000, p, None, {'O2': 0.2, 'fuel': x, 'N2': 0.4})
-                             for p in (1, 10) for x in (0.1, 0.2, 0.3)]),
+                             for p in (1, 10 ** 0.5, 10) for x in (0.1, 0.2, 0.3)]),
                  id='G2-ranged_species_first_combinations'),
     pytest.param([O2, N2], [{'type': GAS, 'T': [800, 1200], 'P': [1, 10]}], None,
-                 _expected(*[(t, p, None, {'O2': 0.2, 'N2': 0.4}) for t in (800, 1000, 1200) for p in (1, 10)]),
+                 _expected(*[(t, p, None, {'O2': 0.2, 'N2': 0.4})
+                             for t in (800, 1000, 1200) for p in (1, 10 ** 0.5, 10)]),
                  id='G3-ranged_T_and_P'),
     pytest.param([N2, FUEL, ('O2', (0.01, 0.03))], [{'type': GAS, 'T': 1000, 'P': [1, 10]}],
                  {'modify_concentration_ranges_in_reverse': True},
                  _expected(*[(1000, p, None, {'N2': 0.4, 'fuel': x, 'O2': y})
-                             for p in (1, 10) for x, y in ((0.1, 0.03), (0.2, 0.02), (0.3, 0.01))]),
+                             for p in (1, 10 ** 0.5, 10) for x, y in ((0.1, 0.03), (0.2, 0.02), (0.3, 0.01))]),
                  id='G4-two_ranged_species_in_reverse'),
 ])
 def test_generate_reactors_keeps_supported_ranges(species, reactors, options, expected):
@@ -1019,6 +1021,53 @@ def test_liquid_phase_example_writes_one_reactor_per_temperature(tmp_path):
     assert re.findall(r"temperature=\((.+), 'K'\)", content) == ['293.0', '343.0', '393.0']
     for label, amount in amounts.items():
         assert content.count(f"'{label}': ({amount}, 'mol/cm^3'),") == 3
+
+
+# ===========================================================================
+# Adapter — the temperatures and pressures that are run
+# ===========================================================================
+
+def _run_points(reactors):
+    """Get the (T, P, V) of each condition in the order of the run, and the warnings of the adapter."""
+    adapter = _make_adapter(observable_list=[])
+    adapter.logger = mock.Mock()
+    adapter.t3['options'] = T3Options().model_dump()
+    adapter.rmg['species'] = [RMGSpecies(label='O2', concentration=0.2).model_dump()]
+    adapter.rmg['reactors'] = [RMGReactor(**reactor).model_dump() for reactor in reactors]
+    conditions = adapter.generate_rmg_reactors_for_simulation()['reactors']
+    warnings = [call.args[0] for call in adapter.logger.warning.call_args_list]
+    return [(reactor['T'], reactor.get('P'), reactor.get('V')) for reactor in conditions], warnings
+
+
+def test_a_pressure_range_under_one_decade_has_all_its_points():
+    """A range of 2 to 10 bar should run at both ends and between them, not at 2 bar alone."""
+    points, warnings = _run_points([{'type': GAS, 'T': 1000, 'P': [2, 10]}])
+    assert [p for _, p, _ in points] == pytest.approx([2, 20 ** 0.5, 10])
+    assert warnings == []
+
+
+def _run_rmg(folder, pressure):
+    """Run RMG's own simulation on the small H2 model at 1200 K, and get the last coefficients of OH per condition."""
+    shutil.copytree(os.path.join(TEST_DIR, 'iteration_0', 'RMG'), folder / 'iteration_0' / 'RMG')
+    t3 = run_minimal(project_directory=str(folder))
+    t3.set_paths()
+    t3.rmg['reactors'][0].update(T=1200.0, P=pressure, termination_conversion=None, termination_time=(0.01, 's'))
+    adapter = RMGConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger, observable_list=['OH'])
+    adapter.simulate()
+    coefficients = adapter.get_sa_coefficients()
+    assert coefficients is not None, 'RMG gave no sensitivities'
+    return [{number: values[-1] for number, values in condition['OH'].items()}
+            for condition in coefficients['kinetics']]
+
+
+def test_real_rmg_runs_each_pressure(tmp_path):
+    """Each point of a pressure range should have the coefficients of a run at this pressure alone."""
+    of_range = _run_rmg(tmp_path / 'range', [2.0, 8.0])
+    singles = [_run_rmg(tmp_path / str(pressure), pressure)[0] for pressure in (2.0, 4.0, 8.0)]
+    assert len(of_range) == 3
+    for found, single in zip(of_range, singles, strict=True):
+        assert found == pytest.approx(single, rel=1e-6)
+    assert max(singles[0].values()) != pytest.approx(max(singles[2].values()), rel=1e-2)
 
 
 # ===========================================================================

@@ -5,6 +5,7 @@ t3 common module
 import re
 import datetime
 import itertools
+import math
 import os
 import string
 
@@ -271,7 +272,8 @@ def get_values_within_range(value_range: int | float | list | tuple,
     Args:
          value_range (Union[list, tuple]): A range of values, represented by two numbers (min, max).
          num (int): The number of desired repetitions within the value range.
-         use_log_scale (bool, optional): Whether to disperse the points logarithmically (e.g., 0.1, 1, 10, 100).
+         use_log_scale (bool, optional): Whether to disperse the points evenly in the logarithm, both ends included
+                                         (e.g., 1, 10, 100), a single point in the middle.
                                          If not, points are dispersed linearly (e.g., 0, 5, 10).
 
     Returns:
@@ -281,10 +283,9 @@ def get_values_within_range(value_range: int | float | list | tuple,
         return [value_range] if isinstance(value_range, (int, float)) else value_range
     if num <= 0:
         raise ValueError(f'num must be a positive value, got: {num}')
-    min_val = min(value_range)
+    min_val, max_val = min(value_range), max(value_range)
     if use_log_scale:
-        max_val = max(value_range)
-        return [min_val * 10 ** i for i in range(num) if min_val * 10 ** i <= max_val]
+        return np.geomspace(min_val, max_val, num=num).tolist() if num > 1 else [math.sqrt(min_val * max_val)]
     interval = get_interval(value_range=value_range, num=num)
     if num <= 2:
         return [min_val + (i + 1) * interval for i in range(num)]

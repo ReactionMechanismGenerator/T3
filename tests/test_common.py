@@ -178,9 +178,21 @@ def test_get_values_within_range():
     assert common.get_values_within_range([1, 10], 4) == [1, 4, 7, 10]
     assert common.get_values_within_range(7.2, 40) == [7.2]
     assert common.get_values_within_range([7.2], 40) == [7.2]
-    assert common.get_values_within_range([1, 25], 3, use_log_scale=True) == [1, 10]
-    assert common.get_values_within_range([1, 500], 3, use_log_scale=True) == [1, 10, 100]
-    assert common.get_values_within_range([0.1, 1000], 5, use_log_scale=True) == [0.1, 1, 10, 100, 1000]
+    assert common.get_values_within_range([1, 25], 3, use_log_scale=True) == pytest.approx([1, 5, 25])
+    assert common.get_values_within_range([1, 500], 3, use_log_scale=True) == pytest.approx([1, 500 ** 0.5, 500])
+    assert common.get_values_within_range([0.1, 1000], 5, use_log_scale=True) == pytest.approx([0.1, 1, 10, 100, 1000])
+
+
+@pytest.mark.parametrize('ends, num, expected', [
+    ([2, 10], 3, [2, 20 ** 0.5, 10]), ([1, 25], 3, [1, 5, 25]), ([1, 10], 3, [1, 10 ** 0.5, 10]),
+    ([1, 100], 3, [1, 10, 100]), ([1, 5], 2, [1, 5]), ([10, 2], 2, [2, 10]),
+    ([0.1, 1000], 5, [0.1, 1, 10, 100, 1000]), ([2, 8], 1, [4])])
+def test_points_of_a_range_even_in_the_logarithm(ends, num, expected):
+    """A range in the logarithm should have all its points, the first and the last exactly its ends"""
+    points = common.get_values_within_range(ends, num, use_log_scale=True)
+    assert points == pytest.approx(expected)
+    if num > 1:
+        assert (points[0], points[-1]) == (min(ends), max(ends))
 
 
 def test_get_interval():

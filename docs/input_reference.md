@@ -67,10 +67,19 @@ t3:
                                  # libraries, default: None (i.e., use the RMG database path)
     num_sa_per_temperature_range: 3  # optional, if a range of temperatures is given this argument
                                      # specifies how many equally distributed points to generate for
-                                     # local SA runs, default: 3
-    num_sa_per_pressure_range: 3  # optional, same as above for pressures, default: 3
-    num_sa_per_volume_range: 3  # optional, same as above for volumes, default: 3
-    num_sa_per_concentration_range: 3  # optional, same as above for species concentrations, default: 3
+                                     # local SA runs, default: 3. Three or more points include both ends,
+                                     # one or two lie inside of the range. Only for 'RMGConstantTP': the
+                                     # Cantera adapters take one point per 10 K, evenly in 1/T, but at
+                                     # least 2 and at most 25 ('CanteraIDT' and 'CanteraRCM' with
+                                     # idt_mode: row take the two values as they are)
+    num_sa_per_pressure_range: 3  # optional, same as above for pressures, but evenly in the logarithm: two
+                                  # or more points include both ends, one lies in the middle, default: 3.
+                                  # Only for 'RMGConstantTP': the Cantera adapters take three points,
+                                  # evenly in the logarithm (idt_mode: row as for temperatures)
+    num_sa_per_volume_range: 3  # optional, as for temperatures, for volumes, default: 3. Has no effect
+                                # today, since no reactor type takes a range of volumes
+    num_sa_per_concentration_range: 3  # optional, as for temperatures, for species concentrations,
+                                       # default: 3. Only for 'RMGConstantTP'
     modify_concentration_ranges_together: true  # optional, if species concentration is given as a
                                                 # range, whether to vary them together (True) or create
                                                 # combinations (False). Warning: False may result in
