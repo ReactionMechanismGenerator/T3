@@ -1030,7 +1030,7 @@ A shock tube post-shock state is treated as a closed, adiabatic,
 constant-volume batch reactor.</p>
 <p><strong>Features demonstrated:</strong></p>
 <ul>
-<li><code>CanteraConstantUV</code> adapter — closed adiabatic constant-V batch (same <code>IdealGasReactor</code> as a shock tube post-reflected-shock state). For IDT-specific sensitivity analysis use <code>CanteraIDT</code> instead.</li>
+<li><code>CanteraConstantUV</code> adapter — closed adiabatic constant-V batch (same <code>IdealGasReactor</code> as a shock tube post-reflected-shock state). The sensitivities of the ignition delay come from <code>global_observables</code>, below.</li>
 <li>Dilute mixture in argon (<code>balance: true</code> on Ar, <code>reactive: false</code>)</li>
 <li><code>global_observables: ['IDT']</code> — IDT is the primary measurement of a shock tube</li>
 <li>Short <code>termination_time</code> in milliseconds, matching typical IDT magnitudes</li>

@@ -1146,9 +1146,10 @@ sensitivity analysis. The following adapters are available:</p>
 <span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CanteraConstantTP</span>
 </code></pre></div>
 
-<p>All Cantera adapters support <strong>species-level sensitivity analysis</strong> and
-<strong>global observables</strong> (ignition delay time <code>IDT</code>, extinction strain rate <code>ESR</code>,
-laminar flame speed <code>SL</code>).</p>
+<p>All adapters of this table support <strong>species-level sensitivity analysis</strong>. The ignition delay time is
+computed by <code>CanteraIDT</code>, whatever the adapter, see <a href="#global-observables">Global observables</a>.
+T3 refuses an input with <code>adapter: CanteraIDT</code> or <code>CanteraRCM</code> and an observable species: these two
+compute ignition delay times only.</p>
 <p>See <a href="../tutorials/2_adding_simulate_adapter/">Tutorial 2</a> for how to create
 a new Cantera adapter.</p>
 <h3 id="mapping-experimental-setups-to-adapters">Mapping experimental setups to adapters<a class="headerlink" href="#mapping-experimental-setups-to-adapters" title="Permanent link">&para;</a></h3>
@@ -1165,13 +1166,13 @@ adapter that reproduces its idealized chemistry:</p>
 <tbody>
 <tr>
 <td>Shock tube (reflected shock)</td>
-<td><code>CanteraConstantUV</code> or <code>CanteraIDT</code></td>
-<td>Standard treatment: closed, adiabatic, constant-volume batch reactor (<code>IdealGasReactor</code>). Use <code>CanteraConstantUV</code> for general simulations, or <code>CanteraIDT</code> when you need IDT-specific sensitivity analysis (brute-force or forward). Use <code>IDT</code> as a global observable for ignition delay measurements.</td>
+<td><code>CanteraConstantUV</code></td>
+<td>Standard treatment: closed, adiabatic, constant-volume batch reactor (<code>IdealGasReactor</code>). For ignition delays and their sensitivities (brute-force or forward) use <code>IDT</code> as a <a href="#global-observables">global observable</a>.</td>
 </tr>
 <tr>
 <td>Rapid compression machine (RCM)</td>
-<td><code>CanteraConstantUV</code> or <code>CanteraRCM</code></td>
-<td>Same physics but at constant pressure (<code>IdealGasConstPressureReactor</code>). Use <code>CanteraRCM</code> when you need IDT-specific sensitivity analysis. Heat loss is not modeled.</td>
+<td><code>CanteraConstantUV</code></td>
+<td>For ignition delays use <code>IDT</code> as a <a href="#global-observables">global observable</a>: they and their sensitivities are computed at constant volume. An RCM point of a <code>version: 1</code> file of measured delays (<code>experimental_idt_path</code>) runs at constant pressure from its compressed state, or with its volume history. Heat loss is not modeled.</td>
 </tr>
 <tr>
 <td>Constant-volume bomb</td>
@@ -1210,8 +1211,8 @@ adapter that reproduces its idealized chemistry:</p>
 </tr>
 <tr>
 <td>Laminar premixed flame</td>
-<td>not yet supported as an adapter</td>
-<td>Cantera's <code>FreeFlame</code> is used internally for the <code>SL</code> global observable, but there is no standalone flame adapter.</td>
+<td>not yet supported</td>
+<td>T3 computes no laminar flame speed.</td>
 </tr>
 </tbody>
 </table>
@@ -1242,19 +1243,16 @@ thermodynamic properties and rate coefficients should be refined with QM.</p>
 </code></pre></div>
 
 <h3 id="global-observables">Global observables<a class="headerlink" href="#global-observables" title="Permanent link">&para;</a></h3>
-<p>The Cantera adapters support global observables in addition to species concentrations:</p>
+<p>T3 can compute the ignition delay time and its sensitivities in addition to those of species
+concentrations. <code>CanteraIDT</code> does this, whatever the adapter of the input:</p>
 <div class="codehilite"><pre><span></span><code><span class="nt">t3</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">sensitivity</span><span class="p">:</span>
 <span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CanteraConstantTP</span>
 <span class="w">    </span><span class="nt">global_observables</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">'IDT'</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># ignition delay time</span>
 </code></pre></div>
 
-<p>Available global observables:</p>
-<ul>
-<li><code>IDT</code> - Ignition delay time</li>
-<li><code>ESR</code> - Extinction strain rate</li>
-<li><code>SL</code> - Laminar flame speed</li>
-</ul>
+<p><code>IDT</code> is the only global observable in this version. The extinction strain rate (<code>ESR</code>) and the
+laminar flame speed (<code>SL</code>) are not implemented, and T3 refuses an input that asks for one of them.</p>
 <h3 id="multi-condition-sa">Multi-condition SA<a class="headerlink" href="#multi-condition-sa" title="Permanent link">&para;</a></h3>
 <p>When temperature, pressure, or concentration are specified as ranges, T3 generates
 a grid of conditions and runs SA at each point:</p>

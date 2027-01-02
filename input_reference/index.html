@@ -765,6 +765,9 @@ together for reference purposes.</p>
 <span class="w">                                </span><span class="c1"># 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',</span>
 <span class="w">                                </span><span class="c1"># 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'.</span>
 <span class="w">                                </span><span class="c1"># Liquid phase reactors: only 'RMGConstantTP', T3 refuses the others</span>
+<span class="w">                                </span><span class="c1"># 'CanteraIDT' and 'CanteraRCM' compute ignition delay times only: T3</span>
+<span class="w">                                </span><span class="c1"># refuses them beside an observable species. For these times give</span>
+<span class="w">                                </span><span class="c1"># global_observables: ['IDT'], whatever the adapter</span>
 <span class="w">    </span><span class="nt">atol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-6</span><span class="w">  </span><span class="c1"># optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs</span>
 <span class="w">                </span><span class="c1"># at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',</span>
 <span class="w">                </span><span class="c1"># 'CanteraJSR') can pick other species and reactions than before, and can take longer.</span>
@@ -832,11 +835,9 @@ together for reference purposes.</p>
 <span class="w">                              </span><span class="c1"># A parameter whose own run fails is counted as not checked.</span>
 <span class="w">                              </span><span class="c1"># Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and</span>
 <span class="w">                              </span><span class="c1"># 'RMGConstantTP'.</span>
-<span class="w">    </span><span class="nt">global_observables</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">'IDT'</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">'ESR'</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">'SL'</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># optional, only implemented in Cantera adapters,</span>
-<span class="w">                                               </span><span class="c1"># default: None</span>
-<span class="w">                                               </span><span class="c1"># IDT = ignition delay time</span>
-<span class="w">                                               </span><span class="c1"># ESR = extinction strain rate</span>
-<span class="w">                                               </span><span class="c1"># SL  = laminar flame speed</span>
+<span class="w">    </span><span class="nt">global_observables</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">'IDT'</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># optional, default: None. IDT = ignition delay time, computed by</span>
+<span class="w">                                 </span><span class="c1"># 'CanteraIDT', whatever the adapter. 'ESR' (extinction strain rate) and</span>
+<span class="w">                                 </span><span class="c1"># 'SL' (laminar flame speed) are not implemented: T3 refuses them</span>
 <span class="w">    </span><span class="nt">SA_threshold</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.01</span><span class="w">  </span><span class="c1"># optional, default: 0.01. The smallest size of a coefficient by which T3 takes a parameter.</span>
 <span class="w">                        </span><span class="c1"># For an observable x it holds for the reactions alone, by d ln(x) / d ln(k): T3 ranks the</span>
 <span class="w">                        </span><span class="c1"># species by the coefficients of their enthalpies without a threshold (see top_SA_species).</span>
@@ -885,7 +886,7 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">P_list</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">10</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># optional, explicit pressure list for SA runs, Units: bar, default: None.</span>
 <span class="w">                     </span><span class="c1"># As T_list, for the pressures. Two values are two points here, and no range</span>
 
-<span class="w">    </span><span class="c1"># IDT-specific SA options (only apply when adapter is CanteraIDT or CanteraRCM):</span>
+<span class="w">    </span><span class="c1"># Options of the ignition delay time, used if 'IDT' is in global_observables, whatever the adapter:</span>
 <span class="w">    </span><span class="nt">idt_criterion</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">max_dOHdt</span><span class="w">  </span><span class="c1"># optional, how to define the ignition delay time.</span>
 <span class="w">                              </span><span class="c1"># 'max_dOHdt' (default): time of max d[OH]/dt (falls back to d[H]/dt</span>
 <span class="w">                              </span><span class="c1">#   if OH is absent from the mechanism)</span>
@@ -1021,11 +1022,9 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="c1"># could be the first of two stages. Its simulated IDT and the mean error stay. See</span>
 <span class="w">    </span><span class="c1"># experimental_idt_v1.yaml in the example directory for a complete file.</span>
 
-<span class="w">  </span><span class="c1"># uncertainty analysis (optional block, T3 can run w/o UA)</span>
-<span class="w">  </span><span class="c1"># either local or global UA type must be specified to execute an UA</span>
+<span class="w">  </span><span class="c1"># uncertainty analysis, UA (optional block). T3 reads and checks this block, and does nothing with it yet</span>
 <span class="w">  </span><span class="nt">uncertainty</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RMG</span><span class="w">  </span><span class="c1"># *required* (this is how UA is requested), currently only implemented in the</span>
-<span class="w">                  </span><span class="c1"># RMG adapter</span>
+<span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RMG</span><span class="w">  </span><span class="c1"># optional, default: None</span>
 <span class="w">    </span><span class="nt">local_analysis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">  </span><span class="c1"># optional, local UA using first-order sensitivity coefficients,</span>
 <span class="w">                           </span><span class="c1"># default: False</span>
 <span class="w">    </span><span class="nt">global_analysis</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">  </span><span class="c1"># optional, global UA varying largest sensitive input parameters,</span>
