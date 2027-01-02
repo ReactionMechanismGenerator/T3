@@ -174,11 +174,9 @@ NOT_USED = ('is not used: the amount follows from the fuel, the equivalence rati
     ({'n_octane': [1, 2]}, {'global_observables': ['IDT']}, [MEAN]),
     ({'O2': [12.5, 25], 'N2': [47, 94]}, {'global_observables': ['IDT']}, [f'The range of O2, N2 {NOT_USED}']),
     ({'n_octane': [1, 2], 'O2': [12.5, 25]}, {'global_observables': ['IDT']}, [MEAN, f'The range of O2 {NOT_USED}']),
-    ({'n_octane': [1, 2]}, {'adapter': 'CanteraIDT'}, [MEAN]),
-    ({'n_octane': [1, 2]}, {'adapter': 'CanteraRCM'}, [MEAN]),
     ({'n_octane': [1, 2]}, {'adapter': 'CanteraConstantTP'}, []),
     ({'n_octane': [1, 2]}, {'global_observables': None}, []),
-], ids=['fuel', 'oxidizer_and_diluent', 'fuel_and_oxidizer', 'by_idt', 'by_rcm', 'by_constant_tp', 'no_ignition'])
+], ids=['fuel', 'oxidizer_and_diluent', 'fuel_and_oxidizer', 'by_constant_tp', 'no_ignition'])
 def test_a_range_that_the_ignition_times_do_not_use_is_named(tmp_path, ranges, sensitivity, words):
     """Test that one warning says what the ignition delay times take in the place of each range, if they are computed"""
     species = get_species({**AMOUNTS_PHI_ONE, **ranges}) + [{'label': 'OH', 'smiles': '[OH]', 'observable': True}]

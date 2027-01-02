@@ -54,7 +54,7 @@ constant-volume batch reactor.
 
 **Features demonstrated:**
 
-- `CanteraConstantUV` adapter — closed adiabatic constant-V batch (same `IdealGasReactor` as a shock tube post-reflected-shock state). For IDT-specific sensitivity analysis use `CanteraIDT` instead.
+- `CanteraConstantUV` adapter — closed adiabatic constant-V batch (same `IdealGasReactor` as a shock tube post-reflected-shock state). The sensitivities of the ignition delay come from `global_observables`, below.
 - Dilute mixture in argon (`balance: true` on Ar, `reactive: false`)
 - `global_observables: ['IDT']` — IDT is the primary measurement of a shock tube
 - Short `termination_time` in milliseconds, matching typical IDT magnitudes

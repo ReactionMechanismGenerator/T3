@@ -108,6 +108,9 @@ t3:
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
                                 # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'.
                                 # Liquid phase reactors: only 'RMGConstantTP', T3 refuses the others
+                                # 'CanteraIDT' and 'CanteraRCM' compute ignition delay times only: T3
+                                # refuses them beside an observable species. For these times give
+                                # global_observables: ['IDT'], whatever the adapter
     atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
                 # at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',
                 # 'CanteraJSR') can pick other species and reactions than before, and can take longer.
@@ -175,11 +178,9 @@ t3:
                               # A parameter whose own run fails is counted as not checked.
                               # Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and
                               # 'RMGConstantTP'.
-    global_observables: ['IDT', 'ESR', 'SL']  # optional, only implemented in Cantera adapters,
-                                               # default: None
-                                               # IDT = ignition delay time
-                                               # ESR = extinction strain rate
-                                               # SL  = laminar flame speed
+    global_observables: ['IDT']  # optional, default: None. IDT = ignition delay time, computed by
+                                 # 'CanteraIDT', whatever the adapter. 'ESR' (extinction strain rate) and
+                                 # 'SL' (laminar flame speed) are not implemented: T3 refuses them
     SA_threshold: 0.01  # optional, default: 0.01. The smallest size of a coefficient by which T3 takes a parameter.
                         # For an observable x it holds for the reactions alone, by d ln(x) / d ln(k): T3 ranks the
                         # species by the coefficients of their enthalpies without a threshold (see top_SA_species).
@@ -228,7 +229,7 @@ t3:
     P_list: [1, 10]  # optional, explicit pressure list for SA runs, Units: bar, default: None.
                      # As T_list, for the pressures. Two values are two points here, and no range
 
-    # IDT-specific SA options (only apply when adapter is CanteraIDT or CanteraRCM):
+    # Options of the ignition delay time, used if 'IDT' is in global_observables, whatever the adapter:
     idt_criterion: max_dOHdt  # optional, how to define the ignition delay time.
                               # 'max_dOHdt' (default): time of max d[OH]/dt (falls back to d[H]/dt
                               #   if OH is absent from the mechanism)
@@ -364,11 +365,9 @@ t3:
     # could be the first of two stages. Its simulated IDT and the mean error stay. See
     # experimental_idt_v1.yaml in the example directory for a complete file.
 
-  # uncertainty analysis (optional block, T3 can run w/o UA)
-  # either local or global UA type must be specified to execute an UA
+  # uncertainty analysis, UA (optional block). T3 reads and checks this block, and does nothing with it yet
   uncertainty:
-    adapter: RMG  # *required* (this is how UA is requested), currently only implemented in the
-                  # RMG adapter
+    adapter: RMG  # optional, default: None
     local_analysis: false  # optional, local UA using first-order sensitivity coefficients,
                            # default: False
     global_analysis: false  # optional, global UA varying largest sensitive input parameters,

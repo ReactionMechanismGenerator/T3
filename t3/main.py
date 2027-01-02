@@ -576,6 +576,16 @@ class T3:
         self.compare_amounts_with_equivalence_ratios()
         self.warn_of_ranges_with_equivalence_ratios()
         self.compare_sa_tolerance_with_defaults()
+        self.warn_of_an_adapter_that_does_not_run()
+
+    def warn_of_an_adapter_that_does_not_run(self):
+        """Log a warning if the adapter computes ignition delay times only, and the input does not ask for them."""
+        sensitivity = self.t3['sensitivity']
+        if sensitivity is not None and sensitivity['adapter'] in ('CanteraIDT', 'CanteraRCM') \
+                and not self._ignition_times_are_asked_for():
+            self.logger.warning(f'The simulation adapter {sensitivity["adapter"]} computes ignition delay times only, '
+                                f'and the input does not ask for them: no sensitivity analysis is made. To ask for '
+                                f"them, give global_observables: ['IDT'].")
 
     def compare_sa_tolerance_with_defaults(self):
         """
@@ -649,12 +659,7 @@ class T3:
         the schema.
         """
         species = self.rmg['species']
-        if self.t3['sensitivity'] is None or not any(spc['equivalence_ratios'] for spc in species):
-            return
-        adapter = self.t3['sensitivity']['adapter']
-        computes_ignition = adapter is not None and not _registered_simulate_adapters[adapter].takes_ranged_amounts \
-            and any(spc['observable'] or spc['SA_observable'] for spc in species)
-        if not computes_ignition and not self._ignition_times_are_asked_for():
+        if not self._ignition_times_are_asked_for() or not any(spc['equivalence_ratios'] for spc in species):
             return
         ranged = {spc['label']: spc for spc in species
                   if spc['role'] is not None and isinstance(spc['concentration'], (list, tuple))}

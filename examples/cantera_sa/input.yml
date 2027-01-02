@@ -1,9 +1,8 @@
 # Cantera-based sensitivity analysis for H2/O2 combustion
 #
 # This example demonstrates using a Cantera simulation adapter for
-# sensitivity analysis instead of RMG's built-in SA. Cantera adapters
-# support global observables (ignition delay, extinction strain rate,
-# laminar flame speed) in addition to species-based SA.
+# sensitivity analysis instead of RMG's built-in SA. It also asks for the
+# ignition delay time as a global observable, which CanteraIDT computes.
 
 project: cantera_sa_example
 

@@ -155,6 +155,15 @@ def test_t3options_flux_diagram_reactors_rejects_bool():
             T3Options(flux_diagram_reactors=bad)
 
 
+@pytest.mark.parametrize('entry', ['ESR', 'esr', 'SL', 'sl'])
+def test_a_global_observable_that_is_not_implemented_is_refused(entry):
+    """The extinction strain rate and the laminar flame speed are known by name, but T3 does not compute them."""
+    assert T3Sensitivity(global_observables=['IDT']).global_observables == ['IDT']
+    for entries in ([entry], ['IDT', entry]):
+        with pytest.raises(ValidationError, match=f'"{entry}" is not implemented'):
+            T3Sensitivity(global_observables=entries)
+
+
 def test_t3_sensitivity_schema():
     """Test creating an instance of T3Sensitivity"""
     t3_sensitivity = T3Sensitivity(adapter='CanteraConstantTP',

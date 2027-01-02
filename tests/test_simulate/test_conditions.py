@@ -16,6 +16,7 @@ import pytest
 from arc.common import read_yaml_file
 
 from t3.common import EXAMPLES_BASE_PATH, SIMULATE_TEST_DATA_BASE_PATH
+from t3.main import T3
 from t3.schema import InputBase, RMGReactor, T3Options
 from t3.simulate import cantera_pfr
 from t3.simulate.cantera_constant_hp import CanteraConstantHP
@@ -281,7 +282,7 @@ def test_an_input_that_a_simulation_cannot_run_is_refused(example, change, words
 @pytest.mark.parametrize('example, change', [
     ('liquid_phase', _set()),
     ('minimal', _set(dict(adapter='RMGConstantTP'), BY_CONVERSION, drop=['termination_time'])),
-    ('minimal', _set(dict(adapter='CanteraIDT'), BY_CONVERSION, drop=['termination_time'])),
+    ('minimal', _set(dict(adapter=None, global_observables=['IDT']), BY_CONVERSION, drop=['termination_time'])),
     ('minimal', _set(species=H2_RANGE)),
     ('ranged_conditions', _set()),
     ('minimal', _with_ratios()),
@@ -289,6 +290,45 @@ def test_an_input_that_a_simulation_cannot_run_is_refused(example, change, words
 def test_an_input_that_the_simulations_can_run_is_accepted(example, change):
     """A limit of one adapter does not stop an input for another one."""
     assert _input(example, change).rmg.reactors
+
+
+def _only_observable(key, **sensitivity):
+    """A change of the sensitivity block, with OH as the only observable species, by the given key, or with none."""
+    def change(content):
+        content['t3']['sensitivity'].update(sensitivity)
+        for spc in content['rmg']['species']:
+            spc.pop('SA_observable', None)
+            if key is not None and spc['label'] == 'OH':
+                spc[key] = True
+    return change
+
+
+@pytest.mark.parametrize('global_observables', [None, ['IDT']], ids=['alone', 'with IDT'])
+@pytest.mark.parametrize('key', ['observable', 'SA_observable'])
+@pytest.mark.parametrize('adapter', ['CanteraIDT', 'CanteraRCM'])
+def test_an_ignition_adapter_with_an_observable_species_is_refused(adapter, key, global_observables):
+    """The error names the adapter and the species, and both ways out."""
+    with pytest.raises(ValueError, match=rf"{adapter} computes.* species: OH\. .*another adapter.*: \['IDT'\]"):
+        _input('minimal', _only_observable(key, adapter=adapter, global_observables=global_observables))
+
+
+@pytest.mark.parametrize('adapter, global_observables, key, warned', [
+    ('CanteraIDT', None, None, True),
+    ('CanteraRCM', None, None, True),
+    ('CanteraIDT', ['IDT'], None, False),
+    ('CanteraRCM', ['idt'], None, False),
+    ('CanteraConstantUV', None, 'SA_observable', False),
+    ('CanteraConstantUV', None, None, False),
+])
+def test_an_ignition_adapter_that_nothing_asks_for_is_named(tmp_path, adapter, global_observables, key, warned):
+    """One warning says that no sensitivity analysis is made. Every other input stays without it."""
+    content = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
+    _only_observable(key, adapter=adapter, global_observables=global_observables)(content)
+    with mock.patch('t3.logger.Logger.warning') as warning:
+        T3(project='test', project_directory=str(tmp_path), rmg=content['rmg'], t3=content['t3'])
+    lines = [call.args[0] for call in warning.call_args_list if 'no sensitivity analysis is made' in call.args[0]]
+    assert len(lines) == warned
+    assert all(adapter in line for line in lines)
 
 
 def _amounts(h2, o2, n2, balance=True):
