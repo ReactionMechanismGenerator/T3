@@ -54,7 +54,13 @@ t3:
     max_T3_walltime: '01:00:00:00'  # optional, format is 'DD:HH:MM:SS', default: None
     max_rmg_processes: null  # optional, maximum number of processes for RMG multiprocessing,
                              # default: None
-    max_rmg_iterations: null  # optional, maximum number of internal RMG iterations, default: None
+    max_rmg_iterations: null  # optional, maximum number of internal RMG iterations, default: None.
+                              # T3 takes an RMG run as finished if the log of RMG has the line of a
+                              # completed model, or if RMG stopped at its own wall time. T3 does not yet
+                              # take a stop at this limit as the end of a run: after an 'incore' run it
+                              # goes on with the model that RMG left, and runs RMG again if T3 is
+                              # restarted. A 'local' (queue) run is submitted again, five times in all,
+                              # and then T3 reports a failure
     library_name: T3lib  # optional, name of the RMG libraries T3 creates and saves as output,
                          # default: 'T3lib'. If ARC computes the thermo of a species twice, the first
                          # value stays there, unless ARC marked it as not reliable and the later value
@@ -68,18 +74,25 @@ t3:
     num_sa_per_temperature_range: 3  # optional, if a range of temperatures is given this argument
                                      # specifies how many equally distributed points to generate for
                                      # local SA runs, default: 3. Three or more points include both ends,
-                                     # one or two lie inside of the range. Only for 'RMGConstantTP': the
-                                     # Cantera adapters take one point per 10 K, evenly in 1/T, but at
-                                     # least 2 and at most 25 ('CanteraIDT' and 'CanteraRCM' with
-                                     # idt_mode: row take the two values as they are)
+                                     # one or two lie inside of the range. Not for 'CanteraIDT' and
+                                     # 'CanteraRCM': they take one point per 10 K, evenly in 1/T, but at
+                                     # least 2 and at most 25, and with idt_mode: row the two values as
+                                     # they are. The other Cantera adapters took these points too before:
+                                     # to get them again, give them as a T_list. With this option alone
+                                     # the points are as many as it says, but evenly spaced, not in 1/T
     num_sa_per_pressure_range: 3  # optional, same as above for pressures, but evenly in the logarithm: two
                                   # or more points include both ends, one lies in the middle, default: 3.
-                                  # Only for 'RMGConstantTP': the Cantera adapters take three points,
-                                  # evenly in the logarithm (idt_mode: row as for temperatures)
+                                  # Not for 'CanteraIDT' and 'CanteraRCM': they take three points, evenly
+                                  # in the logarithm (idt_mode: row as for temperatures)
     num_sa_per_volume_range: 3  # optional, as for temperatures, for volumes, default: 3. Has no effect
                                 # today, since no reactor type takes a range of volumes
     num_sa_per_concentration_range: 3  # optional, as for temperatures, for species concentrations,
-                                       # default: 3. Only for 'RMGConstantTP'
+                                       # default: 3. An ignition delay time takes no range of them: T3 refuses
+                                       # the input. Use equivalence_ratios for it: they give the amounts of
+                                       # the species with a role, which may then have ranges for RMG.
+                                       # With equivalence_ratios, an ignition delay time takes the mean of a
+                                       # range of the fuel, and does not use a range of an oxidizer or a
+                                       # diluent. T3 warns of it
     modify_concentration_ranges_together: true  # optional, if species concentration is given as a
                                                 # range, whether to vary them together (True) or create
                                                 # combinations (False). Warning: False may result in
@@ -93,7 +106,8 @@ t3:
     adapter: CanteraConstantTP  # *required* (this is how SA is requested)
                                 # Available adapters: 'CanteraConstantTP', 'CanteraConstantHP',
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
-                                # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'
+                                # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'.
+                                # Liquid phase reactors: only 'RMGConstantTP', T3 refuses the others
     atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
                 # at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',
                 # 'CanteraJSR') can pick other species and reactions than before, and can take longer.
@@ -207,9 +221,10 @@ t3:
                         # 1 runs them one by one in T3's own process, without a process pool
                         # (for a container or sandbox that refuses one)
     T_list: [800, 1000, 1200]  # optional, explicit temperature list for SA runs, Units: K, default: None.
-                               # Only for 'RMGConstantTP' (the Cantera adapters do not read it): these
-                               # points take the place of the temperatures of all reactors. T3 warns of
-                               # points outside of these temperatures, for which the model was generated
+                               # These points take the place of the temperatures of all reactors. T3 warns
+                               # of points outside of these temperatures, for which the model was
+                               # generated. 'CanteraIDT' and 'CanteraRCM' do not read the list, they keep
+                               # the temperatures of the reactors, and T3 warns of it
     P_list: [1, 10]  # optional, explicit pressure list for SA runs, Units: bar, default: None.
                      # As T_list, for the pressures. Two values are two points here, and no range
 
@@ -419,10 +434,13 @@ rmg:
         2 N u0 p1 c0 {1,T}
       concentration: 13.16  # mole fraction (e.g., 3.5 * 3.76 for air)
       balance: true  # optional, only for gas phase simulations, default: False
-                     # RMGConstantTP does not adjust the amount of this species: if another species has a
-                     # range, each mixture has the amount given here, and RMG divides all by their sum,
-                     # over 1 (T3 warns of it) and under 1 (T3 does not)
+                     # The simulations of the sensitivities do not adjust the amount of this species: if
+                     # another species has a range, each mixture has the amount given here, and all are
+                     # divided by their sum, over 1 (T3 warns of it) and under 1 (T3 does not).
+                     # The ranges of other species may together be no wider than the amount given here,
+                     # since RMG stops on such an input: T3 refuses it
       # note: 'constant' is only allowed in liquid phase simulations
+      # note: no Cantera adapter holds a species constant, and T3 warns of it
       # note: 'solvent' is only allowed in liquid phase simulations
 
   # fuel / oxidizer / diluent roles (used by the IDT adapter and the equivalence-ratio sweep)
@@ -468,7 +486,8 @@ rmg:
   # reactors (List[dict]) (a required block)
   # reactor type: 'gas batch constant T P' or 'liquid batch constant T V'
   # at least one termination criterion must be given per reactor
-  # having a termination_time is recommended (also used for SA simulations)
+  # having a termination_time is recommended. The SA with a Cantera adapter needs one for each reactor, T3
+  # refuses the input otherwise ('CanteraIDT' and 'CanteraRCM' need none, they run up to max_idt)
   # users may specify multiple reactors, but all must be the same phase
   reactors:
     - type: gas batch constant T P
@@ -480,9 +499,10 @@ rmg:
       termination_time: [5, 's']  # allowed units: 'micro-s', 'ms', 's', 'hours', 'days'
       termination_rate_ratio: 0.01
       conditions_per_iteration: 12  # optional, default: 12 (nSims in RMG)
-      idt_mode: matrix  # optional, only used by the Cantera IDT adapter, default: 'matrix'
-                        # 'matrix' = full T_list x P_list x phi_list cartesian product
-                        # 'row'    = zip(T_list, P_list, phi_list) (lists must be same length)
+      idt_mode: matrix  # optional, only used by 'CanteraIDT' and 'CanteraRCM', default: 'matrix'. T and P
+                        # are those of this reactor, and not the T_list and P_list of the SA
+                        # 'matrix' = full T x P x phi cartesian product
+                        # 'row'    = zip(T, P, phi) (lists must be same length)
 
   # model (a required block)
   model:

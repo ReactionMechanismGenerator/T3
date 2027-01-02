@@ -156,9 +156,10 @@ pressures, and concentrations.
 
 - Temperature range: `T: [800, 1500]` K
 - Pressure range: `P: [1, 10]` bar
-- Concentration ranges on fuel and oxidizer: `concentration: [0.10, 0.67]`
-- Grid density control: `num_sa_per_temperature_range`, `num_sa_per_pressure_range` (read by the
-  `RMGConstantTP` adapter; the Cantera adapters choose the number of T and P points themselves)
+- Concentration ranges on fuel and oxidizer: `concentration: [0.10, 0.28]` and
+  `concentration: [0.05, 0.15]`, together no wider than the amount of the balance species
+- Grid density control: `num_sa_per_temperature_range`, `num_sa_per_pressure_range`,
+  `num_sa_per_concentration_range`
 - `modify_concentration_ranges_together: true` to vary species together
 - `conditions_per_iteration: 12` for RMG
 

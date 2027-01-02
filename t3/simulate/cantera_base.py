@@ -18,7 +18,7 @@ from decimal import Decimal
 from enum import Enum
 from functools import partial
 
-from t3.common import (convert_termination_time_to_seconds, get_observable_label_from_header,
+from t3.common import (convert_termination_time_to_seconds, format_mixture, get_observable_label_from_header,
                        get_parameter_from_header, remove_numeric_parentheses)
 from t3.logger import Logger
 from t3.simulate.adapter import SimulateAdapter
@@ -226,7 +226,8 @@ class CanteraBase(SimulateAdapter):
         global_observables (List[str]): List of global observables ['IDT', 'ESR', 'SL'] used by Cantera adapters.
         inert_list (list): List of possible inert species in the model.
         inert_index_list (list): List of indices corresponding to the inert species present in the model.
-        initialconds (dict): Key is the Cantera species. Value is the initial mol fraction.
+        initialconds (dict): Key is the Cantera species. Value is the amount that the input gives, which may be a range.
+                             The mixture of each condition is its ``mol_frac``.
         logger (Logger): Instance of T3's Logger class.
         model (ct.Solution): Cantera solution object for the mechanism.
         num_ct_reactions (int): Number of reactions in the model.
@@ -248,6 +249,8 @@ class CanteraBase(SimulateAdapter):
     """
 
     cantera_reactor_type: str = ''
+    gas_only = True
+    needs_termination_time = True
 
     def __init__(self,
                  t3: dict,
@@ -305,6 +308,7 @@ class CanteraBase(SimulateAdapter):
     def set_up(self):
         """
         Read in the Cantera input file and set up the empty attributes initialized in the init method.
+        Each reactor of :meth:`expand_reactors` is one condition, up to its own termination time.
         The reactor conditions are converted to SI here (P from bar to Pa, termination time to s),
         since the condition objects carry SI values only.
         """
@@ -328,6 +332,7 @@ class CanteraBase(SimulateAdapter):
             self.rxn_identifier_lookup[rxn.equation] = i
 
         # set initial conditions and find any species for SA
+        names = dict()
         for input_species in self.rmg['species']:
             label = input_species['label']
             matches = match_species_label(label, self.model.species_names)
@@ -344,19 +349,18 @@ class CanteraBase(SimulateAdapter):
                 raise ValueError(f"The input species label '{label}' gives a second input entry for the model "
                                  f"species '{matches[0]}'. A species may have only one input entry.")
             self.initialconds[matches[0]] = input_species['concentration']
+            names[label] = matches[0]
 
             if label in self.observable_list:
                 self.sensitive_species.append(matches[0])
 
-        reactor_type_list = [self.cantera_reactor_type]
-        mol_frac_list = [self.initialconds]
-        P = self.rmg['reactors'][0]['P']
-        Tlist = (expand_temperatures(self.rmg['reactors'][0]['T']), 'K')
-        Plist = ([P] if P is None else [p * 1e5 for p in expand_pressures(P)], 'Pa')
-        rxn_time = convert_termination_time_to_seconds(self.rmg['reactors'][0]['termination_time'])
-        reaction_time_list = ([rxn_time], 's')  # tuple giving the ([list of reaction times], units)
-
-        self.generate_conditions(reactor_type_list, reaction_time_list, mol_frac_list, Tlist, Plist)
+        self.warn_of_constant_species()
+        for reactor in self.expand_reactors():
+            reaction_time = convert_termination_time_to_seconds(reactor['termination_time'])
+            mol_frac = {names[spc['label']]: spc['concentration'] for spc in reactor['species_list']}
+            self.conditions.extend(generate_cantera_conditions(
+                reactor_type_list=[self.cantera_reactor_type], reaction_time_list=([reaction_time], 's'),
+                mol_frac_list=[mol_frac], T0_list=([reactor['T']], 'K'), P0_list=([reactor['P'] * 1e5], 'Pa')))
 
     def generate_conditions(self,
                             reactor_type_list: list[tuple],
@@ -382,7 +386,12 @@ class CanteraBase(SimulateAdapter):
                 T0_list (tuple): A tuple giving the ([list of initial temperatures], units)
                 P0_list (tuple): A tuple giving the ([list of initial pressures], units)
                 V0_list (tuple): A tuple giving the ([list of initial specific volumes], units)
+
+        Raises:
+            ValueError: If both pressures and specific volumes are given.
         """
+        if P0_list is not None and V0_list is not None:
+            raise ValueError('A condition takes a pressure or a specific volume beside its temperature, not both.')
         self.conditions = generate_cantera_conditions(reactor_type_list,
                                                       reaction_time_list,
                                                       mol_frac_list,
@@ -798,9 +807,16 @@ class CanteraBase(SimulateAdapter):
         return idt_dict
 
     def _describe_condition(self, condition) -> str:
-        """The temperature and the pressure (or the specific volume) at the start of a condition, for the log."""
+        """
+        The temperature and the pressure (or the specific volume) at the start of a condition, for the log. If the input
+        has a range of amounts, so that the conditions differ in their mixture, also the mixture, in mole fractions.
+        """
         T0, P0, V0 = self._get_initial_state(condition)
-        return f'T = {T0:g} K, ' + (f'P = {P0 / 1e5:g} bar' if V0 is None else f'V = {V0:g} m^3/kg')
+        text = f'T = {T0:g} K, ' + (f'P = {P0 / 1e5:g} bar' if V0 is None else f'V = {V0:g} m^3/kg')
+        if any(isinstance(amount, (list, tuple)) for amount in self.initialconds.values()):
+            total = sum(condition.mol_frac.values())
+            text += f', {format_mixture({name: amount / total for name, amount in condition.mol_frac.items()})}'
+        return text
 
     def _warn_of_no_ignition(self, condition, data_list: list[GenericData], index: int, refusal: Refusal) -> None:
         """

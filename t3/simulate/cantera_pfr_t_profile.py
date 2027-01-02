@@ -177,7 +177,7 @@ class CanteraPFRTProfile(CanteraBase):
         integrator.  This is the same idealization as a measured-T(z) flow
         reactor where the wall temperature is the controlling variable and
         the gas equilibrates to the wall thermally.
-    *   Pressure is held constant at the inlet value (``rmg.reactors[0]['P']``).
+    *   Pressure is held constant at the inlet value, that of the condition.
         Density evolves with T as the parcel marches through the reactor.
     *   ``self.distance_data`` (one numpy array per condition) holds the
         segment-center positions [m].
@@ -260,6 +260,7 @@ class CanteraPFRTProfile(CanteraBase):
             f'Running a PFR-with-T-profile Lagrangian-particle simulation '
             f'{f"(with SA, sensitivity atol = {self.sa_atol:g}) " if sa_enabled else ""}'
             f'using {self.__class__.__name__} (LENGTH={LENGTH} m, N_CELLS={N_CELLS})...')
+        self.report_mixture(self.initialconds)
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]

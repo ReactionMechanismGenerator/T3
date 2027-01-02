@@ -54,8 +54,8 @@ def parse_command_line_arguments(command_line_args=None):
 
     parser = argparse.ArgumentParser(description='The Tandem Tool (T3) RMG incore runner script')
     parser.add_argument('file', metavar='FILE', type=str, nargs=1, help='The RMG input file')
-    parser.add_argument('-v', '--verbose', type=int, nargs=1, default=20, help='the logging level')
-    parser.add_argument('-m', '--maxiter', type=int, nargs=1, default=0, help='max rmg iterations')
+    parser.add_argument('-v', '--verbose', type=int, default=20, help='the logging level')
+    parser.add_argument('-m', '--maxiter', type=int, default=0, help='max rmg iterations')
     args = parser.parse_args(command_line_args)
     args.file = args.file[0]
     return args
@@ -70,7 +70,7 @@ def main() -> None:
     project_directory = os.path.abspath(os.path.dirname(args.file))
 
     initialize_rmg_log(
-        verbose=args.verbose[0],
+        verbose=args.verbose,
         log_file_name=os.path.join(project_directory, 'RMG.log'),
     )
     rmg = RMG(input_file=input_file, output_directory=project_directory)

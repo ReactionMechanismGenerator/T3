@@ -574,6 +574,7 @@ class T3:
             self.logger.info(f'Got: {self.rmg["model"]["core_tolerance"]}')
 
         self.compare_amounts_with_equivalence_ratios()
+        self.warn_of_ranges_with_equivalence_ratios()
         self.compare_sa_tolerance_with_defaults()
 
     def compare_sa_tolerance_with_defaults(self):
@@ -638,6 +639,38 @@ class T3:
                             f'for the mixtures of the equivalence ratios.\n'
                             f'  given amounts: {format_mixture(given)}\n'
                             f'{format_mixtures_by_equivalence_ratio(species, mixtures)}')
+
+    def warn_of_ranges_with_equivalence_ratios(self):
+        """
+        Log a warning if a species with a role has a range of amounts that the ignition delay times do not use.
+
+        The equivalence ratios give their mixtures, from one amount of the fuel: the mean, if the fuel has a range.
+        The range of an oxidizer or a diluent is not used at all. A range of a species without a role is refused by
+        the schema.
+        """
+        species = self.rmg['species']
+        if self.t3['sensitivity'] is None or not any(spc['equivalence_ratios'] for spc in species):
+            return
+        adapter = self.t3['sensitivity']['adapter']
+        computes_ignition = adapter is not None and not _registered_simulate_adapters[adapter].takes_ranged_amounts \
+            and any(spc['observable'] or spc['SA_observable'] for spc in species)
+        if not computes_ignition and not self._ignition_times_are_asked_for():
+            return
+        ranged = {spc['label']: spc for spc in species
+                  if spc['role'] is not None and isinstance(spc['concentration'], (list, tuple))}
+        if not ranged:
+            return
+        fuels = [label for label, spc in ranged.items() if spc['role'] == 'fuel']
+        others = [label for label in ranged if label not in fuels]
+        message = 'The ignition delay times are computed for the mixtures of the equivalence ratios, and not over a ' \
+                  'range of amounts.'
+        for label in fuels:
+            amount = ranged[label]['concentration']
+            message += f' For {label} the mean of its range is taken, {sum(amount) / len(amount):g}.'
+        if others:
+            message += f' The range of {", ".join(others)} is not used: the amount follows from the fuel, the ' \
+                       f'equivalence ratio and, for a diluent, its diluent_to_oxidizer_ratio.'
+        self.logger.warning(message)
 
     def as_dict(self) -> dict:
         """

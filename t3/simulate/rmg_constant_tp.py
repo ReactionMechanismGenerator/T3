@@ -4,14 +4,13 @@ Used to run mechanism analysis with RMG via subprocess execution.
 """
 
 import datetime
-import logging
 import os
 import numpy as np
 from typing import TYPE_CHECKING
 
 from arc.common import read_yaml_file
 
-from t3.common import SA_ATOL_RMG, expand_amounts, get_values_within_range, time_lapse
+from t3.common import SA_ATOL_RMG, time_lapse
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.factory import register_simulate_adapter
 from t3.runners.rmg_runner import run_rmg_sa_incore
@@ -181,89 +180,13 @@ class RMGConstantTP(SimulateAdapter):
 
     def generate_rmg_reactors_for_simulation(self) -> dict:
         """
-        Turn all RMG ranged reactors into individual reactors. The ``T_list`` and the ``P_list`` of the sensitivity
-        block, if given, take the place of the temperatures and of the pressures of all reactors.
+        Turn all RMG ranged reactors into individual reactors, see :meth:`expand_reactors`. An input without a range and
+        without a list of points is returned as it is.
         """
-        t_list, p_list = self._get_listed_points('T'), self._get_listed_points('P')
-        ranged_species = any(isinstance(spc['concentration'], (list, tuple)) for spc in self.rmg['species'])
-        ranged_t = any(isinstance(reactor['T'], list) for reactor in self.rmg['reactors'])
-        ranged_p = any('P' in reactor.keys() and isinstance(reactor['P'], list) for reactor in self.rmg['reactors'])
-        ranged_v = any('V' in reactor.keys() and isinstance(reactor['V'], list) for reactor in self.rmg['reactors'])
-        if not any([ranged_species, ranged_t, ranged_p, ranged_v, t_list, p_list]):
-            return self.rmg
-
-        mod_rmg = self.rmg.copy()
-        mod_rmg['reactors'] = list()
-
-        species_lists = self.get_species_concentration_lists_from_ranged_params()
-        for reactor in self.rmg['reactors']:
-            t_vals = t_list or get_values_within_range(value_range=reactor['T'],
-                                                       num=self.t3['options']['num_sa_per_temperature_range'])
-            p_vals = v_vals = None
-            if reactor.get('P') is not None:
-                p_vals = p_list or get_values_within_range(value_range=reactor['P'],
-                                                           num=self.t3['options']['num_sa_per_pressure_range'],
-                                                           use_log_scale=True)
-            elif reactor.get('V') is not None:
-                v_vals = get_values_within_range(value_range=reactor['V'],
-                                                 num=self.t3['options']['num_sa_per_volume_range'])
-            for t_val in t_vals:
-                # A liquid reactor may have neither P nor V, it still needs one condition per temperature.
-                for param in p_vals or v_vals or [None]:
-                    for species_list in species_lists:
-                        new_reactor = {k: v for k, v in reactor.items() if k not in ['T', 'P', 'V']}
-                        new_reactor['T'] = t_val
-                        new_reactor['P' if p_vals else 'V'] = param
-                        new_reactor['species_list'] = species_list
-                        if (t_list or p_list) and new_reactor in mod_rmg['reactors']:
-                            continue  # Two reactors can be the same one with the points of a list.
-                        mod_rmg['reactors'].append(new_reactor)
-
-        return mod_rmg
-
-    def _get_listed_points(self, key: str) -> list[float] | None:
-        """
-        Get the ``T_list`` or the ``P_list`` of the sensitivity block, and say in the log how it is used.
-
-        Args:
-            key (str): ``'T'`` or ``'P'``.
-
-        Returns:
-            list[float] | None: The points. ``None`` if there is no such list, or no reactor to use it in.
-        """
-        points = (self.t3['sensitivity'] or dict()).get(f'{key}_list')
-        if not points:
-            return None
-        given = [reactor[key] for reactor in self.rmg['reactors'] if reactor.get(key) is not None]
-        if not given:
-            self.logger.warning(f'The {key}_list of the sensitivity block is not used: no reactor has a {key}.')
-            return None
-        units = {'T': 'K', 'P': 'bar'}[key]
-        self.logger.info(f'The sensitivities are computed at the {key}_list of the input, {points} {units}, '
-                         f'and not at the {key} of the reactors.')
-        values = [value for entry in given for value in (entry if isinstance(entry, (list, tuple)) else [entry])]
-        outside = [point for point in points if not min(values) <= point <= max(values)]
-        if outside:
-            self.logger.warning(f'The {key}_list of the sensitivity block has points outside of the {key} of the '
-                                f'reactors, {min(values)} to {max(values)} {units}, for which the model was '
-                                f'generated: {outside}')
-        return points
-
-    def get_species_concentration_lists_from_ranged_params(self) -> list[list[dict]]:
-        """
-        Get a list of species concentrations with specific values from a range of concentrations.
-        """
-        species_lists = [[{'label': spc['label'], 'concentration': mixture[spc['label']]} for spc in self.rmg['species']
-                          if mixture[spc['label']] > 0 or spc['balance'] or not spc['reactive']]
-                         for mixture in expand_amounts(self.rmg['species'], self.t3['options'])]
-        for species_list in species_lists:
-            total = sum(s['concentration'] for s in species_list)
-            if total > 1.0 or total <= 0:
-                logging.getLogger(__name__).warning(
-                    f'Species concentrations sum to {total:.4f}, expected (0, 1]. '
-                    f'In a gas phase RMG divides each by this sum, and T3 adjusts no balance species.')
-            species_list.sort(key=lambda spc: spc['concentration'], reverse=True)
-        return species_lists
+        ranged = any(isinstance(spc['concentration'], (list, tuple)) for spc in self.rmg['species']) \
+            or any(isinstance(reactor.get(key), list) for reactor in self.rmg['reactors'] for key in ('T', 'P', 'V')) \
+            or any((self.t3.get('sensitivity') or dict()).get(key) for key in ('T_list', 'P_list'))
+        return {**self.rmg, 'reactors': self.expand_reactors()} if ranged else self.rmg
 
 
 register_simulate_adapter("RMGConstantTP", RMGConstantTP)

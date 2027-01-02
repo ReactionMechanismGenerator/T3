@@ -225,7 +225,7 @@ def _choose_by_hand(times, values):
 
 def test_rows_and_detection_choose_the_same_sample():
     """On 200 random traces, half of them with stalls, both choose the sample that the rule gives."""
-    with_stalls = without_slope = 0
+    with_stalls = 0
     for seed in range(200):
         times, values, stalls = _random_trace(seed)
         with_stalls += bool(stalls)
@@ -234,15 +234,21 @@ def test_rows_and_detection_choose_the_same_sample():
             rows.update(time, values[i], np.array([float(i)]))
         expected = [_choose_by_hand(times, values[:, k]) for k in range(3)]
         assert [_steepest_rise_index(times, values[:, k]) for k in range(3)] == expected
-        if expected[0] is None:
-            without_slope += 1
-            assert rows.rows == dict()
-        else:
-            assert rows.indices.tolist() == expected
-            assert [rows.row(index)[0] for index in expected] == expected
-            assert set(rows.rows) == set(expected)
+        assert rows.indices.tolist() == expected
+        assert [rows.row(index)[0] for index in expected] == expected
+        assert set(rows.rows) == set(expected)
     assert with_stalls >= 90
-    assert without_slope < 20
+
+
+def test_a_trace_without_a_slope_has_no_sample():
+    """If the time never moves, neither the rows nor the detection choose a sample."""
+    times, values = np.ones(4), np.arange(4.0)
+    rows = SteepestRiseRows(n_series=1)
+    for i, time in enumerate(times):
+        rows.update(time, values[i:i + 1], np.array([float(i)]))
+    assert _choose_by_hand(times, values) is None
+    assert _steepest_rise_index(times, values) is None
+    assert rows.rows == dict()
 
 
 # ---------------------------------------------------------------------------
