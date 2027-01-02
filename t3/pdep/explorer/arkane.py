@@ -21,11 +21,16 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from t3.pdep.cache import hash_file
+from t3.pdep.chebyshev import MAX_FIT_ERROR_LOG10
 from t3.pdep.diagram import T3_PES_DIAGRAM_FILENAME, draw_pes_diagram
 from t3.pdep.explorer.adapter import PESExplorerAdapter
 from t3.pdep.explorer.factory import register_explorer_adapter
 from t3.pdep.explorer.input_file import write_arkane_explorer_input_file
-from t3.pdep.me_success import check_arkane_me_success, real_stderr_lines
+from t3.pdep.me_success import (CONDA_RUN_FAILURE_REASON,
+                                check_arkane_me_success,
+                                has_conda_run_failure,
+                                has_traceback,
+                                real_stderr_lines)
 from t3.pdep.parser import canonical_channel_pair, parse_pdep_network_file, strip_rmg_index_suffix
 from t3.runners.rmg_runner import run_arkane_job
 
@@ -432,17 +437,18 @@ class ArkaneExplorerAdapter(PESExplorerAdapter):
             reasons.append('Arkane reported job failure (a non-zero exit status, or the required '
                            "'output.py' artifact was never created).")
 
-        # Failure signal 2 of 4: real stderr content. Stderr alone is not sufficient to prove
-        # success (a well-formed payload can still coexist with a real stderr problem elsewhere in
-        # the run), but real (non-ignorable) stderr content alone IS sufficient to fail the run.
-        stderr_text = None
+        # Failure signal 2 of 4: a Python traceback on stderr, or conda's report there that the command
+        # failed. A well-formed payload can still coexist with an error elsewhere in the run, so each of
+        # the two alone IS sufficient to fail the run. Any other text is not, since tools that Arkane
+        # calls write to stderr beside a good run. What to do with such text depends on the other
+        # signals, so it is judged after them, below.
+        stderr_text = ''
         if os.path.isfile(stderr_path):
-            with open(stderr_path, 'r') as f:
+            with open(stderr_path, 'r', errors='replace') as f:
                 stderr_text = f.read()
-        if stderr_text:
-            real_lines = real_stderr_lines(stderr_text)
-            if real_lines:
-                reasons.append('Arkane reported stderr output: ' + ' | '.join(real_lines))
+        stderr_lines = real_stderr_lines(stderr_text)
+        if has_conda_run_failure(stderr_text):
+            reasons.append(CONDA_RUN_FAILURE_REASON)
 
         # Failure signal 3 of 4: a fatal marker in stdout OR Arkane's own log. This is the ONLY
         # signal that catches Arkane's soft-CSE-failure archetype at the process level: exit 0,
@@ -468,7 +474,8 @@ class ArkaneExplorerAdapter(PESExplorerAdapter):
         me_success_results = []
         if output_paths and not resolution_reasons:
             for output_path in output_paths:
-                result = check_arkane_me_success(output_path=output_path)
+                result = check_arkane_me_success(output_path=output_path,
+                                                 max_fit_error_log10=MAX_FIT_ERROR_LOG10)
                 me_success_results.append(result)
                 if not result.succeeded:
                     reasons.extend(result.reasons)
@@ -484,6 +491,11 @@ class ArkaneExplorerAdapter(PESExplorerAdapter):
                 final_network_path=final_network_paths[0],
                 me_success_results=tuple(me_success_results)))
 
+        # Failure signal 2, the verdict: a traceback fails the run; other text only joins the reasons
+        # of a run that failed already, also by conda's report above.
+        if stderr_lines and (reasons or has_traceback(stderr_text)):
+            reasons.append('Arkane reported stderr output: ' + ' | '.join(stderr_lines))
+
         self.reasons = tuple(reasons)
         self.succeeded = not reasons
         if self.succeeded:
@@ -497,6 +509,10 @@ class ArkaneExplorerAdapter(PESExplorerAdapter):
             # contents, so a run recorded with no provenance at all is not replayable.
             self.manifest = self._build_manifest(input_file_path=input_file_path,
                                                  arkane_log_path=arkane_log_path)
+            # Last, since an exception above still turns the run into a recorded failure.
+            if stderr_lines and self.logger is not None:
+                self.logger.warning(f'The Arkane run in {self.output_directory} succeeded, and wrote this to '
+                                    f'stderr:\n{stderr_text}')
 
     def _draw_pes_diagram(self, final_network_path: str) -> str | None:
         """

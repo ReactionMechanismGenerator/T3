@@ -1,5 +1,12 @@
 #!/bin/bash -l
 
+# Print which step failed and end the install. Each step below calls it on failure. `set -e` is not used:
+# the shell files of conda and micromamba that this script sources are not written for it.
+fail() {
+    echo "Error: the install of T3 stopped, this step failed: $1" >&2
+    exit 1
+}
+
 # Check if Micromamba is installed
 if [ -x "$(command -v micromamba)" ]; then
     echo "Micromamba is installed."
@@ -30,54 +37,17 @@ else
     source "$BASE/etc/profile.d/conda.sh"
 fi
 
+# Create or update rmg_env from T3's own spec (package mode: rmgpy, arkane and the RMG database all
+# come from the pinned conda packages, so no RMG-Py or RMG-database clone is needed or compiled).
+# devtools/check_rmg_env.py, run at the end, asserts the result matches the spec.
+if { $COMMAND_PKG env list | grep 'rmg_env'; } >/dev/null 2>&1; then
+    $COMMAND_PKG env update -n rmg_env -f devtools/rmg_env.yml
+else
+    $COMMAND_PKG env create -f devtools/rmg_env.yml
+fi || fail "create or update rmg_env from devtools/rmg_env.yml"
+
 # Temporarily change directory to parent to install sibling repos
 pushd .
-cd ..
-
-# Clone or update RMG-database
-if [ -d "./RMG-database" ]; then
-    cd RMG-database || exit
-    git pull https://github.com/ReactionMechanismGenerator/RMG-database
-    cd ..
-else
-    git clone https://github.com/ReactionMechanismGenerator/RMG-database
-fi;
-
-# Clone or update RMG-Py
-if [ -d "./RMG-Py" ]; then
-    cd RMG-Py || exit
-    git pull https://github.com/ReactionMechanismGenerator/RMG-Py
-else
-    git clone https://github.com/ReactionMechanismGenerator/RMG-Py
-    cd RMG-Py || exit
-fi;
-
-echo "export PYTHONPATH=$PYTHONPATH:$(pwd)" >> ~/.bashrc
-echo "export PATH=$PATH:$(pwd)" >> ~/.bashrc
-PYTHONPATH=$PYTHONPATH:$(pwd)
-export PYTHONPATH
-PATH=$PATH:$(pwd)
-export PATH
-# shellcheck source=~/.bashrc
-source ~/.bashrc
-
-# Create or update rmg_env
-if { $COMMAND_PKG env list | grep 'rmg_env'; } >/dev/null 2>&1; then
-    $COMMAND_PKG env update -n rmg_env -f environment.yml
-else
-    $COMMAND_PKG env create -f environment.yml
-fi;
-
-# Activate rmg_env and compile RMG-Py
-if [ "$COMMAND_PKG" == "micromamba" ]; then
-    micromamba activate rmg_env
-else
-    conda activate rmg_env
-fi
-
-make
-
-conda deactivate
 
 # Create or update t3_env
 cd ..
@@ -86,23 +56,25 @@ if { $COMMAND_PKG env list | grep 't3_env'; } >/dev/null 2>&1; then
     $COMMAND_PKG env update -n t3_env -f environment.yml
 else
     $COMMAND_PKG env create -f environment.yml
-fi;
+fi || fail "create or update t3_env from T3's environment.yml"
 
 # Switch to t3_env and clone/install ARC
 if [ "$COMMAND_PKG" == "micromamba" ]; then
     micromamba activate t3_env
 else
     conda activate t3_env
-fi
+fi || fail "activate t3_env, to install ARC"
 
 cd ..
 if [ -d "./ARC" ]; then
-    cd ARC || exit
-    git pull https://github.com/ReactionMechanismGenerator/ARC
+    cd ARC || fail "enter the ARC folder next to T3"
+    git pull https://github.com/ReactionMechanismGenerator/ARC \
+        || fail "git pull in the ARC folder next to T3; git's own message is above. If this folder has commits or changes of its own, either bring it up to date by hand and run 'make install' again, or keep it as it is and follow 'Option 2: Manual installation' in docs/installation.md"
 else
-    git clone https://github.com/ReactionMechanismGenerator/ARC
-    cd ARC || exit
-fi;
+    git clone https://github.com/ReactionMechanismGenerator/ARC \
+        || fail "clone ARC next to T3"
+    cd ARC || fail "enter the ARC folder next to T3"
+fi
 
 PYTHONPATH=$PYTHONPATH:$(pwd)
 export PYTHONPATH
@@ -111,20 +83,25 @@ if { $COMMAND_PKG env list | grep 'arc_env'; } >/dev/null 2>&1; then
     $COMMAND_PKG env update -n arc_env -f environment.yml
 else
     $COMMAND_PKG env create -f environment.yml
-fi;
+fi || fail "create or update arc_env from ARC's environment.yml"
 
 if [ "$COMMAND_PKG" == "micromamba" ]; then
     micromamba activate arc_env
 else
     conda activate arc_env
-fi
+fi || fail "activate arc_env"
 
-make install-all
+make install-all || fail "'make install-all' in the ARC folder; ARC's own message above names the tool"
 
 conda deactivate
 
 # Restore original directory
 popd || exit
 
-# Install PyRDL into t3_env (delegates to ARC's install_pyrdl.sh)
-bash devtools/install_pyrdl.sh
+# Assert that rmg_env is the pinned environment, reached the way T3 reaches it (package mode).
+if [ "$COMMAND_PKG" == "micromamba" ]; then
+    micromamba activate t3_env
+else
+    conda activate t3_env
+fi || fail "activate t3_env, to check rmg_env"
+python devtools/check_rmg_env.py || fail "check rmg_env with devtools/check_rmg_env.py"

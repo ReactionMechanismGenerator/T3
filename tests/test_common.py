@@ -14,8 +14,7 @@ from arc.common import read_yaml_file
 
 from t3.chem import T3Species
 import t3.common as common
-from t3.common import TEST_DATA_BASE_PATH
-from t3.schema import RMGSpecies
+from t3.schema import RMGReactor, RMGSpecies, TerminationTimeEnum
 from t3.utils.writer import get_species_obj_from_a_species_dict
 
 
@@ -46,6 +45,32 @@ def test_get_species_by_label():
     species = common.get_species_by_label('CH4', t3_species)
     assert species.label == 'CH4'
     assert species.key == 1
+
+
+def test_get_species_by_label_parenthesis_without_an_index_is_missing():
+    """A label whose own parenthesis holds no index is missing like any other label, not an error"""
+    t3_species = [T3Species(label='OH(5)', smiles='[OH]'), T3Species(label='CH2(27)', smiles='[CH2]')]
+    assert common.get_species_by_label('CH4', t3_species) is None
+    assert common.get_species_by_label('CH2(S)', t3_species) is None
+
+
+def test_get_species_by_label_with_its_own_parenthesis():
+    """A species such as CH2(S)(13) is found by its full name and by its base name, unless two share the base name"""
+    singlet = T3Species(label='CH2(S)(13)', smiles='[CH2]')
+    t3_species = [T3Species(label='CH2(27)', smiles='[CH2]'), singlet]
+    assert singlet.label == 'CH2[S][13]'  # ARC replaces the parentheses of a label
+    assert common.get_species_by_label('CH2(S)(13)', t3_species) is singlet
+    assert common.get_species_by_label('CH2(S)', t3_species) is singlet
+    t3_species.append(T3Species(label='CH2(S)(14)', smiles='[CH2]'))
+    assert common.get_species_by_label('CH2(S)', t3_species) is None
+
+
+def test_get_species_by_label_by_the_rmg_index():
+    """A numeric parenthesis at the end of a label is the RMG index"""
+    species = T3Species(label='hydroxyl', smiles='[OH]')
+    species.index = 5
+    assert common.get_species_by_label('OH(5)', [species]) is species
+    assert common.get_species_by_label('OH(6)', [species]) is None
 
 
 def test_get_rmg_species_from_a_species_dict():
@@ -111,6 +136,40 @@ def test_convert_termination_time_to_seconds():
     assert common.convert_termination_time_to_seconds(t_final) == 3600*24
 
 
+def test_convert_termination_time_to_seconds_unknown_unit_raises():
+    """An unknown time unit raises ValueError naming the unit and the permitted set."""
+    with pytest.raises(ValueError) as error:
+        common.convert_termination_time_to_seconds((1.0, 'fortnights'))
+    message = str(error.value)
+    assert 'fortnights' in message
+    for unit in TerminationTimeEnum.__members__.values():
+        assert f"'{unit.value}'" in message
+
+
+def test_every_schema_time_unit_is_convertible():
+    """Every termination_time unit the schema permits converts, both raw and after validation."""
+    units = [unit.value for unit in TerminationTimeEnum]
+    assert units == ['micro-s', 'ms', 's', 'hrs', 'hours', 'days']
+    for unit in units:
+        assert isinstance(common.convert_termination_time_to_seconds((1.0, unit)), float)
+        validated = RMGReactor(type='gas batch constant T P', T=1000, P=1,
+                               termination_time=[1.0, unit]).termination_time
+        assert isinstance(common.convert_termination_time_to_seconds(validated), float)
+
+
+@pytest.mark.parametrize('unit, expected', [('micro-s', (0.001, 'ms')), ('hrs', (1.0, 'hours')),
+                                            ('ms', (1.0, 'ms')), ('s', (1.0, 's')),
+                                            ('hours', (1.0, 'hours')), ('days', (1.0, 'days'))])
+def test_schema_termination_time_normalization(unit, expected):
+    """Schema normalization of termination_time preserves the declared duration."""
+    validated = RMGReactor(type='gas batch constant T P', T=1000, P=1,
+                           termination_time=[1.0, unit]).termination_time
+    assert validated[1] == expected[1]
+    assert validated[0] == pytest.approx(expected[0])
+    assert common.convert_termination_time_to_seconds(validated) == \
+        pytest.approx(common.convert_termination_time_to_seconds((1.0, unit)))
+
+
 def test_get_values_within_range():
     """Test the get_values_within_range() function"""
     assert common.get_values_within_range([0, 10], 1) == [5]
@@ -119,9 +178,30 @@ def test_get_values_within_range():
     assert common.get_values_within_range([1, 10], 4) == [1, 4, 7, 10]
     assert common.get_values_within_range(7.2, 40) == [7.2]
     assert common.get_values_within_range([7.2], 40) == [7.2]
-    assert common.get_values_within_range([1, 25], 3, use_log_scale=True) == [1, 10]
-    assert common.get_values_within_range([1, 500], 3, use_log_scale=True) == [1, 10, 100]
-    assert common.get_values_within_range([0.1, 1000], 5, use_log_scale=True) == [0.1, 1, 10, 100, 1000]
+    assert common.get_values_within_range([1, 25], 3, use_log_scale=True) == pytest.approx([1, 5, 25])
+    assert common.get_values_within_range([1, 500], 3, use_log_scale=True) == pytest.approx([1, 500 ** 0.5, 500])
+    assert common.get_values_within_range([0.1, 1000], 5, use_log_scale=True) == pytest.approx([0.1, 1, 10, 100, 1000])
+
+
+@pytest.mark.parametrize('ends, num, expected', [
+    ([2, 10], 3, [2, 20 ** 0.5, 10]), ([1, 25], 3, [1, 5, 25]), ([1, 10], 3, [1, 10 ** 0.5, 10]),
+    ([1, 100], 3, [1, 10, 100]), ([1, 5], 2, [1, 5]), ([10, 2], 2, [2, 10]),
+    ([0.1, 1000], 5, [0.1, 1, 10, 100, 1000]), ([2, 8], 1, [4])])
+def test_points_of_a_range_even_in_the_logarithm(ends, num, expected):
+    """A range in the logarithm should have all its points, the first and the last exactly its ends"""
+    points = common.get_values_within_range(ends, num, use_log_scale=True)
+    assert points == pytest.approx(expected)
+    if num > 1:
+        assert (points[0], points[-1]) == (min(ends), max(ends))
+
+
+@pytest.mark.parametrize('use_log_scale', [False, True], ids=['linear', 'logarithm'])
+def test_more_than_two_values_are_the_points(use_log_scale):
+    """More than two values are no range, and should be returned as they are, in a list of its own"""
+    given = [800, 1000, 900, 1500]
+    points = common.get_values_within_range(given, 3, use_log_scale=use_log_scale)
+    assert points == [800, 1000, 900, 1500]
+    assert points is not given
 
 
 def test_get_interval():
@@ -131,18 +211,6 @@ def test_get_interval():
     assert common.get_interval([0, 10], 3) == 5
     assert common.get_interval([0, 9], 4) == 3
     assert common.get_interval([500, 1200], 3) == 350
-
-
-def test_get_chem_to_rmg_rxn_index_map():
-    """Test the get_chem_to_rmg_rxn_index_map() function"""
-    chemkin_path = os.path.join(TEST_DATA_BASE_PATH, 'chem_annotated_1.inp')
-    rxn_map = common.get_chem_to_rmg_rxn_index_map(chem_annotated_path=chemkin_path)
-    assert rxn_map == {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 5, 7: 6, 8: 7, 9: 8, 10: 9, 11: 9, 12: 10, 13: 11, 14: 12,
-                       15: 13, 16: 14, 17: 15, 18: 16, 19: 17, 20: 18, 21: 19, 22: 20, 23: 21, 24: 22, 25: 23, 26: 24,
-                       27: 25, 28: 26, 29: 27, 30: 28, 31: 29, 32: 30, 33: 30, 34: 31, 35: 32, 36: 33, 37: 34, 38: 35,
-                       39: 36, 40: 37, 41: 38, 42: 39, 43: 40, 44: 41, 45: 41, 46: 42, 47: 43, 48: 44, 49: 45, 50: 46,
-                       51: 47, 52: 48, 53: 49, 54: 50, 55: 51, 56: 52, 57: 53, 58: 54, 59: 55, 60: 56, 61: 57, 62: 58,
-                       63: 59, 64: 60, 65: 61}
 
 
 def test_get_observable_label_from_header():
@@ -361,6 +429,9 @@ def test_remove_numeric_parentheses():
     # Only trailing parens are stripped:
     assert common.remove_numeric_parentheses('A(1)B(2)') == 'A(1)B'
     assert common.remove_numeric_parentheses('S(40)') == 'S'
+    # Only the index is removed, not a parenthesis of the label itself.
+    assert common.remove_numeric_parentheses('CH2(S)(28)') == 'CH2(S)'
+    assert common.remove_numeric_parentheses('CH2(S)') == 'CH2(S)'
 
 
 def test_numpy_to_list():

@@ -6,7 +6,8 @@ t3 tests test_cantera_constantHP module
 """
 
 import os
-import shutil
+
+import pytest
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH
 from tests.common import run_minimal
@@ -14,6 +15,8 @@ from t3.simulate.cantera_constant_hp import CanteraConstantHP
 
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
+# Each test gets its own copy of the folder named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def test_set_up_no_sa():
@@ -43,6 +46,9 @@ def test_get_sa_coefficients():
     """
     t3 = run_minimal(project_directory=TEST_DIR)
     t3.set_paths()
+    # Do not lengthen to 5 s: at 1000 K and 1 bar the temperature settles at 0.47 s (HP) and 0.38 s (UV).
+    # After that the true sensitivities are about zero and CVODES can stop with error -4.
+    t3.rmg['reactors'][0]['termination_time'] = (0.3, 's')
     observable_list = ['OH', 'H']
     cantera_simulator_adapter = CanteraConstantHP(t3=t3.t3,
                                                   rmg=t3.rmg,
@@ -119,20 +125,3 @@ def test_get_t50():
     cantera_simulator_adapter.simulate()
     t50_list = cantera_simulator_adapter.get_t50('H2(1)')
     assert len(t50_list) == 1
-
-
-def teardown_module():
-    """
-    A method that is run after all unit tests in this class.
-    Delete all project directories created during these unit tests
-    """
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    dirs = [log_archive]
-    for dir in dirs:
-        if os.path.isdir(dir):
-            shutil.rmtree(dir, ignore_errors=True)
-    files = [os.path.join(TEST_DIR, 't3.log')]
-    for file in files:
-        if os.path.isfile(file):
-            os.remove(file)
-

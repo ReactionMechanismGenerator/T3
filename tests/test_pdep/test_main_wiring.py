@@ -18,6 +18,7 @@ ever written to.
 """
 
 import builtins
+import datetime
 import hashlib
 import os
 import shutil
@@ -25,7 +26,7 @@ import shutil
 import pytest
 
 import t3.main as t3_main
-from t3.chem import T3Species
+from t3.chem import T3Species, T3Status
 from t3.pdep.budget import (BUDGET_OUTCOME_ADMITTED,
                             BUDGET_OUTCOME_REFUSED,
                             BUDGET_SKIP_DOES_NOT_FIT_REMAINING,
@@ -55,6 +56,7 @@ from t3.pdep.join import (JOIN_STATUS_ALREADY_PRESENT,
                           )
 from t3.pdep.api import load_pdep_budget_record
 from t3.pdep.parser import parse_pdep_network_file, parse_pdep_network_text
+from t3.runners.rmg_runner import ArkaneJobResult
 from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               CACHE_STATUS_GENERATED,
                               PDepNetworkSelection,
@@ -63,7 +65,10 @@ from t3.pdep.selector import (CACHE_STATUS_CACHED_VALID,
                               )
 from arc.common import read_yaml_file, save_yaml_file
 
+from tests.common import pass_as_arcs_scheduler, run_minimal
+from tests.test_main import run_arc_up_to_its_constructor
 from tests.test_pdep._wiring_helpers import (CONDITION,
+                                             FIXTURE_ITERATION_1,
                                              NETWORK_NAME,
                                              NETWORK_REACTION_STR,
                                              build_pdep_rxns_to_explore as _build_pdep_rxns_to_explore,
@@ -918,6 +923,35 @@ class TestQueuePdepTransitionStates(object):
         assert second[0].expected_artifact_path is None
         assert second[0].t3_reaction_key == first[0].t3_reaction_key
 
+    @pytest.mark.parametrize('status', list(T3Status))
+    def test_old_partner_is_a_well_of_the_network(self, tmp_path, monkeypatch, status):
+        """Test that ARC gets the well that two path reactions share again, for the one of a later iteration.
+
+        ``TS1`` (``CH2(S)(53) + C3rad(4) <=> C4rad(5)``) is queued in iteration 1 and ``TS2``
+        (``H(34) + C4ene(26) <=> C4rad(5)``) in iteration 2. ``C4rad(5)`` is the only product of the second one,
+        so without it ARC would go on with a reaction without products.
+        """
+        t3 = _build_t3(tmp_path)
+        kwargs = dict(network=parse_pdep_network_file(_network_path(t3)),
+                      structures=_sa_dict_with_ts1_structures(t3)['structures'],
+                      network_name=NETWORK_NAME)
+        first, = t3.queue_pdep_transition_states(selection=_selection(['TS1']), **kwargs)
+        assert first.status == JOIN_STATUS_QUEUED
+        assert [species.qm_label for species in t3.species.values()] == ['s0_CH2', 's1_C3H7', 's2_C4H9']
+        for species in t3.species.values():
+            species.t3_status = status
+        t3.iteration = 2
+        t3.set_paths()
+        t3.qm['species'], t3.qm['reactions'], t3.pdep_ts_join_records = list(), list(), list()
+
+        second, = t3.queue_pdep_transition_states(selection=_selection(['TS2']), **kwargs)
+        assert second.status == JOIN_STATUS_QUEUED
+        got = run_arc_up_to_its_constructor(t3, monkeypatch, arc_kwargs=t3.qm)
+        assert pass_as_arcs_scheduler(got['species'], got['reactions']) == [(['s3_H', 's4_C4H8'], ['s2_C4H9'])]
+        assert got['reactions'][0].ts_label == second.arc_ts_label
+        assert [species.label for species in got['species']] == ['s3_H', 's4_C4H8', 's2_C4H9']
+        assert [species.t3_status for species in t3.species.values()] == [status] * 3 + [T3Status.PENDING] * 2
+
     def test_offering_the_same_network_twice_in_one_iteration_is_idempotent(self, tmp_path, monkeypatch):
         """Test the common path: several sensitive PDep reactions belong to the same network.
 
@@ -1464,6 +1498,25 @@ def _queue_usable_ts(t3, network_id='network4_2', network_ts_label='TS9') -> TSJ
     return record
 
 
+def _build_t3_for_restart(tmp_path, iteration: int):
+    """Build a T3 as a new process does (``iteration`` attribute 0), with ``t3.paths`` at an iteration
+    folder where RMG terminated and the ARC info file holds one unconverged species."""
+    shutil.copytree(FIXTURE_ITERATION_1, os.path.join(tmp_path, f'iteration_{iteration}'))
+    t3 = run_minimal(project_directory=str(tmp_path))
+    t3.set_paths(iteration=iteration)
+    t3.species = {0: T3Species(label='s0', qm_label='s0', smiles='C', reasons=['reason'],
+                               t3_status=T3Status.PENDING, t3_index=0, created_at_iteration=1)}
+    _write_arc_info(t3, species=[{'label': 's0', 'success': False}])
+    _mark_rmg_terminated(t3)
+    return t3
+
+
+def _unconverged_headings(t3) -> list:
+    """The headings of the unconverged species report in ``t3.log``."""
+    with open(t3.logger.log_file, 'r') as f:
+        return [line.strip() for line in f if 'species did not converge' in line]
+
+
 class TestProcessArcRunFinalizationWiring(object):
     """Acceptance tests for the ARC finalization wiring added to ``process_arc_run()`` and
     ``restart()``: durable one-shot transition-state capture, and the marker-backed
@@ -1554,9 +1607,49 @@ class TestProcessArcRunFinalizationWiring(object):
         assert verified.record_count == 1
         assert verified.captured_artifact_count == 1
 
+    def test_restart_reports_the_iteration_whose_arc_run_it_finalizes(self, tmp_path):
+        """A new T3 process that finalizes a terminated ARC run names that run's iteration in the log"""
+        t3 = _build_t3_for_restart(tmp_path, iteration=3)
+        _queue_usable_ts(t3)
+        _mark_arc_terminated(t3)
+        marker_path = t3.paths['ARC finalization marker']
+        assert not os.path.isfile(marker_path)
+        assert t3.iteration == 0
+
+        assert t3.restart() == (4, True, False)
+
+        assert _unconverged_headings(t3) == ['The following species did not converge in iteration 3:']
+        assert t3.iteration == 3
+        assert os.path.isfile(marker_path)
+
+    def test_restart_reports_the_iteration_whose_arc_run_it_resumes(self, tmp_path, monkeypatch):
+        """A new T3 process that resumes an interrupted ARC run names that run's iteration in the log"""
+        t3 = _build_t3_for_restart(tmp_path, iteration=3)
+        restart_path = t3.paths['ARC restart']
+        save_yaml_file(path=restart_path, content={'project': 'test'})
+        calls = []
+        monkeypatch.setattr(t3, 'run_arc',
+                            lambda input_file_path: calls.append((t3.iteration, input_file_path)))
+        assert t3.iteration == 0
+
+        assert t3.restart() == (4, True, False)
+
+        assert _unconverged_headings(t3) == ['The following species did not converge in iteration 3:']
+        assert calls == [(3, restart_path)]
+        assert t3.iteration == 3
+
+    def test_restart_without_iteration_folders_leaves_the_iteration_at_zero(self, tmp_path):
+        """A project with no iteration folder starts from scratch"""
+        t3 = run_minimal(project_directory=str(tmp_path))
+        assert t3.iteration == 0
+
+        assert t3.restart() == (0, True, False)
+
+        assert t3.iteration == 0
+
     def test_restart_does_not_double_capture_when_marker_already_present(self, tmp_path, monkeypatch):
         """Once finalization has already completed for an iteration (marker present),
-        restart() must not re-run it: not incrementing the iteration, and not invoking capture a
+        restart() must go on at the RMG run of the next iteration, and must not invoke capture a
         second time (ARC deletes calcs/statmech/kinetics/ on its next rate pass, so a second
         capture attempt after that point would find nothing, or -- if it ran before ARC's next
         pass -- would be pure repeated, unnecessary work)."""
@@ -1572,7 +1665,7 @@ class TestProcessArcRunFinalizationWiring(object):
 
         result = t3.restart()
 
-        assert result == (1, False, False)
+        assert result == (2, True, False)
         assert capture_calls == [], 'capture must not be invoked again once the marker is present'
 
     def test_marker_is_not_written_if_capture_fails_partway(self, tmp_path, monkeypatch):
@@ -1906,7 +1999,7 @@ class TestProcessArcRunFinalizationWiring(object):
         must NOT invoke append_to_rmg_libraries again -- doing so would append the same converged
         results to the RMG libraries a second time."""
         t3 = _build_t3(tmp_path)
-        t3.species = {0: T3Species(label='dummy', smiles='[OH]')}
+        t3.species = {0: T3Species(label='dummy', qm_label='dummy', smiles='[OH]')}
         _write_arc_info(t3, species=[{'label': 'dummy', 'success': True}])
         calls = []
         monkeypatch.setattr(t3_main, 'append_to_rmg_libraries', lambda **kwargs: calls.append(1))
@@ -2187,18 +2280,24 @@ class TestProcessArcRunHybridWiring(object):
 
         assert not os.path.isfile(t3.paths['ARC finalization marker'])
 
-    def test_an_unversioned_legacy_marker_reads_as_not_finalized(self, tmp_path):
-        """Marker versioning, backward direction: a marker written by the pre-versioning format
-        (the bare legacy text, no version token) must read as NOT finalized -- that marker was
-        written by a finalization that never produced hybrid network inputs, and trusting it would
-        skip the hybrid write forever. The legacy text is pinned literally here on purpose: writing
-        it via the (now versioned) constant would make this test vacuously compare the marker with
-        itself."""
+    @pytest.mark.parametrize('marker_text', [
+        pytest.param('ARC finalization completed at 2026-01-01T00:00:00\n', id='unversioned'),
+        pytest.param('ARC finalization completed (v2) at 2026-01-01T00:00:00\n', id='version 2'),
+        pytest.param('ARC finalization completed (v3) at 2026-01-01T00:00:00\n', id='version 3'),
+    ])
+    def test_a_legacy_marker_reads_as_not_finalized(self, tmp_path, marker_text):
+        """Marker versioning, backward direction: a marker written by an older format (the bare
+        legacy text with no version token, version 2, or version 3) must read as NOT finalized -- the
+        first was written by a finalization that never produced hybrid network inputs, the second by
+        one that never judged ARC's thermo, the third by one that never checked that each reaction has
+        a rate, and trusting it would skip that step forever. The legacy texts
+        are pinned literally here on purpose: writing them via the (now versioned) constant would
+        make this test vacuously compare the marker with itself."""
         t3 = _build_t3(tmp_path)
         marker_path = t3.paths['ARC finalization marker']
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
         with open(marker_path, 'w') as f:
-            f.write('ARC finalization completed at 2026-01-01T00:00:00\n')
+            f.write(marker_text)
 
         assert t3.check_arc_finalization_complete() is False
 
@@ -2224,9 +2323,14 @@ class TestProcessArcRunHybridWiring(object):
 
         assert t3.check_arc_finalization_complete() is True
 
-    def test_process_arc_run_redoes_finalization_over_a_legacy_marker(self, tmp_path):
-        """End-to-end consequence of marker versioning: with a legacy (unversioned) marker on disk
-        and real queued work present, process_arc_run() must NOT take the already-finalized
+    @pytest.mark.parametrize('marker_text', [
+        pytest.param('ARC finalization completed at 2026-01-01T00:00:00\n', id='unversioned'),
+        pytest.param('ARC finalization completed (v2) at 2026-01-01T00:00:00\n', id='version 2'),
+        pytest.param('ARC finalization completed (v3) at 2026-01-01T00:00:00\n', id='version 3'),
+    ])
+    def test_process_arc_run_redoes_finalization_over_a_legacy_marker(self, tmp_path, marker_text):
+        """End-to-end consequence of marker versioning: with an older marker (unversioned, version 2
+        or version 3) on disk and real queued work present, process_arc_run() must NOT take the already-finalized
         short-circuit -- it must redo finalization (capture + hybrid write) and leave a
         current-version marker behind."""
         t3 = _build_t3(tmp_path)
@@ -2235,7 +2339,7 @@ class TestProcessArcRunHybridWiring(object):
         marker_path = t3.paths['ARC finalization marker']
         os.makedirs(os.path.dirname(marker_path), exist_ok=True)
         with open(marker_path, 'w') as f:
-            f.write('ARC finalization completed at 2026-01-01T00:00:00\n')
+            f.write(marker_text)
 
         t3.process_arc_run()
 
@@ -2604,3 +2708,78 @@ class TestWritePdepHybridNetworkInputsPruning(object):
             'a refused manifest must not prune the still-valid hybrid output from the prior pass'
         assert not t3.check_arc_finalization_complete(), \
             'the finalization marker must not be (re-)written when process_arc_run raises'
+
+
+class TestPdepSaArkaneBoundedByMaxT3Walltime(object):
+    """
+    Test that the P-dep SA Arkane job is bounded by what is left of ``max_T3_walltime``.
+    """
+
+    @staticmethod
+    def _recording_fake(sa_dict, calls, result=True):
+        """
+        Build a fake ``run_arkane_job`` that records its keyword arguments and writes the SA output.
+
+        Args:
+            sa_dict (dict): The SA dictionary to write on success.
+            calls (list): Receives the keyword arguments of each call.
+            result: The value the fake returns.
+
+        Returns:
+            Callable: The fake.
+        """
+        def _fake(input_file, output_directory, logger=None, **kwargs):
+            calls.append(kwargs)
+            if result:
+                sensitivity_dir = os.path.join(output_directory, 'sensitivity')
+                os.makedirs(sensitivity_dir, exist_ok=True)
+                save_yaml_file(os.path.join(sensitivity_dir, 'sa_coefficients.yml'), sa_dict)
+            return result
+        return _fake
+
+    def test_a_set_limit_reaches_the_call_as_a_finite_timeout(self, tmp_path, monkeypatch):
+        """With max_T3_walltime set, the Arkane job receives the remaining budget as its timeout."""
+        t3 = _build_t3(tmp_path)
+        t3.t3['options']['max_T3_walltime'] = '00:01:00:00'
+        t3.t0 = datetime.datetime.now()
+        calls = []
+        monkeypatch.setattr(t3_main, 'run_arkane_job', self._recording_fake(_build_sa_dict(t3), calls))
+        t3.determine_species_from_pdep_network(pdep_rxns_to_explore=_build_pdep_rxns_to_explore(t3))
+        assert len(calls) == 1
+        timeout = calls[0].get('timeout')
+        assert isinstance(timeout, float)
+        assert 3500 < timeout <= 3600
+
+    def test_no_limit_keeps_the_call_unbounded(self, tmp_path, monkeypatch):
+        """Without max_T3_walltime, the Arkane job receives timeout=None, as before."""
+        t3 = _build_t3(tmp_path)
+        t3.t3['options']['max_T3_walltime'] = None
+        calls = []
+        monkeypatch.setattr(t3_main, 'run_arkane_job', self._recording_fake(_build_sa_dict(t3), calls))
+        t3.determine_species_from_pdep_network(pdep_rxns_to_explore=_build_pdep_rxns_to_explore(t3))
+        assert len(calls) == 1
+        assert calls[0].get('timeout') is None
+
+    def test_a_timed_out_job_raises_t3_walltime_exceeded(self, tmp_path, monkeypatch):
+        """An Arkane job killed at the deadline ends T3 with T3WalltimeExceeded, not a skipped method."""
+        t3 = _build_t3(tmp_path)
+        t3.t3['options']['max_T3_walltime'] = '00:01:00:00'
+        t3.t0 = datetime.datetime.now()
+        calls = []
+        timed_out = ArkaneJobResult(succeeded=False, timed_out=True, reason='timed out')
+        monkeypatch.setattr(t3_main, 'run_arkane_job',
+                            self._recording_fake(_build_sa_dict(t3), calls, result=timed_out))
+        with pytest.raises(t3_main.T3WalltimeExceeded):
+            t3.determine_species_from_pdep_network(pdep_rxns_to_explore=_build_pdep_rxns_to_explore(t3))
+        assert len(calls) == 1
+
+    def test_a_spent_budget_starts_no_job(self, tmp_path, monkeypatch):
+        """With no time left, the Arkane job is not started and T3WalltimeExceeded is raised."""
+        t3 = _build_t3(tmp_path)
+        t3.t3['options']['max_T3_walltime'] = '00:00:00:01'
+        t3.t0 = datetime.datetime.now() - datetime.timedelta(seconds=10)
+        calls = []
+        monkeypatch.setattr(t3_main, 'run_arkane_job', self._recording_fake(_build_sa_dict(t3), calls))
+        with pytest.raises(t3_main.T3WalltimeExceeded):
+            t3.determine_species_from_pdep_network(pdep_rxns_to_explore=_build_pdep_rxns_to_explore(t3))
+        assert calls == []

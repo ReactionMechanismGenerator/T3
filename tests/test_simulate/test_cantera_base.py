@@ -7,27 +7,35 @@ introduced during the refactoring to a common base class.
 """
 
 import os
-import shutil
 
 import numpy as np
+import pytest
+import yaml
 
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, TEST_DATA_BASE_PATH
+from t3.schema import RMGReactor
 from tests.common import run_minimal
 from t3.simulate.adapter import SimulateAdapter
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.cantera_constant_tp import CanteraConstantTP
 from t3.simulate.cantera_constant_hp import CanteraConstantHP
 from t3.simulate.cantera_constant_uv import CanteraConstantUV
+from t3.simulate.cantera_idt import CanteraIDT
 
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
+NH3_SA_BASE_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'nh3_base_test')
+# Each test gets its own copy of the folders and models named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
-def _make_adapter(adapter_class, observable_list=None):
+def _make_adapter(adapter_class, observable_list=None, termination_time=None):
     """Helper to construct a Cantera adapter using the minimal example model."""
     t3 = run_minimal(project_directory=TEST_DIR)
     t3.set_paths()
+    if termination_time is not None:
+        t3.rmg['reactors'][0]['termination_time'] = termination_time
     adapter = adapter_class(t3=t3.t3,
                             rmg=t3.rmg,
                             paths=t3.paths,
@@ -39,6 +47,92 @@ def _make_adapter(adapter_class, observable_list=None):
                             sa_rtol=t3.t3['sensitivity']['rtol'],
                             )
     return adapter
+
+
+def _make_adapter_with_reactor(adapter_class, **reactor_overrides):
+    """Construct a Cantera adapter after overriding keys of the first RMG reactor."""
+    t3 = run_minimal(project_directory=TEST_DIR)
+    t3.set_paths()
+    t3.rmg['reactors'][0].update(reactor_overrides)
+    return adapter_class(t3=t3.t3,
+                         rmg=t3.rmg,
+                         paths=t3.paths,
+                         logger=t3.logger,
+                         atol=t3.rmg['model']['atol'],
+                         rtol=t3.rmg['model']['rtol'],
+                         observable_list=list(),
+                         sa_atol=t3.t3['sensitivity']['atol'],
+                         sa_rtol=t3.t3['sensitivity']['rtol'],
+                         )
+
+
+def _initialize_first_condition(adapter):
+    """Load the first condition into Cantera the way ``simulate`` does."""
+    condition = adapter.conditions[0]
+    T0, P0, V0 = adapter._get_initial_state(condition)
+    adapter.reinitialize_simulation(T0=T0, P0=P0, X0=condition.mol_frac, V0=V0)
+    return condition
+
+
+# ---------------------------------------------------------------------------
+# Units reaching Cantera
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('adapter_class', [CanteraConstantTP, CanteraConstantHP, CanteraConstantUV])
+def test_set_up_pressure_reaches_cantera_in_pa(adapter_class):
+    """A reactor declared at P: 1 bar is held by Cantera at 1e5 Pa after set_up."""
+    adapter = _make_adapter_with_reactor(adapter_class, P=1)
+    _initialize_first_condition(adapter)
+    assert adapter.model.P == pytest.approx(1e5)
+    assert adapter.cantera_reactor.thermo.P == pytest.approx(1e5)
+
+
+@pytest.mark.parametrize('termination_time, expected_seconds',
+                         [((1.0, 'ms'), 1e-3), ((1.0, 'hours'), 3600.0), ((1.0, 'days'), 86400.0)])
+def test_set_up_termination_time_converted_to_seconds(termination_time, expected_seconds):
+    """The integration bound is the declared termination time expressed in seconds."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, termination_time=termination_time)
+    assert adapter.conditions[0].reaction_time.value_si == pytest.approx(expected_seconds)
+
+
+def test_set_up_micro_s_bound_end_to_end():
+    """A schema-validated 1 micro-s termination time bounds the Cantera integration at 1e-6 s."""
+    validated = RMGReactor(type='gas batch constant T P', T=1000, P=1,
+                           termination_time=[1.0, 'micro-s']).termination_time
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, termination_time=validated)
+    assert adapter.conditions[0].reaction_time.value_si == pytest.approx(1e-6)
+    adapter.simulate()
+    assert 1e-6 <= adapter.cantera_simulation.time < 1e-3
+
+
+def test_set_up_unknown_time_unit_raises():
+    """An unknown termination_time unit refuses to build the adapter, naming the unit and the permitted set."""
+    with pytest.raises(ValueError) as error:
+        _make_adapter_with_reactor(CanteraConstantTP, termination_time=(1.0, 'fortnights'))
+    message = str(error.value)
+    assert 'fortnights' in message
+    for unit in ('micro-s', 'ms', 's', 'hrs', 'hours', 'days'):
+        assert f"'{unit}'" in message
+
+
+def test_set_up_seconds_and_kelvin_unchanged():
+    """Inputs already in s and K reach Cantera unchanged."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=800, termination_time=(1.0, 's'))
+    condition = _initialize_first_condition(adapter)
+    assert condition.reaction_time.value_si == 1.0
+    assert adapter.model.T == pytest.approx(800.0)
+
+
+@pytest.mark.parametrize('adapter_class', [CanteraConstantTP, CanteraConstantHP, CanteraConstantUV])
+def test_specific_volume_reaches_cantera_as_a_density(adapter_class):
+    """An initial state given by T and a specific volume of 2 m^3/kg is held by Cantera at 0.5 kg/m^3."""
+    adapter = _make_adapter_with_reactor(adapter_class)
+    condition = adapter.conditions[0]
+    adapter.generate_conditions([condition.reactor_type], ([1.0], 's'), [condition.mol_frac],
+                                T0_list=([1000.0], 'K'), V0_list=([2.0], 'm^3/kg'))
+    _initialize_first_condition(adapter)
+    assert adapter.model.T == pytest.approx(1000.0)
+    assert adapter.model.density == pytest.approx(0.5)
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +288,9 @@ def test_all_adapters_produce_valid_sa_dict():
     structure is consistent.
     """
     for cls in (CanteraConstantTP, CanteraConstantHP, CanteraConstantUV):
-        adapter = _make_adapter(cls, observable_list=['OH', 'H'])
+        # Do not lengthen to 5 s: at 1000 K and 1 bar the temperature settles at 0.47 s (HP) and 0.38 s (UV).
+        # After that the true sensitivities are about zero and CVODES can stop with error -4.
+        adapter = _make_adapter(cls, observable_list=['OH', 'H'], termination_time=(0.3, 's'))
         adapter.simulate()
         sa_dict = adapter.get_sa_coefficients()
 
@@ -317,16 +413,161 @@ def test_nh3_thermo_sa_keys_not_none():
             assert len(values) == len(sa_dict['time'][0])
 
 
-NH3_SA_BASE_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'nh3_base_test')
+# ---------------------------------------------------------------------------
+# Reactor T / P given as lists
+# ---------------------------------------------------------------------------
+
+RANGE_800_900_K = [800.0, 850.0, 900.0]
 
 
-def teardown_module():
-    """Clean up test artifacts."""
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    if os.path.isdir(log_archive):
-        shutil.rmtree(log_archive, ignore_errors=True)
-    for f in [os.path.join(TEST_DIR, 't3.log')]:
-        if os.path.isfile(f):
-            os.remove(f)
-    if os.path.isdir(NH3_SA_BASE_TEST_DIR):
-        shutil.rmtree(NH3_SA_BASE_TEST_DIR, ignore_errors=True)
+def _condition_tps(adapter):
+    """Return the (T0, P0) ``value_si`` pair of every condition, in K and Pa, in order."""
+    return [(c.T0.value_si, c.P0.value_si) for c in adapter.conditions]
+
+
+def test_conditions_scalar_t_and_p():
+    """A scalar T and P give exactly one condition at those values."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=1)
+    assert _condition_tps(adapter) == [(1000.0, 1e5)]
+
+
+def test_conditions_length_one_lists():
+    """A length-1 T or P list is one condition at that value."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[1000.0], P=[2.0])
+    assert _condition_tps(adapter) == [(1000.0, 2e5)]
+
+
+def test_conditions_length_two_t_is_a_range():
+    """A length-2 T list is a (min, max) range, with three evenly spaced points by default."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[800, 900], P=1)
+    tps = _condition_tps(adapter)
+    assert [p for _, p in tps] == [1e5] * len(RANGE_800_900_K)
+    np.testing.assert_allclose([t for t, _ in tps], RANGE_800_900_K, rtol=1e-6)
+
+
+def test_conditions_length_two_p_is_a_range():
+    """A length-2 P list is a (min, max) range, with three points even in log P by default."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=[1, 100])
+    tps = _condition_tps(adapter)
+    assert [t for t, _ in tps] == [1000.0] * 3
+    np.testing.assert_allclose([p for _, p in tps], [1e5, 1e6, 1e7], rtol=1e-9)
+
+
+def test_conditions_long_lists_are_explicit_values():
+    """A T or P list longer than two is honoured value by value, in the given order."""
+    temperatures = [1200, 800, 1000, 900, 1100]
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=temperatures, P=1)
+    assert _condition_tps(adapter) == [(float(t), 1e5) for t in temperatures]
+    pressures = [5, 1, 20, 2, 10]
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=1000, P=pressures)
+    np.testing.assert_allclose([p for _, p in _condition_tps(adapter)], [p * 1e5 for p in pressures], rtol=1e-9)
+    assert [t for t, _ in _condition_tps(adapter)] == [1000.0] * 5
+
+
+def test_conditions_cross_product_of_t_range_and_p_values():
+    """A T range and a list of three P values give every (T, P) pair."""
+    adapter = _make_adapter_with_reactor(CanteraConstantTP, T=[800, 900], P=[1, 5, 10])
+    tps = _condition_tps(adapter)
+    assert len(tps) == len(RANGE_800_900_K) * 3
+    expected = [(t, p) for t in RANGE_800_900_K for p in (1e5, 5e5, 1e6)]
+    np.testing.assert_allclose(tps, expected, rtol=1e-6)
+
+
+def test_simulate_with_list_t_returns_data_per_condition():
+    """A list T simulates every condition and each run holds its own T and P."""
+    for adapter_class in (CanteraConstantTP, CanteraConstantHP, CanteraConstantUV):
+        adapter = _make_adapter_with_reactor(adapter_class, T=[900, 1000, 1100], P=[1, 2, 3],
+                                             termination_time=[1e-4, 's'])
+        adapter.simulate()
+        assert len(adapter.all_data) == len(adapter.conditions) == 9
+        for (t0, p0), (time, condition_data, _, _) in zip(_condition_tps(adapter), adapter.all_data):
+            assert len(time.data) > 0
+            temperature, pressure = condition_data[0], condition_data[1]
+            assert temperature.label == 'Temperature' and pressure.label == 'Pressure'
+            np.testing.assert_allclose(temperature.data[0], t0, rtol=1e-3)
+            np.testing.assert_allclose(pressure.data[0], p0, rtol=1e-3)
+        assert sorted({round(t) for t, _ in _condition_tps(adapter)}) == [900, 1000, 1100]
+
+
+# ---------------------------------------------------------------------------
+# Matching the input labels to the model species
+# ---------------------------------------------------------------------------
+
+def _make_adapter_for_labels(labels: list[str], model_path: str,
+                             observable_list: list[str] | None = None) -> CanteraConstantTP:
+    """
+    Construct an adapter for the given input labels on a model that holds a label with its own
+    parenthesis, ``CH2(S)``, and two isomers that share one formula name, ``C2H4O``.
+    """
+    names = {'CH2(1)': {'C': 1, 'H': 2}, 'CH2(S)(2)': {'C': 1, 'H': 2},
+             'C2H4O(3)': {'C': 2, 'H': 4, 'O': 1}, 'C2H4O(4)': {'C': 2, 'H': 4, 'O': 1}}
+    model = {'units': {'length': 'cm', 'quantity': 'mol', 'activation-energy': 'kcal/mol'},
+             'phases': [{'name': 'gas', 'thermo': 'ideal-gas', 'elements': ['C', 'H', 'O'],
+                         'species': list(names), 'kinetics': 'gas', 'state': {'T': 300.0, 'P': '1 atm'}}],
+             'species': [{'name': name, 'composition': composition,
+                          'thermo': {'model': 'constant-cp', 'h0': 0.0, 's0': 0.0, 'cp0': 35.0}}
+                         for name, composition in names.items()],
+             'reactions': [{'equation': 'CH2(S)(2) <=> CH2(1)',
+                            'rate-constant': {'A': 1.0e+10, 'b': 0.0, 'Ea': 0.0}}]}
+    with open(model_path, 'w') as f:
+        yaml.safe_dump(model, f, sort_keys=False)
+    t3 = run_minimal(project_directory=TEST_DIR)
+    t3.set_paths()
+    t3.paths['cantera annotated'] = model_path
+    t3.rmg['species'] = [{'label': label, 'concentration': 0.5} for label in labels]
+    return CanteraConstantTP(t3=t3.t3, rmg=t3.rmg, paths=t3.paths, logger=t3.logger,
+                             observable_list=observable_list)
+
+
+@pytest.mark.parametrize('label, name', [('CH2(S)', 'CH2(S)(2)'), ('CH2', 'CH2(1)')])
+def test_input_label_resolves_to_its_own_species(label, name, tmp_path):
+    """A label with a parenthesis of its own, and the label it starts with, each set their own species."""
+    adapter = _make_adapter_for_labels([label], str(tmp_path / 'model.yaml'))
+    assert adapter.initialconds == {name: 0.5}
+
+
+def test_input_label_shared_by_isomers_is_ambiguous(tmp_path):
+    """A label that two model species share is refused."""
+    with pytest.raises(ValueError, match="Ambiguous species label 'C2H4O'"):
+        _make_adapter_for_labels(['C2H4O'], str(tmp_path / 'model.yaml'))
+
+
+@pytest.mark.parametrize('name', ['CH2(S)(2)', 'CH2(1)'])
+def test_full_cantera_name_as_input_label_sets_its_species(name, tmp_path):
+    """An input label may be a full Cantera name, with the index suffix."""
+    adapter = _make_adapter_for_labels([name], str(tmp_path / 'model.yaml'))
+    assert adapter.initialconds == {name: 0.5}
+
+
+def test_ambiguous_label_error_names_a_remedy_that_works(tmp_path):
+    """The full name that the ambiguity error asks for is a label the adapter takes."""
+    with pytest.raises(ValueError, match="Ambiguous species label 'C2H4O'.*Use the full Cantera name"):
+        _make_adapter_for_labels(['C2H4O'], str(tmp_path / 'model.yaml'))
+    adapter = _make_adapter_for_labels(['C2H4O(3)'], str(tmp_path / 'model.yaml'))
+    assert adapter.initialconds == {'C2H4O(3)': 0.5}
+
+
+def test_full_cantera_name_as_observable_is_a_sensitive_species(tmp_path):
+    """T3 lists an observable by its input label, as written, so a full name is in the list as a full name."""
+    adapter = _make_adapter_for_labels(['CH2(S)(2)', 'CH2'], str(tmp_path / 'model.yaml'),
+                                       observable_list=['CH2(S)(2)'])
+    assert adapter.sensitive_species == ['CH2(S)(2)']
+
+
+@pytest.mark.parametrize('labels, name', [(['CH2', 'CH2(1)'], 'CH2(1)'), (['CH2(S)', 'CH2(S)'], 'CH2(S)(2)')])
+def test_second_input_entry_for_one_species_is_refused(labels, name, tmp_path):
+    """Two input entries that resolve to one model species are refused, so no amount replaces another."""
+    with pytest.raises(ValueError) as error:
+        _make_adapter_for_labels(labels, str(tmp_path / 'model.yaml'))
+    assert f"label '{labels[1]}'" in str(error.value)
+    assert f"species '{name}'" in str(error.value)
+
+
+@pytest.mark.parametrize('label, name', [('CH2(S)(2)', 'CH2(S)(2)'), ('CH2(1)', 'CH2(1)'),
+                                         ('CH2(S)', 'CH2(S)(2)'), ('CH2', 'CH2(1)')])
+def test_idt_adapter_resolves_the_labels_to_the_same_species(label, name, tmp_path):
+    """The IDT adapter matches a label to the species that the base adapter sets for it in the tests above."""
+    model_path = str(tmp_path / 'model.yaml')
+    _make_adapter_for_labels(['CH2'], model_path)
+    adapter = CanteraIDT(t3={}, rmg={'species': []}, paths={'cantera annotated': model_path, 'figs': None}, logger=None)
+    assert adapter.get_cantera_species_label(label) == name

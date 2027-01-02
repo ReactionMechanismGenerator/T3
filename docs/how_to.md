@@ -81,9 +81,10 @@ t3:
     adapter: CanteraConstantTP
 ```
 
-All Cantera adapters support **species-level sensitivity analysis** and
-**global observables** (ignition delay time `IDT`, extinction strain rate `ESR`,
-laminar flame speed `SL`).
+All adapters of this table support **species-level sensitivity analysis**. The ignition delay time is
+computed by `CanteraIDT`, whatever the adapter, see [Global observables](#global-observables).
+T3 refuses an input with `adapter: CanteraIDT` or `CanteraRCM` and an observable species: these two
+compute ignition delay times only.
 
 See [Tutorial 2](tutorials/2_adding_simulate_adapter.md) for how to create
 a new Cantera adapter.
@@ -95,16 +96,16 @@ adapter that reproduces its idealized chemistry:
 
 | Experimental setup | Adapter | Notes |
 |---|---|---|
-| Shock tube (reflected shock) | `CanteraConstantUV` or `CanteraIDT` | Standard treatment: closed, adiabatic, constant-volume batch reactor (`IdealGasReactor`). Use `CanteraConstantUV` for general simulations, or `CanteraIDT` when you need IDT-specific sensitivity analysis (brute-force or adjoint). Use `IDT` as a global observable for ignition delay measurements. |
-| Rapid compression machine (RCM) | `CanteraConstantUV` or `CanteraRCM` | Same physics but at constant pressure (`IdealGasConstPressureReactor`). Use `CanteraRCM` when you need IDT-specific sensitivity analysis. Heat loss is not modeled. |
+| Shock tube (reflected shock) | `CanteraConstantUV` | Standard treatment: closed, adiabatic, constant-volume batch reactor (`IdealGasReactor`). For ignition delays and their sensitivities (brute-force or forward) use `IDT` as a [global observable](#global-observables). |
+| Rapid compression machine (RCM) | `CanteraConstantUV` | For ignition delays use `IDT` as a [global observable](#global-observables): they and their sensitivities are computed at constant volume. An RCM point of a `version: 1` file of measured delays (`experimental_idt_path`) runs at constant pressure from its compressed state, or with its volume history. Heat loss is not modeled. |
 | Constant-volume bomb | `CanteraConstantUV` | Adiabatic version. |
 | Flow reactor (isothermal) | `CanteraPFR` | Lagrangian PFR: a parcel of gas advected at constant T, P. |
 | Flow reactor with measured wall temperature | `CanteraPFRTProfile` | Lagrangian PFR with a hard-coded axial temperature profile `T(z)` (energy equation off).  The geometry, the breakpoints, and the profile shape are set by module-level constants in `t3/simulate/cantera_pfr_t_profile.py` (defaults to an 80 cm reactor: a 20 cm raised-cosine ramp 300 → 900 K, a 40 cm 900 K plateau, and a 20 cm raised-cosine ramp 900 → 500 K).  Pressure stays at the inlet value; density evolves with `T`.  Supports SA -- the SA coefficients are returned as a function of axial position `z` (the reactor is steady-state in the lab frame), via an extra `'distance'` key in the `sa_dict`. |
 | Flow reactor (adiabatic) | not yet supported | Would require an adiabatic PFR variant of `CanteraPFR`. |
 | Closed isothermal/isobaric vessel | `CanteraConstantTP` | Energy equation disabled. |
 | Closed adiabatic vessel at constant P | `CanteraConstantHP` | Energy equation enabled. |
-| Jet-stirred reactor (JSR / PSR / CSTR) | `CanteraJSR` | Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the `termination_time` of the corresponding `gas batch constant T P` reactor entry, and the mass flow rate is set so that `mdot = m_reactor / tau`. Reactor volume is controlled by the module-level `VOLUME` constant in `t3/simulate/cantera_jsr.py` (defaults to 100 cm³). |
-| Laminar premixed flame | not yet supported as an adapter | Cantera's `FreeFlame` is used internally for the `SL` global observable, but there is no standalone flame adapter. |
+| Jet-stirred reactor (JSR / PSR / CSTR) | `CanteraJSR` | Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the `termination_time` of the corresponding `gas batch constant T P` reactor entry, and the mass flow rate is set so that `mdot = m_reactor / tau`. The simulation runs to the steady state (no mole fraction above 1e-9 moves by more than 1e-6 of it in one residence time), usually 5 to 20 residence times, and ends with an error if there is none after 100. Reactor volume is controlled by the module-level `VOLUME` constant in `t3/simulate/cantera_jsr.py` (defaults to 100 cm³). |
+| Laminar premixed flame | not yet supported | T3 computes no laminar flame speed. |
 
 If your target is not covered by an existing adapter, see
 [Writing simulation adapters](#writing-simulation-adapters) and
@@ -144,7 +145,8 @@ rmg:
 
 ### Global observables
 
-The Cantera adapters support global observables in addition to species concentrations:
+T3 can compute the ignition delay time and its sensitivities in addition to those of species
+concentrations. `CanteraIDT` does this, whatever the adapter of the input:
 
 ```yaml
 t3:
@@ -153,11 +155,8 @@ t3:
     global_observables: ['IDT']  # ignition delay time
 ```
 
-Available global observables:
-
-- `IDT` - Ignition delay time
-- `ESR` - Extinction strain rate
-- `SL` - Laminar flame speed
+`IDT` is the only global observable in this version. The extinction strain rate (`ESR`) and the
+laminar flame speed (`SL`) are not implemented, and T3 refuses an input that asks for one of them.
 
 ### Multi-condition SA
 
@@ -176,11 +175,17 @@ rmg:
       P: [1, 10]        # P range in bar
 ```
 
-You can also specify explicit T and P lists for SA:
+If the input has several reactors, each of them is simulated. The ignition delay adapters
+(`CanteraIDT` and `CanteraRCM`) choose the number of T and P points themselves, see the
+[input reference](input_reference.md).
+
+You can also specify explicit T and P lists for SA. They take the place of the temperatures and
+pressures of all reactors (the ignition delay adapters do not read them):
 
 ```yaml
 t3:
   sensitivity:
+    adapter: CanteraConstantTP
     T_list: [800, 1000, 1200]  # explicit temperatures for SA
     P_list: [1, 10]            # explicit pressures for SA
 ```
@@ -211,6 +216,16 @@ sa_dict = {
 SA results are saved to `sa_coefficients.yml` in YAML format for persistence
 and can be loaded back with `sa_dict_from_yaml()`.
 
+!!! Note "JSR: SA of the steady state only"
+    `get_sa_coefficients()` of the `CanteraJSR` adapter gives one time per
+    condition, the one at which the reactor is at its steady state, and
+    arrays of one coefficient. T3 ranks a JSR by these and not by the start-up.
+    With SA, the reactor goes on until the coefficients of the species that were
+    asked for stand still, too: none moves by more than 1e-3 of the largest one of
+    its species in one residence time, nor the mole fraction of such a species, if
+    it is under 1e-9, by more than 1e-4 of it. A trace that is so small that it is
+    the noise of the solver never does, and a run that asks for it ends with an error.
+
 !!! Note "PFR with prescribed `T(z)`: SA is indexed by distance"
     The `CanteraPFRTProfile` adapter is the one exception to the time-axis
     convention.  It is steady-state in the lab frame, so the natural
@@ -222,6 +237,9 @@ and can be loaded back with `sa_dict_from_yaml()`.
     populated (with the cumulative residence time at each cell) so all of
     T3's existing SA-consuming code keeps working unchanged; code that
     wants to plot SA against `z` should use `sa_dict['distance']`.
+    With SA each cell ends at a step of the solver, so the mole fractions
+    differ a little from those of a run without SA: in three profiles, by up
+    to 0.2 % at the outlet and 7 % in the ramp, for species above 1e-9.
 
 
 ## Save an input file from the API
@@ -334,6 +352,17 @@ for all important radicals of a fuel molecule in advance (before RMG generates a
 This pre-QM computation is called the "iteration 0" of T3 and is achieved by specifying `species`
 and/or `reactions` in the QM section of the input. The corresponding computations will be executed,
 and the computed thermo-kinetic parameters will be used by RMG in all consecutive T3 iterations.
+
+T3 computes an entry under a name of its own, e.g., `npropyl` becomes `s0_npropyl`; the log gives this name
+for each entry, and it is the one in ARC's folders and in the libraries.
+All reactants and products of a reaction must also be listed under `species`.
+Entries that differ only in cis and trans, or in another stereochemistry, are one species for T3, as they are
+for RMG, and only the first of them is computed.
+An entry that is added to the QM section after the project has begun is not computed; T3 names such a species
+in a warning.
+A species that takes part in a reaction of a later iteration is computed again there.
+A species with `compute_thermo: false`, `include_in_thermo_lib: false` or `e0_only: true` gets no thermo into T3's
+libraries, and counts as converged when ARC has computed it.
 
 See the [pre-QM example](examples.md#pre-qm-iteration-0) for a working input file.
 

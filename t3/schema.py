@@ -15,7 +15,8 @@ from arc.common import read_yaml_file
 
 from t3.common import (DATA_BASE_PATH, METHOD_MAP, VALID_CHARS,
                        convert_pressure_to_bar, convert_temperature_to_kelvin, convert_time_to_seconds,
-                       convert_volume_to_cubic_meters)
+                       convert_volume_to_cubic_meters, determine_concentrations_by_equivalence_ratios,
+                       format_mixture, format_mixtures_by_equivalence_ratio)
 from t3.simulate.factory import _registered_simulate_adapters
 
 
@@ -50,7 +51,7 @@ class T3Options(BaseModel):
     fit_missing_GAV: bool = False
     max_T3_iterations: Annotated[int, Field(gt=0)] = 10
     max_RMG_exceptions_allowed: Annotated[int, Field(ge=0)] | None = 10
-    max_RMG_walltime: Annotated[str, Field(pattern=r'\d+:\d\d:\d\d:\d\d')] = '00:00:00:00'
+    max_RMG_walltime: Annotated[str, Field(pattern=r'^\d+:\d\d:\d\d:\d\d$')] = '00:06:00:00'  # zeros mean no limit
     max_T3_walltime: Annotated[str, Field(pattern=r'\d+:\d\d:\d\d:\d\d')] | None = None
     max_rmg_processes: Annotated[int, Field(ge=1)] | None = None
     max_rmg_iterations: Annotated[int, Field(ge=1)] | None = None
@@ -132,7 +133,8 @@ class IDTCriterionEnum(str, Enum):
 class IDTSAMethodEnum(str, Enum):
     """SA method for IDT sensitivity analysis."""
     brute_force = 'brute_force'
-    adjoint = 'adjoint'
+    forward = 'forward'
+    adjoint = 'adjoint'  # Deprecated alias of forward: it runs the same method, and the adapter warns.
 
 
 class TemperatureUnitEnum(str, Enum):
@@ -186,7 +188,9 @@ class ExperimentalIDTRefusalReason(str, Enum):
     """Typed reasons why an otherwise valid experimental point was not scored."""
     unmappable_species = 'unmappable species'
     target_species_absent = 'target species absent'
+    ambiguous_species = 'ambiguous species'
     ignition_not_resolved = 'ignition not resolved'
+    event_apart_from_heating = 'target event apart from the heating'
     simulation_failed = 'simulation failed'
 
 
@@ -442,9 +446,19 @@ class T3Sensitivity(BaseModel):
     A class for validating input.T3.sensitivity arguments
     """
     adapter: Annotated[str, Field(max_length=255)] | None = 'CanteraConstantTP'
-    atol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-6
+    # None: by the adapter, each names its own default. A value goes to every adapter.
+    atol: Annotated[float, Field(gt=0, lt=1e-1)] | None = None
     rtol: Annotated[float, Field(gt=0, lt=1e-1)] = 1e-4
+    # If a run with sensitivities crawls or stands still, a closed reactor with the energy on runs once more, with atol
+    # times this.
+    atol_second_try_factor: Annotated[float, Field(gt=1, allow_inf_nan=False)] = 100
+    # Compare the coefficients of the chosen parameters with finite differences. After a first try it reports, and the
+    # choice stays. After a second try, see atol_second_try_factor, T3 does not use them if there is a mismatch.
+    check_coefficients: bool = True
     global_observables: list[Annotated[str, Field(min_length=2, max_length=3)]] | None = None
+    # The smallest size of a coefficient by which T3 takes a parameter. For an observable x it is d ln(x) / d ln(k), and
+    # for reactions alone: the species are ranked by enthalpy without a threshold. For the ignition delay, by either
+    # idt_sa_method, it is d ln(IDT) / d ln(k) for reactions and d ln(IDT) / dH for species, with H in kJ/mol.
     SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] = 0.01
     max_sa_workers: Annotated[int, Field(ge=1)] = 24
     pdep_SA_threshold: Annotated[float, Field(gt=0, lt=0.5)] | None = 0.001
@@ -461,6 +475,20 @@ class T3Sensitivity(BaseModel):
     P_list: list[Annotated[float, Field(gt=0)]] | None = None
     idt_criterion: IDTCriterionEnum = IDTCriterionEnum.max_dOHdt
     idt_sa_method: IDTSAMethodEnum = IDTSAMethodEnum.brute_force
+    # Brute-force IDT SA perturbs, at each working point, only this many parameters of each kind, ranked by their rate
+    # of progress at ignition; None is all. `strict=True` refuses `true`, which would otherwise validate as 1.
+    idt_sa_top_rop_reactions: Annotated[int, Field(ge=0, strict=True)] | None = None
+    idt_sa_top_rop_species: Annotated[int, Field(ge=0, strict=True)] | None = None
+    # A forward IDT run with sensitivities ends when it has reached the known ignition time and the slope of the watched
+    # series is below this part of its largest value. None runs to max_idt.
+    idt_sa_end_slope: Annotated[float, Field(gt=0, lt=1)] | None = 0.1
+    # The integration horizon of every IDT trace, seconds. A point whose trace ends while still heating is refused.
+    # A point whose run ends with under half of the temperature rise at full reaction, e.g. between two heat-release
+    # stages, runs again to 10 and then to 100 times this end; a larger value saves these runs.
+    max_idt: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 1.0
+    # An IDT simulation fails when more than this fraction of its working points is refused; 1 never fails. It is the
+    # default because points that do not ignite are the right answer on a cold or low-pressure grid.
+    max_idt_refusal_fraction: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)] = 1.0
     delta_h: Annotated[float, Field(gt=0)] = 0.1
     delta_k: Annotated[float, Field(gt=0, lt=1)] = 0.05
     adaptive_perturbation: bool = False
@@ -493,9 +521,11 @@ class T3Sensitivity(BaseModel):
         """T3Sensitivity.global_observables validator"""
         if value is not None:
             for i, entry in enumerate(value):
-                if entry.lower() not in ['idt', 'esr', 'sl']:
-                    raise ValueError(f'The global observables list must contain a combination of "IDT", "ESR", and "SL", '
-                                     f'Got {entry} in {value}')
+                if entry.lower() in ['esr', 'sl']:
+                    raise ValueError(f'The global observable "{entry}" is not implemented in this version of T3. '
+                                     f'Take it out of the list, got {value}')
+                if entry.lower() != 'idt':
+                    raise ValueError(f'The global observables list can contain "IDT" only, got {entry} in {value}')
                 if entry.lower() in [value[j].lower() for j in range(i)]:
                     raise ValueError(f'The global observables list must not contain repetitions, got {value}')
         return value
@@ -529,6 +559,16 @@ class T3Sensitivity(BaseModel):
                 raise ValueError(f'The ME methods list must not contain repetitions, got {value}')
             normalized.append(method)
         return normalized
+
+    @model_validator(mode='after')
+    def check_idt_sa_top_rop(self) -> T3Sensitivity:
+        """Refuse the top-rate-of-progress keys with the forward IDT SA (alias: adjoint), which perturbs nothing."""
+        if self.idt_sa_method in (IDTSAMethodEnum.forward, IDTSAMethodEnum.adjoint):
+            for key in ('idt_sa_top_rop_reactions', 'idt_sa_top_rop_species'):
+                if getattr(self, key) is not None:
+                    raise ValueError(f'{key} applies to brute-force IDT SA only, it cannot be set together with '
+                                     f'idt_sa_method: {self.idt_sa_method.value}. Got {key} = {getattr(self, key)}.')
+        return self
 
 
 class T3Uncertainty(BaseModel):
@@ -717,7 +757,7 @@ class RMGReactor(BaseModel):
     P: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     V: Annotated[float, Field(gt=0)] | list[Annotated[float, Field(gt=0)]] | None = None
     termination_conversion: dict[str, Annotated[float, Field(gt=0, lt=1)]] | None = None
-    termination_time: tuple[Annotated[float, Field(gt=0)], TerminationTimeEnum] | None = None
+    termination_time: tuple[Annotated[float, Field(gt=0, allow_inf_nan=False)], TerminationTimeEnum] | None = None
     termination_rate_ratio: Annotated[float, Field(gt=0, lt=1)] | None = None
     conditions_per_iteration: Annotated[int, Field(gt=0)] = 12
     idt_mode: IDTModeEnum = IDTModeEnum.matrix
@@ -768,10 +808,13 @@ class RMGReactor(BaseModel):
     @classmethod
     def check_v(cls, value, info: ValidationInfo):
         """RMGReactor.V validator"""
+        reactor_type = info.data.get('type')
+        if reactor_type and 'liquid' in reactor_type and isinstance(value, list):
+            raise ValueError(f'A volume range cannot be specified for a liquid-phase reactor: RMG takes the volume '
+                             f'from the concentrations, so all points of the range would be the same run. Got: {value}.')
         if isinstance(value, list) and len(value) < 2:
             raise ValueError(f'When specifying the volume as a list, at least two values are required,\n'
                              f'got {len(value)} values: {value}.')
-        reactor_type = info.data.get('type')
         if reactor_type and 'liquid' in reactor_type and value is None:
             raise ValueError('The reactor volume must be specified for a liquid-phase reactor.')
         if reactor_type and 'gas' in reactor_type and value is not None:
@@ -786,7 +829,7 @@ class RMGReactor(BaseModel):
             raise ValueError(f'The specified termination time must be a list of 2 entries: '
                              f'the value (a float) and the units (a string). Got: {value}')
         if value[1] == TerminationTimeEnum.micro_s:
-            value= (value[0] * 1000, TerminationTimeEnum.ms)
+            value= (value[0] / 1000, TerminationTimeEnum.ms)
         elif value[1] == TerminationTimeEnum.hrs:
             value = (value[0] ,TerminationTimeEnum.hours)
         value = (value[0], value[1].value)  # convert the Enum class into a string
@@ -1126,6 +1169,40 @@ class RMG(BaseModel):
         return self
 
     @model_validator(mode='after')
+    def check_mixture_has_amounts(self) -> RMG:
+        """
+        A mixture given by equivalence ratios also requires an amount for each species with a role.
+
+        The equivalence ratios set the mixtures of the ignition delay only. RMG, the sensitivity
+        adapters and the flux diagram read ``concentration``, which is 0 by default. Without this
+        check RMG silently gets a mixture with no oxidizer (or no diluent, or no fuel), and the
+        ignition delay is then computed on a model of another chemistry.
+        """
+        if not any(spc.role == SpeciesRoleEnum.fuel and spc.equivalence_ratios for spc in self.species):
+            return self
+        missing = [spc.label for spc in self.species if spc.role is not None and spc.concentration == 0]
+        if missing:
+            species = [spc.model_dump() for spc in self.species]
+            given = {spc.label: spc.concentration for spc in self.species if spc.concentration != 0}
+            try:
+                mixtures = determine_concentrations_by_equivalence_ratios(species)
+                advice = (f"The amounts of each equivalence ratio are:\n"
+                          f"{format_mixtures_by_equivalence_ratio(species, mixtures)}\n"
+                          f"RMG takes ONE mixture: pick one line, and write its amounts as the "
+                          f"'concentration' of each species.")
+            except Exception as e:  # The input is refused whatever the reason for having no amounts to suggest.
+                advice = (f"Write the 'concentration' of each species. T3 could not compute the amounts "
+                          f"of the equivalence ratios: {e}")
+            raise ValueError(
+                f"The mixture has species with a role but without an amount ('concentration' is 0): "
+                f"{', '.join(missing)}.\n"
+                f"T3 uses 'equivalence_ratios' for the ignition delay only. RMG, the sensitivity adapters and "
+                f"the flux diagram read 'concentration'.\n"
+                f"RMG would get this mixture: {format_mixture(given) or 'no species at all'}.\n"
+                f"{advice}")
+        return self
+
+    @model_validator(mode='after')
     def check_species_and_reactors(self) -> RMG:
         if self.reactors and self.species:
             reactor_types = {reactor.type for reactor in self.reactors}
@@ -1141,6 +1218,17 @@ class RMG(BaseModel):
                                  f'if gas phase reactors are defined.')
             if len(balance_species) > 1:
                 raise ValueError(f'Only a single species may be defined as balance,\ngot: {balance_species}')
+            if balance_species:
+                # RMG stops if the ranges could bring the amount of its balance species below 0.
+                amount = next(s.concentration for s in self.species if s.balance)
+                ranged = [s for s in self.species if isinstance(s.concentration, tuple)]
+                width = sum(s.concentration[1] - s.concentration[0] for s in ranged)
+                if width > amount * (1 + 1e-9):  # The margin is for the rounding of the widths.
+                    raise ValueError(f'The concentration ranges of {", ".join(s.label for s in ranged)} are {width:g} '
+                                     f'wide together. With {balance_species[0]} as the balance species, whose '
+                                     f'concentration is {amount:g}, RMG accepts at most that width. Narrow the '
+                                     f'ranges, give {balance_species[0]} a larger concentration, or set no balance '
+                                     f'species.')
             if len(solvent_species) > 1:
                 raise ValueError(f'Only a single species may be defined as a solvent,\ngot: {solvent_species}')
             species_labels = {s.label for s in self.species}
@@ -1355,14 +1443,16 @@ class PESQMSection(LevelOfTheoryMixin, PESStrictSection):
     # BEFORE any QM runs -- a flat energy window over the E0 surface, the barrier's provenance, and
     # RMG's own RateUncertainty variance -- so it reaches the low bimolecular entrance channels whose
     # sensitivity is a structural zero the 'sensitive' screen cannot measure (see t3.pdep.distrust).
-    scope: Literal['all', 'sensitive', 'distrust'] = 'sensitive'
+    # 'all' is another spelling of ``selection: all``: no ranking and no floor. ``None`` is what
+    # PESLoopConfig sets beside a ``selection`` list, which replaces the scope.
+    scope: Literal['all', 'sensitive', 'distrust'] | None = 'sensitive'
     max_transition_states_per_round: Annotated[int, Field(gt=0, strict=True)] = 10
     # The smallest measured ln(k) response that justifies spending QM on a transition state,
     # mirroring T3's in-run ``t3.sensitivity.pdep_min_delta_ln_k`` (same default, same bounds).
-    # Applies under the 'sensitive' and 'all' scopes: 'sensitive' ranks and 'all' does not, but
-    # neither may queue a transition state whose measured leverage is below this floor -- its capture
-    # manifest would then record a coefficient that never justified anything. The 'distrust' scope
-    # does not gate on it (its whole point is that a structural-zero sensitivity is meaningless).
+    # Applies under the 'sensitive' scope only: it may not queue a transition state whose measured
+    # leverage is below this floor -- its capture manifest would then record a coefficient that never
+    # justified anything. The 'distrust' scope does not gate on it (its whole point is that a
+    # structural-zero sensitivity is meaningless), and under a ``selection`` the request decides.
     min_delta_ln_k: Annotated[float, Field(gt=0, lt=1)] = 1e-3
     # The flat energy window half-width (kJ/mol) for the 'distrust' scope: a saddle more than this
     # above the lowest saddle on the surface carries negligible flux and is declined. Unused under
@@ -1377,6 +1467,7 @@ class PESTerminationSection(PESStrictSection):
     # strict=True because bool is a subclass of int: without it, `max_rounds: true` in a YAML
     # input validates happily as 1 and silently caps the loop at a single round.
     max_rounds: Annotated[int, Field(gt=0, strict=True)] = 5
+    # With False, a transition state that failed is asked for again each round, up to max_rounds.
     stop_when_no_new_ts: bool = True
 
 
@@ -1387,14 +1478,51 @@ class PESReuseSection(PESStrictSection):
     from_t3_projects: list[str] = Field(default_factory=list)
 
 
+class PESSelectionSection(PESStrictSection):
+    """
+    A class for validating a ``selection`` list: the labels of the transition states and wells to
+    compute, spelled as in the ``network`` file (``None`` means ``pes.network``).
+    """
+    transition_states: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    wells: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    network: Annotated[str, Field(min_length=1)] | None = None
+
+    @model_validator(mode='after')
+    def check_entries(self):
+        """Refuse a selection of nothing, and count a repeated label once."""
+        self.transition_states = list(dict.fromkeys(self.transition_states))
+        self.wells = list(dict.fromkeys(self.wells))
+        if not self.transition_states and not self.wells:
+            raise ValueError("The PES 'selection' names no entry: give 'transition_states', 'wells' "
+                             "or both, or write 'selection: all'.")
+        return self
+
+
 class PESLoopConfig(PESStrictSection):
     """
     A class for validating the standalone PES exploration loop's input file.
     """
     pes: PESSection
     qm: PESQMSection = Field(default_factory=PESQMSection)
+    selection: Literal['all'] | PESSelectionSection | None = None
     termination: PESTerminationSection = Field(default_factory=PESTerminationSection)
     reuse: PESReuseSection = Field(default_factory=PESReuseSection)
+
+    @model_validator(mode='after')
+    def check_selection_and_scope(self):
+        """A selection replaces ``qm.scope``, and ``qm.scope: all`` is ``selection: all``."""
+        scope = self.qm.scope if 'scope' in self.qm.model_fields_set else None
+        if self.selection is None:
+            if self.qm.scope is None:
+                raise ValueError("Without a 'selection' the PES loop needs a scope in 'qm.scope'.")
+            self.selection = 'all' if scope == 'all' else None
+            return self
+        own_scope = 'all' if self.selection == 'all' else None
+        if scope not in (None, own_scope):
+            raise ValueError(f"A PES 'selection' replaces the scope, so it cannot be combined with "
+                             f"'qm.scope: {scope}'. Remove one of the two.")
+        self.qm = self.qm.model_copy(update={'scope': own_scope})
+        return self
 
 
 class InputBase(BaseModel):
@@ -1438,6 +1566,7 @@ class InputBase(BaseModel):
             else:
                 if solvents:
                     raise ValueError(f'No solvent species are allowed for gas phase reactors, got: {solvents}')
+            self._check_simulations(is_liquid)
             if self.rmg.model and self.rmg.model.core_tolerance \
                     and self.t3.options and self.t3.options.max_T3_iterations:
                 core_tol = self.rmg.model.core_tolerance
@@ -1448,3 +1577,48 @@ class InputBase(BaseModel):
                                          f'cannot be greater than the max number of T3 iterations '
                                          f'({max_iter}).')
         return self
+
+    def _check_simulations(self, is_liquid: bool) -> None:
+        """
+        Refuse, before RMG runs, an input that the simulations of the sensitivity block cannot run.
+
+        Args:
+            is_liquid (bool): Whether the input has a liquid phase reactor.
+
+        Raises:
+            ValueError: If a simulation takes gas phase reactors only and one is a liquid, if it needs a termination
+                time and a reactor has none, if ignition delay times are asked for with a range of amounts, or if the
+                adapter computes ignition delay times only and a species is an observable.
+        """
+        sensitivity = self.t3.sensitivity
+        if sensitivity is None:
+            return
+        adapters = list()
+        observables = [spc.label for spc in self.rmg.species if spc.observable or spc.SA_observable]
+        # The adapter of the block runs only if there is an observable.
+        if sensitivity.adapter is not None and observables:
+            adapters.append(sensitivity.adapter)
+        if any(observable.lower() == 'idt' for observable in sensitivity.global_observables or list()):
+            adapters.append('CanteraIDT')
+        # Equivalence ratios give the amounts of the species with a role, see CanteraIDT.
+        from_ratios = any(spc.equivalence_ratios for spc in self.rmg.species)
+        ranged = [spc.label for spc in self.rmg.species
+                  if isinstance(spc.concentration, tuple) and not (from_ratios and spc.role is not None)]
+        no_time = any(reactor.termination_time is None for reactor in self.rmg.reactors)
+        for name in adapters:
+            adapter = _registered_simulate_adapters[name]
+            if is_liquid and adapter.gas_only:
+                raise ValueError(f'The simulation adapter {name} simulates gas phase reactors only, and a reactor of '
+                                 f'the input is a liquid. For a liquid, use RMGConstantTP.')
+            if no_time and adapter.needs_termination_time:
+                raise ValueError(f'The simulation adapter {name} runs each reactor up to its termination_time, and a '
+                                 f'reactor of the input has none.')
+            if ranged and not adapter.takes_ranged_amounts:
+                raise ValueError(f'The simulation adapter {name} computes ignition delay times for given mixtures, and '
+                                 f'not for a range of amounts, got a range for: {", ".join(ranged)}. Give the amounts, '
+                                 f'or the roles and the equivalence_ratios.')
+        if sensitivity.adapter in ('CanteraIDT', 'CanteraRCM') and observables:
+            raise ValueError(f'The simulation adapter {sensitivity.adapter} computes ignition delay times only, and '
+                             f'not the sensitivities of a species, got the observable species: '
+                             f'{", ".join(observables)}. Choose another adapter for them, such as CanteraConstantUV. '
+                             f"For the sensitivities of ignition delay times give global_observables: ['IDT'].")

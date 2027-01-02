@@ -10,6 +10,7 @@ only the reactor type.
 
 import cantera as ct
 
+from t3.common import SA_ATOL_ENERGY_ON, SA_ATOL_ENERGY_ON_MAY_CRAWL
 from t3.simulate.cantera_idt import CanteraIDT
 from t3.simulate.factory import register_simulate_adapter
 
@@ -24,9 +25,12 @@ class CanteraRCM(CanteraIDT):
     differs.
     """
 
+    default_sa_atol = SA_ATOL_ENERGY_ON
+    sa_atol_may_crawl = SA_ATOL_ENERGY_ON_MAY_CRAWL
+
     def _create_reactor(self, model: ct.Solution, energy: str = 'on'):
         """Create a constant-pressure reactor for RCM simulation."""
-        return ct.IdealGasConstPressureReactor(model, energy=energy)
+        return ct.IdealGasConstPressureReactor(model, energy=energy, clone=False)
 
 
 register_simulate_adapter("CanteraRCM", CanteraRCM)

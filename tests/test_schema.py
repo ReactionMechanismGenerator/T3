@@ -107,6 +107,20 @@ def test_t3_options_schema():
         T3Options(shared_library_name='lib@name')
 
 
+def test_max_rmg_walltime_default():
+    """The default of the RMG time budget is a visible 6 hours; no limit has to be asked for."""
+    assert T3Options().max_RMG_walltime == '00:06:00:00'
+    assert T3Options(max_RMG_walltime='00:00:00:00').max_RMG_walltime == '00:00:00:00'
+
+
+@pytest.mark.parametrize('text', ['', '5', '02:00:00', 'x00:02:00:00', '00:02:00:00x', '1:00:02:00:00',
+                                  '-1:02:00:00', '00:02:00:00\n'])
+def test_max_rmg_walltime_refuses_a_text_that_is_not_a_time(text):
+    """The whole text has to be 'DD:HH:MM:SS', not only a part of it."""
+    with pytest.raises(ValidationError):
+        T3Options(max_RMG_walltime=text)
+
+
 def test_t3options_flux_diagram_defaults():
     from t3.schema import T3Options
     opts = T3Options()
@@ -141,6 +155,15 @@ def test_t3options_flux_diagram_reactors_rejects_bool():
             T3Options(flux_diagram_reactors=bad)
 
 
+@pytest.mark.parametrize('entry', ['ESR', 'esr', 'SL', 'sl'])
+def test_a_global_observable_that_is_not_implemented_is_refused(entry):
+    """The extinction strain rate and the laminar flame speed are known by name, but T3 does not compute them."""
+    assert T3Sensitivity(global_observables=['IDT']).global_observables == ['IDT']
+    for entries in ([entry], ['IDT', entry]):
+        with pytest.raises(ValidationError, match=f'"{entry}" is not implemented'):
+            T3Sensitivity(global_observables=entries)
+
+
 def test_t3_sensitivity_schema():
     """Test creating an instance of T3Sensitivity"""
     t3_sensitivity = T3Sensitivity(adapter='CanteraConstantTP',
@@ -165,6 +188,12 @@ def test_t3_sensitivity_schema():
     assert t3_sensitivity.top_SA_species == 10
     assert t3_sensitivity.top_SA_reactions == 10
     assert t3_sensitivity.max_sa_workers == 24  # default
+
+    assert t3_sensitivity.max_idt == 1.0  # default IDT integration horizon, seconds
+    assert T3Sensitivity(max_idt=2.5).max_idt == 2.5
+    for bad_max_idt in (0, -1.0, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(max_idt=bad_max_idt)
 
     # adapter may now be None (idt-style sweeps don't need a SA adapter)
     t3_sensitivity_no_adapter = T3Sensitivity(adapter=None, max_sa_workers=8)
@@ -240,6 +269,26 @@ def test_t3_sensitivity_schema():
         T3Sensitivity(top_SA_reactions=-1)
 
 
+def test_max_idt_refusal_fraction():
+    """The largest share of refused IDT working points: 1 (never fails) by default, any finite number from 0 to 1."""
+    assert T3Sensitivity().max_idt_refusal_fraction == 1
+    for fraction in (0, 0.35, 1):
+        assert T3Sensitivity(max_idt_refusal_fraction=fraction).max_idt_refusal_fraction == fraction
+    for bad_fraction in (-0.01, 1.01, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(max_idt_refusal_fraction=bad_fraction)
+
+
+def test_idt_sa_end_slope():
+    """Where a forward IDT run with sensitivities ends: 0.1 by default, above 0 and below 1, None runs to max_idt."""
+    assert T3Sensitivity().idt_sa_end_slope == 0.1
+    for slope in (1e-3, 0.5, None):
+        assert T3Sensitivity(idt_sa_end_slope=slope).idt_sa_end_slope == slope
+    for bad_slope in (0, 1, -0.1, 1.5, float('inf'), float('nan')):
+        with pytest.raises(ValidationError):
+            T3Sensitivity(idt_sa_end_slope=bad_slope)
+
+
 def test_idt_criterion_enum():
     """Test IDTCriterionEnum values, defaults, and validation."""
     assert IDTCriterionEnum.max_dOHdt.value == 'max_dOHdt'
@@ -268,16 +317,17 @@ def test_idt_criterion_enum():
 def test_idt_sa_method_enum():
     """Test IDTSAMethodEnum values, defaults, and validation."""
     assert IDTSAMethodEnum.brute_force.value == 'brute_force'
+    assert IDTSAMethodEnum.forward.value == 'forward'
     assert IDTSAMethodEnum.adjoint.value == 'adjoint'
 
     # Accept all valid values
-    for val in ('brute_force', 'adjoint'):
+    for val in ('brute_force', 'forward', 'adjoint'):
         s = T3Sensitivity(idt_sa_method=val)
         assert s.idt_sa_method.value == val
 
     # Serializes to plain string
-    d = T3Sensitivity(idt_sa_method='adjoint').model_dump()
-    assert d['idt_sa_method'] == 'adjoint'
+    d = T3Sensitivity(idt_sa_method='forward').model_dump()
+    assert d['idt_sa_method'] == 'forward'
     assert isinstance(d['idt_sa_method'], str)
 
     # Default
@@ -287,6 +337,28 @@ def test_idt_sa_method_enum():
     # Rejects invalid method
     with pytest.raises(ValidationError):
         T3Sensitivity(idt_sa_method='finite_difference')
+
+
+@pytest.mark.parametrize('key', ['idt_sa_top_rop_reactions', 'idt_sa_top_rop_species'])
+def test_t3_sensitivity_idt_sa_top_rop(key):
+    """
+    The top-rate-of-progress keys default to None, accept strict integers >= 0, and refuse the forward method, also
+    under its deprecated name ``adjoint``.
+    """
+    assert getattr(T3Sensitivity(), key) is None
+    for value in (None, 0, 5):
+        assert getattr(T3Sensitivity(**{key: value}), key) == value
+        assert getattr(T3Sensitivity(**{key: value, 'idt_sa_method': 'brute_force'}), key) == value
+    for value in (True, False, -1, 2.0, '5'):
+        with pytest.raises(ValidationError) as error:
+            T3Sensitivity(**{key: value})
+        assert [entry['loc'] for entry in error.value.errors()] == [(key,)]
+        assert error.value.errors()[0]['type'] != 'extra_forbidden'
+    for method in ('forward', 'adjoint'):
+        for value in (0, 5):
+            with pytest.raises(ValidationError, match=f'{key}.*idt_sa_method: {method}'):
+                T3Sensitivity(**{key: value, 'idt_sa_method': method})
+        assert T3Sensitivity(**{key: None, 'idt_sa_method': method}).idt_sa_method == IDTSAMethodEnum(method)
 
 
 def test_t3_sensitivity_save_sa_yaml():
@@ -700,6 +772,14 @@ def test_rmg_species_role_fields():
         RMGSpecies(label='O2', smiles='[O][O]', role='oxidizer', oxidizer_fraction=0)
 
 
+@pytest.mark.parametrize('time', [float('nan'), float('inf'), 0, -1.0])
+def test_termination_time_that_is_not_a_finite_time_is_refused(time):
+    """The termination time of a reactor is a finite number above zero, however large."""
+    with pytest.raises(ValidationError, match='termination_time'):
+        RMGReactor(type='gas batch constant T P', T=1000, P=1, termination_time=[time, 's'])
+    assert RMGReactor(type='gas batch constant T P', T=1000, P=1, termination_time=[1e307, 's']).termination_time == (1e307, 's')
+
+
 def test_rmg_reactors_schema():
     """Test creating an instance of RMGReactor"""
     rmg_reactor = RMGReactor(type='gas batch constant T P',
@@ -727,7 +807,7 @@ def test_rmg_reactors_schema():
                              termination_rate_ratio=0.01,
                              conditions_per_iteration=12
                              )
-    assert rmg_reactor.termination_time == (5000, 'ms')
+    assert rmg_reactor.termination_time == (0.005, 'ms')
 
     # test 'hrs' units in termination_time
     rmg_reactor = RMGReactor(type='gas batch constant T P',
@@ -783,6 +863,19 @@ def test_rmg_reactors_schema():
     with pytest.raises(ValidationError):
         # check that conditions_per_iteration is constrained to > 0
         RMGSpecies(conditions_per_iteration=0)
+
+
+@pytest.mark.parametrize('volume', [[1, 10], [1]])
+def test_liquid_reactor_refuses_a_volume_range(volume):
+    """A volume range of a liquid reactor should be refused, all of its points would be the same RMG run"""
+    with pytest.raises(ValidationError, match='RMG takes the volume from the concentrations'):
+        RMGReactor(type='liquid batch constant T V', T=300, V=volume)
+
+
+def test_liquid_reactor_accepts_one_volume_or_none():
+    """A liquid reactor may have one volume, or none"""
+    assert RMGReactor(type='liquid batch constant T V', T=300, V=1).V == 1
+    assert RMGReactor(type='liquid batch constant T V', T=300).V is None
 
 
 def test_rmg_model_schema():
@@ -1125,8 +1218,9 @@ def test_qm_schema():
 def test_qm_level_validators_apply_to_the_main_input_path():
     """The main T3 QM path shares PES's level guardrails without becoming strict."""
     input_dict = read_yaml_file(path=os.path.join(EXAMPLES_BASE_PATH, 'pressure_dependence', 'input.yml'))
-    qm = dict(input_dict['qm'], arc_specific_key='preserved',
-              level_of_theory='b3lyp/6-31g(d,p)')
+    levels = ('opt_level', 'freq_level', 'sp_level', 'irc_level', 'scan_level')
+    qm = {key: value for key, value in input_dict['qm'].items() if key not in levels}  # This example gives two of them.
+    qm.update(arc_specific_key='preserved', level_of_theory='b3lyp/6-31g(d,p)')
 
     with pytest.raises(ValidationError, match='undashed'):
         InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
@@ -1137,8 +1231,7 @@ def test_qm_level_validators_apply_to_the_main_input_path():
                       t3=input_dict['t3'], rmg=input_dict['rmg'], qm=qm)
     assert valid.qm.arc_specific_key == 'preserved'
     assert valid.qm.level_of_theory == 'b3lyp/6-31g(d,p)'
-    assert not any(level in valid.qm.model_dump() for level in
-                   ('opt_level', 'freq_level', 'sp_level', 'irc_level', 'scan_level'))
+    assert not any(level in valid.qm.model_dump() for level in levels)
 
     orca_sp = InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
                         t3=input_dict['t3'], rmg=input_dict['rmg'], qm=dict(
@@ -1164,7 +1257,7 @@ def test_genuine_dunning_levels_are_allowed_on_guarded_fields():
 
     main = InputBase(project=input_dict['project'], project_directory=TEST_DATA_BASE_PATH,
                      t3=input_dict['t3'], rmg=input_dict['rmg'], qm=dict(
-                         input_dict['qm'], opt_level=dunning))
+                         input_dict['qm'], opt_level=dunning, freq_level=dunning))
     assert main.qm.opt_level == dunning
 
     pes = PESLoopConfig(pes={'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}},
@@ -1283,6 +1376,52 @@ class TestPESLoopConfig(object):
     def test_reuse_defaults_to_empty(self):
         config = PESLoopConfig(pes={'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}})
         assert config.reuse.from_t3_projects == []
+
+
+class TestPESSelection(object):
+    """What the caller asks the PES loop to compute: ``selection``, a list of labels or ``all``."""
+
+    _PES = {'network': '/abs/n.py', 'source': ['A'], 'bath_gas': {'N2': 1.0}}
+
+    @pytest.mark.parametrize('selection', [
+        'all', {'transition_states': ['TS2', 'TS1'], 'wells': ['[O]C=O(1)'], 'network': '/abs/labels.py'}])
+    def test_selection_accepts_a_list_and_all(self, selection):
+        config = PESLoopConfig(pes=self._PES, selection=selection)
+        dumped = config.model_dump()
+        assert dumped['selection'] == selection
+        assert PESLoopConfig(**dumped).model_dump() == dumped
+
+    def test_the_other_list_defaults_to_empty_and_a_repeated_label_counts_once(self):
+        config = PESLoopConfig(pes=self._PES, selection={'transition_states': ['TS2', 'TS1', 'TS2']})
+        assert config.selection.transition_states == ['TS2', 'TS1']
+        assert config.selection.wells == []
+        assert config.selection.network is None
+
+    @pytest.mark.parametrize('kwargs, message', [
+        ({'selection': {}}, 'names no entry'),
+        ({'selection': {'transition_states': [], 'wells': []}}, 'names no entry'),
+        ({'selection': {'transition_states': ['']}}, 'at least 1 character'),
+        ({'selection': {'transition_state': ['TS1']}}, 'transition_state'),
+        ({'selection': {'transition_states': ['TS1']}, 'qm': {'scope': 'sensitive'}}, 'replaces the scope'),
+        ({'selection': 'all', 'qm': {'scope': 'sensitive'}}, 'replaces the scope'),
+        ({'selection': 'all', 'qm': {'scope': 'distrust'}}, 'replaces the scope'),
+        ({'selection': {'transition_states': ['TS1']}, 'qm': {'scope': 'all'}}, 'replaces the scope'),
+        ({'qm': {'scope': None}}, 'needs a scope')])
+    def test_selection_refuses_empty_unknown_and_conflicting(self, kwargs, message):
+        with pytest.raises(ValidationError, match=message):
+            PESLoopConfig(pes=self._PES, **kwargs)
+
+    def test_scope_all_is_selection_all(self):
+        """``all`` has one meaning, however it is spelled."""
+        config = PESLoopConfig(pes=self._PES, qm={'scope': 'all'})
+        assert config.selection == 'all'
+        assert PESLoopConfig(pes=self._PES, selection='all', qm={'scope': 'all'}).selection == 'all'
+
+    def test_no_selection_leaves_the_scope_alone(self):
+        for scope in ('sensitive', 'distrust'):
+            config = PESLoopConfig(pes=self._PES, qm={'scope': scope})
+            assert config.selection is None
+            assert config.qm.scope == scope
 
 
 class TestPESQMSectionMinDeltaLnK(object):

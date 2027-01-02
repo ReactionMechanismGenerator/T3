@@ -54,6 +54,8 @@ qm:
   adapter: ARC
   level_of_theory: gfn2
   conformer_level: gfn2
+  # Deliberate: RMG has no atom energies for gfn2, and this test needs a fast method. The energies and
+  # the atom energies are thus of two methods, and the enthalpies of formation have no meaning.
   arkane_level_of_theory: CBS-QB3
   freq_scale_factor: 1.0
   ts_adapters: ['heuristics', 'linear']

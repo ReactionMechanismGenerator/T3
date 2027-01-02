@@ -24,6 +24,7 @@ Users can modify the constants below to configure the PFR for their application.
 import cantera as ct
 import numpy as np
 
+from t3.common import SA_ATOL_FIXED_TEMPERATURE, SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
 from t3.simulate.cantera_base import CanteraBase
 from t3.simulate.factory import register_simulate_adapter
 from t3.utils.rmg_shim import GenericData
@@ -57,16 +58,20 @@ class CanteraPFR(CanteraBase):
         atol (float): The absolute tolerance used when integrating.
         rtol (float): The relative tolerance used when integrating.
         observable_list (Optional[list]): Species used for SA.
-        sa_atol (float): The absolute tolerance for sensitivity analysis.
+        sa_atol (float, optional): The absolute tolerance for sensitivity analysis. ``None``: 1e-14, as for every closed reactor at
+            a given temperature.
         sa_rtol (float): The relative tolerance for sensitivity analysis.
         global_observables (Optional[List[str]]): Global observables.
     """
 
     cantera_reactor_type = 'IdealGasConstPressureReactor'
+    default_sa_atol = SA_ATOL_FIXED_TEMPERATURE
+    sa_atol_may_crawl = SA_ATOL_FIXED_TEMPERATURE_MAY_CRAWL
+    supports_sa_check = True  # Coefficients come from the Lagrangian method only.
 
     def create_reactor(self):
         """Create a constant-pressure reactor with the energy equation disabled (isothermal PFR)."""
-        return ct.IdealGasConstPressureReactor(self.model, energy='off')
+        return ct.IdealGasConstPressureReactor(self.model, energy='off', clone=False)
 
     def get_idt_by_T(self):
         """Isothermal PFR has no ignition."""
@@ -96,7 +101,9 @@ class CanteraPFR(CanteraBase):
 
         Delegates to the base-class ``simulate()`` for time integration and SA,
         then post-processes to compute axial distance from the velocity field.
+        If one condition ends with an error, there are no results.
         """
+        self.distance_data = list()
         super().simulate()
         self._compute_distance()
 
@@ -150,14 +157,16 @@ class CanteraPFR(CanteraBase):
 
         The results are stored in ``self.all_data`` in the same format as the
         base-class ``simulate()`` so that ``get_sa_coefficients()`` works
-        (SA data will be empty).
+        (SA data will be empty).  If one condition ends with an error, there are
+        no results.
         """
         self.logger.info(f'Running a PFR chain-of-reactors simulation using {self.__class__.__name__}...')
+        self.report_mixture(self.initialconds)
 
         species_names_list = [species.name for species in self.model.species()]
         species_indices = [self.model.species_index(name) for name in species_names_list]
-        self.all_data = list()
-        self.distance_data = []
+        self.all_data, self.distance_data = list(), list()
+        all_data, distance_data = list(), list()
 
         dz = LENGTH / N_CELLS
 
@@ -174,9 +183,9 @@ class CanteraPFR(CanteraBase):
             cell_volume = AREA * dz
 
             # Create the reactor network (reused across cells)
-            reactor = ct.IdealGasReactor(self.model, energy='off', volume=cell_volume)
-            upstream = ct.Reservoir(self.model, name='upstream')
-            downstream = ct.Reservoir(self.model, name='downstream')
+            reactor = ct.IdealGasReactor(self.model, energy='off', volume=cell_volume, clone=False)
+            upstream = ct.Reservoir(self.model, name='upstream', clone=False)
+            downstream = ct.Reservoir(self.model, name='downstream', clone=False)
             # Cantera requires these objects to exist (they register with the reactor network)
             mfc = ct.MassFlowController(upstream, reactor, mdot=mass_flow_rate)  # noqa: F841
             ct.PressureController(reactor, downstream, primary=mfc, K=1e-12)
@@ -200,6 +209,9 @@ class CanteraPFR(CanteraBase):
                 if n > 0:
                     # Feed outlet of previous cell as inlet to next cell
                     upstream.phase.TPX = reactor.T, reactor.thermo.P, reactor.thermo.X
+                    # A Reservoir keeps its own copy of the state: without this call
+                    # every cell would be fed the original inlet.
+                    upstream.syncState()
                     sim.reinitialize()
 
                 sim.advance_to_steady_state()
@@ -235,8 +247,9 @@ class CanteraPFR(CanteraBase):
                 condition_data.append(species_gd)
 
             # No SA data for chain method (simulate() handles fallback)
-            self.all_data.append((time_gd, condition_data, [], []))
-            self.distance_data.append(np.array(distances))
+            all_data.append((time_gd, condition_data, [], []))
+            distance_data.append(np.array(distances))
+        self.all_data, self.distance_data = all_data, distance_data
 
 
 register_simulate_adapter("CanteraPFR", CanteraPFR)

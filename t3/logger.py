@@ -5,9 +5,12 @@ Using a custom logger to avoid interference with RMG's / ARC's loggers.
 """
 
 import datetime
+import logging
 import os
 import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import arc
 from arc.common import get_git_branch, get_git_commit
@@ -15,6 +18,28 @@ from arc.common import get_git_branch, get_git_commit
 from t3.common import dict_to_str, t3_path, time_lapse
 from t3.version import __version__ as VERSION
 from t3.chem import T3Species, T3Reaction, T3Status
+
+
+class _ModuleMessages(logging.Handler):
+    """
+    Gives a T3 :class:`Logger` what the modules of T3 write by Python's logging, each message at its level.
+
+    Args:
+        logger (Logger): The T3 logger.
+    """
+
+    def __init__(self, logger: 'Logger'):
+        super().__init__()
+        self.logger = logger
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Log one message."""
+        levels = ((logging.ERROR, 'error'), (logging.WARNING, 'warning'), (logging.INFO, 'info'))
+        level = next((name for number, name in levels if record.levelno >= number), 'debug')
+        try:
+            self.logger.log(record.getMessage(), level=level)
+        except Exception:  # As every handler of Python's logging does: a message that cannot be logged ends no run.
+            self.handleError(record)
 
 
 class Logger(object):
@@ -35,6 +60,7 @@ class Logger(object):
                                  ``None`` to avoid logging to file.
         t0 (datetime.datetime): Initial time when the project was spawned, stored as a datetime object.
         log_file (str): The path to the log file.
+        last_error (str): The text of the last error that was logged, empty if there was none.
     """
 
     def __init__(self,
@@ -49,6 +75,7 @@ class Logger(object):
         self.verbose = verbose
         self.t0 = t0
         self.log_file = os.path.join(self.project_directory, 't3.log')
+        self.last_error = ''
 
         if os.path.isfile(self.log_file):
             if not os.path.isdir(os.path.join(os.path.dirname(self.log_file), 'log_archive')):
@@ -78,6 +105,8 @@ class Logger(object):
             message = dict_to_str(message)
         elif not isinstance(message, str):
             message = str(message)
+        if level == 'error':
+            self.last_error = message
         message = prefix[level] + message + suffix[level] if level is not None else message
         if self.verbose is not None:
             if level == 'debug' and self.verbose <= 10 \
@@ -92,6 +121,26 @@ class Logger(object):
                     # log to file
                     with open(self.log_file, 'a') as f:
                         f.write(message + '\n')
+
+    @contextmanager
+    def module_messages(self) -> Iterator[None]:
+        """
+        Within this context, also log what the modules of T3 write by Python's logging. Without it, such a warning is
+        printed to the error stream only, and an info line nowhere. A message of another package is not taken in.
+        With a ``verbose`` of ``None`` nothing is taken in, since nothing would be logged.
+        """
+        if self.verbose is None:
+            yield
+            return
+        package = logging.getLogger('t3')
+        handler, level = _ModuleMessages(self), package.level
+        package.addHandler(handler)
+        package.setLevel(min(level, self.verbose) if level else self.verbose)
+        try:
+            yield
+        finally:
+            package.removeHandler(handler)
+            package.setLevel(level)
 
     def debug(self, message: str):
         """
@@ -283,27 +332,133 @@ class Logger(object):
             self.log(f'{key}: {reaction.qm_label} '
                      f'(status: {reaction.t3_status})')
 
+    def log_missing_sa_summary(self,
+                               summaries: dict[int, str],
+                               ):
+        """
+        Log which iterations picked without the sensitivity coefficients of the observables, at any verbosity. Log
+        nothing if there are none.
+
+        Args:
+            summaries (Dict[int, str]): One line of text per T3 iteration that lacks them.
+        """
+        self._log_iteration_lines('Picks Without Sensitivity Coefficients', summaries)
+
+    def log_idt_refusals_summary(self,
+                                 summaries: dict[int, str],
+                                 ):
+        """
+        Log a summary of the IDT working points without a detected ignition, at any verbosity. Log nothing if there
+        are none.
+
+        Args:
+            summaries (Dict[int, str]): One line of text per T3 iteration that had such points.
+        """
+        self._log_iteration_lines('IDT Points Without Ignition', summaries)
+
+    def log_idt_partial_ignitions_summary(self,
+                                          summaries: dict[int, str],
+                                          ):
+        """
+        Log a summary of the IDT working points that ran to a later end, since their first run ended far from full
+        reaction, at any verbosity. Log nothing if there are none.
+
+        Args:
+            summaries (Dict[int, str]): One line of text per T3 iteration that had such points.
+        """
+        self._log_iteration_lines('IDT Points That Ran to a Later End', summaries)
+
+    def _log_iteration_lines(self,
+                             title: str,
+                             lines: dict[int, str],
+                             ):
+        """
+        Log a title and one line per T3 iteration, at any verbosity. Log nothing if there is no line.
+
+        Args:
+            title (str): The title.
+            lines (Dict[int, str]): The line of each T3 iteration that has one.
+        """
+        if not lines:
+            return
+        self.log(f'\n\n{title}:\n{"-" * (len(title) + 1)}', level='always')
+        for iteration, line in lines.items():
+            self.log(f'Iteration {iteration}: {line}', level='always')
+
+    def log_refinement_outcome(self,
+                               species_dict: dict[int, T3Species],
+                               reactions_dict: dict[int, T3Reaction],
+                               ):
+        """
+        Log which of the species and reactions that T3 asked for were not refined, and why, at any verbosity.
+        Also name each species that ARC got again, for a reaction of a later iteration than the one of the species.
+
+        Args:
+            species_dict (Dict[int, T3Species]): The T3 species dictionary.
+            reactions_dict (Dict[int, T3Reaction]): The T3 reactions dictionary.
+        """
+        not_refined = [entry for entry in list(species_dict.values()) + list(reactions_dict.values())
+                       if entry.t3_status != T3Status.CONVERGED]
+        if not_refined:
+            lines = [f'Not refined ({len(not_refined)}); RMG uses its own estimate unless the cause says otherwise:']
+            for entry in not_refined:
+                cause = 'not computed before T3 ended' if entry.t3_status == T3Status.PENDING \
+                    else ' '.join(str(entry.status_cause or 'cause unknown').split())
+                lines.append(f'{entry.qm_label} (status: {clean_t3_status(entry)}, cause: {cause})')
+        elif species_dict or reactions_dict:
+            lines = [f'All {len(species_dict)} species and {len(reactions_dict)} reactions '
+                     f'that T3 asked for were refined.']
+        else:
+            lines = ['T3 asked for no species and no reaction.']
+        given_again = dict()
+        for reaction in reactions_dict.values():
+            for key in (reaction.reactant_keys or list()) + (reaction.product_keys or list()):
+                if key in species_dict and species_dict[key].created_at_iteration < reaction.created_at_iteration:
+                    given_again.setdefault(key, set()).add(reaction.created_at_iteration)
+        if given_again:
+            lines.append(f'Given to ARC again, for a reaction of a later iteration ({len(given_again)}):')
+            for key, iterations in sorted(given_again.items()):
+                lines.append(f'{species_dict[key].qm_label} (iteration{"s" if len(iterations) > 1 else ""} '
+                             f'{", ".join(str(iteration) for iteration in sorted(iterations))})')
+        self.log('\n\n' + '\n'.join(lines), level='always')
+
     def log_unconverged_species_and_reactions(self,
                                               species_keys: list[int],
                                               species_dict: dict[int, T3Species],
                                               reaction_keys: list[int],
                                               reaction_dict: dict[int, T3Reaction],
+                                              iteration: int | None = None,
+                                              species_causes: dict[int, str] | None = None,
                                               ):
         """
         Log the unconverged species and reactions.
+
+        Each species line carries the entry's own ``t3_status`` (so failed, pending and skipped
+        entries read differently) and, when known, the iteration the species was created at,
+        labelled as such to keep it apart from the iteration being reported. ``T3Species.reasons``
+        is printed as the selection reason, not as a failure cause.
 
         Args:
             species_keys (List[int]): The T3 species indices that did not converge.
             species_dict (Dict[int, T3Species]): The T3 species dictionary.
             reaction_keys (List[int]): The T3 reaction indices that did not converge.
             reaction_dict (Dict[int, T3Reaction]): The T3 reactions dictionary.
+            iteration (int, optional): The T3 iteration being reported, named in the species heading.
+            species_causes (Dict[int, str], optional): A failure cause per species key, as read from
+                                                       ARC's ``status.yml``; printed on that species' line.
         """
         if species_keys:
-            self.log('\nThe following species did not converge:')
+            in_iteration = f' in iteration {iteration}' if iteration is not None else ''
+            self.log(f'\nThe following species did not converge{in_iteration}:')
             for key in species_keys:
-                smiles = f' "{species_dict[key].mol.to_smiles()}"' if species_dict[key].mol else ''
-                self.log(f'{key}: {species_dict[key].qm_label}{smiles} '
-                         f'(reasons: {species_dict[key].reasons})')
+                species = species_dict[key]
+                smiles = f' "{species.mol.to_smiles()}"' if species.mol else ''
+                created = f', created at iteration {species.created_at_iteration}' \
+                    if species.created_at_iteration is not None else ''
+                cause = f', failure cause: {species_causes[key]}' \
+                    if species_causes is not None and key in species_causes else ''
+                self.log(f'{key}: {species.qm_label}{smiles} '
+                         f'(status: {clean_t3_status(species)}{created}{cause}, selected for QM because: {species.reasons})')
         if reaction_keys:
             self.log('\nThe following reactions did not converge:')
             for key in reaction_keys:

@@ -1,10 +1,13 @@
 """Tests for versioned, per-point experimental IDT comparisons."""
 
 import copy
+import logging
 import math
 import os
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
+from unittest import mock
 
 import cantera as ct
 import numpy as np
@@ -12,7 +15,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from t3.schema import ExperimentalIDTFile
+from t3.schema import ExperimentalIDTFile, RMGSpecies
 from t3.simulate.cantera_idt import (CanteraIDT, compute_source_defined_idt,
                                      source_defined_idt_is_resolved)
 from t3.common import SIMULATE_TEST_DATA_BASE_PATH, convert_time_to_seconds
@@ -307,7 +310,8 @@ def test_rcm_volume_history_ignition_does_not_depend_on_time_origin():
     point['volume_history']['time']['values'] = [5.0, 6.0, 7.0, 25.0]
     shifted = adapter._compare_versioned_experiment({'version': 1, 'points': [point]})
     assert original['n_matched'] == shifted['n_matched'] == 1
-    assert shifted['points'][0]['idt_sim'] == pytest.approx(original['points'][0]['idt_sim'], rel=1e-6)
+    # An input that differs in its last digit alone moves this time by some 1e-6, since the solver then takes other steps.
+    assert shifted['points'][0]['idt_sim'] == pytest.approx(original['points'][0]['idt_sim'], rel=1e-4)
 
 
 def test_rcm_volume_history_long_tail_does_not_hide_fast_ignition():
@@ -635,7 +639,7 @@ def test_pressure_trace_derivative_criteria_have_hand_known_answers(criterion_ty
     ],
 )
 def test_temperature_trace_peak_criteria_have_hand_known_answers(criterion_type, expected):
-    """The peak is 4 at 3 s and its rising-side half-value crossing is exactly 2 s."""
+    """The peak is 4 at 3 s, and half of the rise, from 0 to 4, is reached at exactly 2 s."""
     times = [0.0, 1.0, 2.0, 3.0, 4.0]
     temperature = [0.0, 1.0, 2.0, 4.0, 3.0]
 
@@ -752,6 +756,369 @@ def test_versioned_comparison_refuses_unmappable_species(tmp_path):
     assert result['refusals_by_reason'] == {'unmappable species': 2}
     assert result['points'][0]['refusal']['reason'] == 'unmappable species'
     assert '[Xe]' in result['points'][0]['refusal']['detail']
+
+
+def _adapter_with_twins(tmp_path, *names: str) -> CanteraIDT:
+    """
+    Construct the reduced methane adapter on a model that also holds, for each full name such as ``OH(6)``,
+    a copy without reactions named ``OH(906)``, so that two model species share the base name.
+    """
+    adapter = _adapter()
+    model = yaml.safe_load(Path(adapter.paths['cantera annotated']).read_text())
+    for name in names:
+        twin = copy.deepcopy(next(species for species in model['species'] if species['name'] == name))
+        twin['name'] = name.replace('(', '(90')
+        model['species'].append(twin)
+        model['phases'][0]['species'].append(twin['name'])
+    path = tmp_path / 'twins.yaml'
+    path.write_text(yaml.safe_dump(model, sort_keys=False))
+    return CanteraIDT(t3={}, rmg=adapter.rmg, paths={'cantera annotated': str(path), 'figs': None}, logger=None)
+
+
+def _heptane_adapter(oxygen_label: str) -> CanteraIDT:
+    """Construct an adapter on the C7H16 model, which holds both ``O2(2)`` and ``O2(877)``."""
+    model = os.path.join(TEST_DIR_IDT, 'iteration_3', 'RMG', 'cantera_from_ck', 'chem_annotated.yaml')
+    species = [{'label': 'n-heptane', 'smiles': 'CCCCCCC'}, {'label': oxygen_label, 'smiles': '[O][O]'},
+               {'label': 'H2O2', 'smiles': 'OO'}, {'label': 'N2', 'smiles': 'N#N'}]
+    rmg = {'species': [RMGSpecies(**entry).model_dump() for entry in species]}
+    return CanteraIDT(t3={}, rmg=rmg, paths={'cantera annotated': model, 'figs': None}, logger=None)
+
+
+def _heptane_point(oxidizer: str) -> dict:
+    """Return a point with n-heptane and the given oxidizer SMILES."""
+    point = _point()
+    point['composition'] = [{'smiles': 'CCCCCCC', 'mole_fraction': 0.05}, {'smiles': oxidizer, 'mole_fraction': 0.2},
+                            {'smiles': 'N#N', 'mole_fraction': 0.75}]
+    return point
+
+
+def _compare(adapter: CanteraIDT, tmp_path, points: list[dict]) -> dict:
+    """Compare the adapter with a version-1 file of the given points."""
+    path = tmp_path / 'points.yaml'
+    path.write_text(yaml.safe_dump({'version': 1, 'points': points}))
+    return adapter.compare_with_experiment(str(path))
+
+
+def _shock_tube_points(criterion: str, conditions: list[tuple[float, float]]) -> list[dict]:
+    """Return one point for each temperature and pressure [bar], for a criterion on the temperature."""
+    points = list()
+    for temperature, pressure in conditions:
+        point = _point()
+        point['temperature']['value'], point['pressure']['value'] = temperature, pressure
+        point['ignition_definition']['type'] = criterion
+        points.append(point)
+    return points
+
+
+@pytest.mark.parametrize('criterion, expected', [('d/dt max', [6.684e-3, 3.385e-3, 1.794e-3, 0.9761e-3, 0.5402e-3]),
+                                                 ('d/dt max extrapolated', None)])
+def test_ignition_time_long_before_the_end_is_compared(tmp_path, criterion, expected):
+    """Points that ignite within 7 ms of a run of 1 s are compared, though most samples are just after the ignition."""
+    conditions = [(temperature, 40.0) for temperature in (1000.0, 1050.0, 1100.0, 1150.0, 1200.0)]
+    result = _compare(_adapter(), tmp_path, _shock_tube_points(criterion, conditions))
+    assert [point['refusal'] for point in result['points']] == [None] * 5
+    if expected is not None:
+        assert [point['idt_sim'] for point in result['points']] == pytest.approx(expected, rel=1e-3)
+
+
+def test_ignition_time_at_a_tight_tolerance_is_compared(tmp_path):
+    """At an absolute tolerance of 1e-20 the samples stand even closer together after the ignition: 14 of 14 points are compared."""
+    conditions = [(1000.0 + 50.0 * i, pressure) for pressure in (10.0, 40.0) for i in range(7)]
+    made = _adapter()
+    adapter = CanteraIDT(t3={}, rmg=made.rmg, paths=made.paths, logger=None, atol=1e-20)
+    result = _compare(adapter, tmp_path, _shock_tube_points('d/dt max', conditions))
+    refused = [condition for condition, point in zip(conditions, result['points']) if point['refusal'] is not None]
+    assert refused == [] and result['n_matched'] == 14
+
+
+@pytest.mark.parametrize('make_point, stand_in, marked', [(_point, None, False), (_point, 0.3, True),
+                                                          (_rcm_history_point, 0.3, False)],
+                         ids=['whole_ignition', 'part_of_0.3', 'volume_history'])
+def test_first_stage_mark_of_an_experimental_point(tmp_path, monkeypatch, make_point, stand_in, marked):
+    """
+    The record of a point has the part of full reaction, and under a half of it a mark, with one warning in T3's log. A
+    point with a volume history has none of it, since its compression heats it too.
+    """
+    adapter = _adapter()
+    adapter.logger = mock.MagicMock()
+    if stand_in is not None:
+        monkeypatch.setattr(adapter, '_part_of_full_reaction', lambda *args: (500.0, stand_in))
+    result = _compare(adapter, tmp_path, [make_point()])
+    (record,) = result['points']
+    assert record['refusal'] is None and result['rmse_log'] == abs(record['log10_error'])
+    assert record.get('partial_ignition') is (True if marked else None)
+    if make_point is _rcm_history_point:
+        assert 'highest_rise' not in record and 'part_of_full_reaction' not in record
+    elif stand_in is None:
+        assert record.get('part_of_full_reaction') == pytest.approx(1, abs=0.02) and record['highest_rise'] > 1000
+    else:
+        assert (record['highest_rise'], record['part_of_full_reaction']) == (500.0, stand_in)
+    warnings = [call.args[0] for call in adapter.logger.warning.call_args_list]
+    assert len(warnings) == marked
+    if marked:
+        assert 'point 1 ' in warnings[0] and 'first of two stages' in warnings[0]
+        assert 'sensitivity.max_idt' in warnings[0]
+
+
+def test_first_stage_mark_of_an_experimental_point_whose_run_ended_too_early(tmp_path):
+    """
+    The run of a point ends at 0.3 ms, between the two stages. The time is that of the first one, as before, and one run
+    is made: the comparison only marks it.
+    """
+    point = _point()
+    point['temperature']['value'], point['idt'] = 1300.0, {'value': 0.01, 'units': 'ms'}
+    point['ignition_definition'] = {'target': 'OH', 'type': 'd/dt max'}
+    adapter = _adapter()
+    adapter.logger, adapter.max_idt = mock.MagicMock(), 3e-4
+    with mock.patch.object(adapter, '_integrate_point', side_effect=adapter._integrate_point) as integrate:
+        (record,) = _compare(adapter, tmp_path, [point])['points']
+    assert integrate.call_count == 1
+    assert record['refusal'] is None and record['idt_sim'] == pytest.approx(1.27e-4, rel=0.02)
+    assert record.get('partial_ignition') is True and record['part_of_full_reaction'] < 0.05
+    ((line,),) = [call.args for call in adapter.logger.warning.call_args_list]
+    assert 'to 0.0003 s' in line
+
+
+def _compare_trace(tmp_path, monkeypatch, history: ct.SolutionArray, criterion: str) -> dict:
+    """Compare one point whose simulation returns the given trace, and return its record."""
+    adapter = _adapter()
+    monkeypatch.setattr(adapter, 'simulate_idt_for_a_point', lambda **kwargs: history)
+    return _compare(adapter, tmp_path, _shock_tube_points(criterion, [(1200.0, 10.0)]))['points'][0]
+
+
+def test_ignition_time_of_a_run_cut_in_the_ignition_is_refused(tmp_path, monkeypatch):
+    """A run that ends at its steepest rise, or five samples after it, did not show that this is the ignition."""
+    adapter = _adapter()
+    mixture = {'methane(1)': 0.095057, 'O2(2)': 0.190114, 'N2': 0.714829}
+    history = adapter.simulate_idt_for_a_point(r=0, t=1200.0, p=10.0, x=mixture, phi=None, infile=adapter.paths['cantera annotated'],
+                                               save_fig=False, max_idt=1.0, apparatus='shock tube', return_time_history=True)
+    steepest = int(np.argmax(np.gradient(history.T, history.t)))
+    assert history.t[steepest] == pytest.approx(2.62e-3, rel=1e-2) and len(history.t) > steepest + 100
+    for criterion in ('d/dt max', 'd/dt max extrapolated', '1/2 max'):
+        for more_samples in (0, 5):
+            point = _compare_trace(tmp_path, monkeypatch, history[:steepest + 1 + more_samples], criterion)
+            assert point['refusal']['reason'] == 'ignition not resolved', (criterion, more_samples)
+            assert point['idt_sim'] is None
+
+
+@pytest.mark.parametrize('criterion, expected', [('max', None), ('1/2 max', 1.0502e-3)])
+def test_ignition_time_of_a_trace_whose_last_samples_are_far_apart(tmp_path, monkeypatch, criterion, expected):
+    """
+    A made-up trace, highest at its last sample: 40 samples, of which the last three are flat and the last four are not.
+    For half of the rise, at 1650 K, the end is the last three samples. For the maximum itself it is the last tenth, so
+    that its time, 1 s, is refused.
+    """
+    times = np.concatenate((np.linspace(0, 1e-3, 20), np.linspace(1.1e-3, 1e-2, 17), [0.95, 0.975, 1.0]))
+    temperatures = np.concatenate((np.full(20, 300.0), np.linspace(2990.0, 2995.0, 17), [2999.99, 2999.995, 3000.0]))
+    history = ct.SolutionArray(ct.Solution(_adapter().paths['cantera annotated']), len(times), extra={'t': times})
+    history.TPX = temperatures, 1e6, {'N2': 1.0}
+    point = _compare_trace(tmp_path, monkeypatch, history, criterion)
+    if expected is None:
+        assert point['refusal']['reason'] == 'ignition not resolved'
+    else:
+        assert point['refusal'] is None and point['idt_sim'] == pytest.approx(expected, rel=1e-4)
+
+
+def _errors(caplog) -> list[str]:
+    """Return the messages that the IDT adapter's module logged at error level."""
+    # Select by number: another package may rename a level for the whole process.
+    return [record.getMessage() for record in caplog.records
+            if record.name == 't3.simulate.cantera_idt' and record.levelno == logging.ERROR]
+
+
+def test_ambiguous_composition_species_refuses_its_point_only(tmp_path, caplog):
+    """A SMILES whose label matches two model species refuses its point; the H2O2 point is still compared."""
+    result = _compare(_heptane_adapter('O2'), tmp_path, [_heptane_point('[O][O]'), _heptane_point('OO')])
+
+    refused, sound = result['points']
+    assert refused['refusal']['reason'] == 'ambiguous species'
+    for text in ("'O2'", "'O2(2)'", "'O2(877)'"):
+        assert text in refused['refusal']['detail']
+    assert refused['idt_sim'] is None
+    assert sound['refusal'] is None
+    assert math.isfinite(sound['idt_sim']) and math.isfinite(sound['log10_error'])
+    assert (result['n_matched'], result['n_refused']) == (1, 1)
+    assert result['refusals_by_reason'] == {'ambiguous species': 1}
+    assert result['status'] == 'compared'
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert 'point 1' in errors[0] and refused['refusal']['detail'] in errors[0]
+
+
+def test_full_name_as_the_input_label_resolves_an_ambiguous_composition(tmp_path):
+    """The remedy of the refusal works: a full name is a label the T3 input takes, and the point is compared."""
+    refused = _compare(_heptane_adapter('O2'), tmp_path, [_heptane_point('[O][O]')])['points'][0]
+    assert 'In the T3 input, change the label' in refused['refusal']['detail']
+
+    adapter = _heptane_adapter('O2(2)')
+    point = _compare(adapter, tmp_path, [_heptane_point('[O][O]')])['points'][0]
+    assert point['refusal'] is None
+    assert math.isfinite(point['log10_error'])
+    assert adapter.experimental_smiles_lookup['[O][O]'] == 'O2(2)'
+
+
+def test_ambiguous_ignition_target_refuses_its_point_only(tmp_path, caplog):
+    """A target that two model species share refuses its point; the temperature point is still compared."""
+    ambiguous = _point()
+    ambiguous['ignition_definition']['target'] = 'OH'
+    adapter = _adapter_with_twins(tmp_path, 'OH(6)')
+    result = _compare(adapter, tmp_path, [ambiguous, _point()])
+
+    refused, sound = result['points']
+    detail = refused['refusal']['detail']
+    assert refused['refusal']['reason'] == 'ambiguous species'
+    for text in ("'OH'", "'OH(6)'", "'OH(906)'"):
+        assert text in detail
+    # A target with an index is refused by the schema, so the text must not ask for one.
+    assert 'cannot name one of them' in detail
+    assert 'full name' not in detail.lower() and 'full cantera name' not in detail.lower()
+    ambiguous['ignition_definition']['target'] = 'OH(6)'
+    with pytest.raises(ValidationError):
+        ExperimentalIDTFile.model_validate({'version': 1, 'points': [ambiguous]})
+    assert sound['refusal'] is None
+    assert math.isfinite(sound['idt_sim']) and math.isfinite(sound['log10_error'])
+    assert result['refusals_by_reason'] == {'ambiguous species': 1}
+    assert result['status'] == 'compared'
+    errors = _errors(caplog)
+    assert len(errors) == 1
+    assert 'point 1' in errors[0] and detail in errors[0]
+
+
+def test_experiment_with_only_ambiguous_points_says_no_point_compared(tmp_path, caplog):
+    """When ambiguity refuses every point, the result says so and one more error line names the names."""
+    by_target = _point()
+    by_target['ignition_definition']['target'] = 'OH'
+    by_target['composition'] = [{'smiles': 'C', 'mole_fraction': 0.1}, {'smiles': 'N#N', 'mole_fraction': 0.9}]
+    adapter = _adapter_with_twins(tmp_path, 'OH(6)', 'O2(2)')
+    result = _compare(adapter, tmp_path, [_point(), by_target])
+
+    assert result['status'] == 'no point compared'
+    assert (result['n_matched'], result['n_refused'], result['rmse_log']) == (0, 2, None)
+    assert result['refusals_by_reason'] == {'ambiguous species': 2}
+    errors = _errors(caplog)
+    assert len(errors) == 3
+    summary = [message for message in errors if 'no point compared' in message]
+    assert len(summary) == 1
+    for text in ("'O2'", "'O2(2)'", "'O2(902)'", "'OH'", "'OH(6)'", "'OH(906)'"):
+        assert text in summary[0]
+
+
+def _unmappable_point() -> dict:
+    """Return a point whose one species, xenon, is in no model of this file."""
+    point = _point()
+    point['composition'] = [{'smiles': '[Xe]', 'mole_fraction': 1.0}]
+    return point
+
+
+def test_experiment_refused_for_mixed_reasons_says_no_point_compared(tmp_path, caplog):
+    """When different reasons refuse every point, one error line gives each reason's count and the ambiguous name."""
+    result = _compare(_adapter_with_twins(tmp_path, 'O2(2)'), tmp_path, [_point(), _unmappable_point()])
+
+    assert result['status'] == 'no point compared'
+    assert result['refusals_by_reason'] == {'ambiguous species': 1, 'unmappable species': 1}
+    summary = [message for message in _errors(caplog) if 'no point compared' in message]
+    assert len(summary) == 1
+    for text in ('2 points', 'ambiguous species: 1', 'unmappable species: 1', "'O2'", "'O2(2)'", "'O2(902)'"):
+        assert text in summary[0]
+
+
+def test_experiment_refused_without_ambiguity_says_no_point_compared(tmp_path, caplog):
+    """The error line does not depend on ambiguity, and without one it names no ambiguous species."""
+    result = _compare(_adapter(), tmp_path, [_unmappable_point(), _unmappable_point()])
+
+    assert result['status'] == 'no point compared'
+    summary = [message for message in _errors(caplog) if 'no point compared' in message]
+    assert len(summary) == 1
+    assert '2 points' in summary[0] and 'unmappable species: 2' in summary[0]
+    assert 'ambiguous' not in summary[0].lower()
+
+
+def test_versioned_file_without_points_logs_an_error(tmp_path, caplog):
+    """A version-1 file that holds no point compares nothing, and one error line says so."""
+    result = _compare(_adapter(), tmp_path, [])
+
+    assert result == {'version': 1, 'status': 'no point compared', 'n_points': 0, 'n_matched': 0, 'n_refused': 0,
+                      'refusals_by_reason': {}, 'rmse_log': None, 'points': []}
+    assert _errors(caplog) == ['Experimental IDT comparison: no point compared, the file holds no point.']
+
+
+def _compare_unversioned(tmp_path, simulated: dict, data: list[dict]) -> dict:
+    """Compare a file without a version with the simulated IDTs of one reactor, keyed by temperature, at 10 bar."""
+    path = tmp_path / 'unversioned.yaml'
+    path.write_text(yaml.safe_dump({'citation': 'Legacy et al., 2024', 'data': data}))
+    adapter = _adapter()
+    adapter.reactor_idt_dict = {0: {1.0: {10.0: simulated}}}
+    return adapter.compare_with_experiment(str(path))
+
+
+def test_unversioned_file_without_a_match_logs_an_error(tmp_path, caplog):
+    """When no point of an unversioned file is matched, one error line gives the citation and the count of points."""
+    for simulated, measured in (({}, 0.002), ({1000.0: 0.001}, 0.0)):
+        caplog.clear()
+        point = {'T': 1000.0, 'P': 10.0, 'phi': 1.0}
+        result = _compare_unversioned(tmp_path, simulated, [{**point, 'idt': measured}] * 2)
+
+        assert result == {'citation': 'Legacy et al., 2024', 'n_points': 2, 'n_matched': 0, 'rmse_log': None,
+                          'points': [{**point, 'idt_exp': measured, 'idt_sim': None, 'log10_error': None}] * 2}
+        assert _errors(caplog) == ['Experimental comparison (Legacy et al., 2024): no matched points (0 of 2).']
+
+
+def test_unversioned_file_without_points_logs_an_error(tmp_path, caplog):
+    """An unversioned file that holds no point leaves the same error line, with the count 0."""
+    result = _compare_unversioned(tmp_path, {1000.0: 0.001}, [])
+
+    assert result == {'citation': 'Legacy et al., 2024', 'n_points': 0, 'n_matched': 0, 'rmse_log': None, 'points': []}
+    assert _errors(caplog) == ['Experimental comparison (Legacy et al., 2024): no matched points (0 of 0).']
+
+
+def _mixture_point(fractions: dict[str, float]) -> dict:
+    """Return a point with the given mole fractions by SMILES."""
+    point = _point()
+    point['composition'] = [{'smiles': smiles, 'mole_fraction': fraction} for smiles, fraction in fractions.items()]
+    return point
+
+
+def _refusal_detail(adapter: CanteraIDT, tmp_path, smiles: str, fractions: dict[str, float]) -> str:
+    """Compare two points of one mixture, check that both are refused for ``smiles`` alike, and return the detail."""
+    points = _compare(adapter, tmp_path, [_mixture_point(fractions), _mixture_point(fractions)])['points']
+    for point in points:
+        assert point['refusal'] is not None, (f"{smiles!r} ran as {adapter.experimental_smiles_lookup[smiles]!r}: "
+                                              f"idt_sim {point['idt_sim']}, log10_error {point['log10_error']}")
+        assert point['refusal']['reason'] == 'unmappable species'
+        assert repr(smiles) in point['refusal']['detail']
+        assert point['idt_sim'] is None and point['log10_error'] is None
+    assert points[0]['refusal'] == points[1]['refusal']
+    return points[0]['refusal']['detail']
+
+
+@pytest.mark.parametrize('smiles, fractions', [
+    ('CO', {'CO': 0.05, 'C': 0.05, '[O][O]': 0.175, 'N#N': 0.725}),
+    ('O', {'O': 0.05, 'C': 0.09, '[O][O]': 0.18, 'N#N': 0.68}),
+], ids=['methanol', 'water'])
+def test_species_that_is_not_in_the_input_is_refused(tmp_path, smiles, fractions):
+    """Methanol is not the model's ``CO(12)`` and water is not its ``O(7)``: the text says to add the species."""
+    detail = _refusal_detail(_adapter(), tmp_path, smiles, fractions)
+    assert 'Add it to the species of the T3 input' in detail
+
+
+def test_input_species_whose_label_is_not_in_the_model_is_refused(tmp_path):
+    """Methanol that the input labels ``MeOH`` is refused for that label, and is not to be added to the input."""
+    adapter = _adapter()
+    adapter.rmg['species'].append({'label': 'MeOH', 'smiles': 'CO', 'concentration': 0})
+    detail = _refusal_detail(adapter, tmp_path, 'CO', {'CO': 0.05, 'C': 0.05, '[O][O]': 0.175, 'N#N': 0.725})
+    assert "'MeOH'" in detail and 'the model has no species of that label' in detail
+    assert 'Add it' not in detail
+
+
+@pytest.mark.parametrize('label, smiles, name', [
+    ('methane', 'C', 'methane(1)'), ('CO', '[C-]#[O+]', 'CO(12)'), ('H2O', 'O', 'H2O(8)')])
+def test_input_species_is_mapped_by_its_structure(label, smiles, name):
+    """A species of the input is found by its structure and gets the model name of its label."""
+    adapter = _adapter()
+    if label != 'methane':
+        adapter.rmg['species'].append({'label': label, 'smiles': smiles, 'concentration': 0})
+    composition = [SimpleNamespace(smiles=smiles, mole_fraction=1.0)]
+    assert adapter._map_experimental_composition(composition) == ({name: 1.0}, None)
 
 
 def test_versioned_rcm_point_uses_post_compression_constant_pressure_reactor(tmp_path):

@@ -13,13 +13,11 @@ submit_scripts = {
 # #SBATCH --mem-per-cpu={memory / cpus}
 #
 #
-# export PYTHONPATH=$PYTHONPATH:~/Code/RMG-Py/
-#
 # conda activate rmg_env
 #
 # touch initial_time
 #
-# python ~/Code/RMG-Py/rmg.py -n {cpus} input.py{max_iterations}
+# rmg.py -n {cpus} input.py{max_iterations}
 #
 # touch final_time
 #
@@ -52,7 +50,7 @@ submit_scripts = {
 #
 # conda activate rmg_env
 #
-# python /Local/ce_dana/Code/RMG-Py/rmg.py -n {cpus} input.py{max_iterations}
+# rmg.py -n {cpus} input.py{max_iterations}
 #
 # touch final_time
 #
@@ -73,7 +71,7 @@ conda activate rmg_env
 
 touch initial_time
 
-python $rmgpy_path/rmg.py -n {cpus} input.py{max_iterations}
+rmg.py -n {cpus} input.py{max_iterations}
 
 touch final_time
 

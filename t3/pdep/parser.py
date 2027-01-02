@@ -856,6 +856,42 @@ def _transition_state_declares_statmech(kwargs: dict) -> bool:
     return isinstance(modes_node, (ast.List, ast.Tuple)) and len(modes_node.elts) > 0
 
 
+def _check_path_reactions_distinguishable(path_reactions: list, path: str = '') -> None:
+    """
+    Refuse two path reactions that share a label and that nothing else in the file tells apart.
+
+    RMG assigns ``reaction<N>`` labels by position and keeps a label once assigned, so a shared
+    label on two path reactions with different transition states is routine RMG output and is
+    accepted: the transition state label still identifies each one. Two path reactions are
+    indistinguishable when they share the label and either share the transition state label or
+    one of them has no transition state; such a file is refused.
+
+    This is a tripwire for a case not yet observed: no retained explored network and no committed
+    real fixture has this shape, so the refusal is exercised only by synthetic fixtures.
+
+    Args:
+        path_reactions (list): The parsed ``PDepPathReaction`` entries, in file order.
+        path (str, optional): The file path being parsed, for error messages only.
+
+    Raises:
+        ValueError: If two path reactions share a label and are indistinguishable as above. The
+            message names the label and both transition states.
+    """
+    seen_by_label = dict()
+    for path_reaction in path_reactions:
+        if path_reaction.label is None:
+            continue
+        for other in seen_by_label.setdefault(path_reaction.label, []):
+            if (other.transition_state is None or path_reaction.transition_state is None
+                    or other.transition_state == path_reaction.transition_state):
+                ts_names = [f"'{ts}'" if ts is not None else 'no transition state recorded'
+                            for ts in (other.transition_state, path_reaction.transition_state)]
+                raise ValueError(f"The pdep network file at '{path}' declares two reaction(...) entries "
+                                 f"labelled '{path_reaction.label}' that cannot be told apart: transition "
+                                 f"states {ts_names[0]} and {ts_names[1]}.")
+        seen_by_label[path_reaction.label].append(path_reaction)
+
+
 def parse_pdep_network_text(text: str, network_id: str, path: str = '',
                             source_hash: str | None = None,
                             require_reactions: bool = True) -> PDepNetwork:
@@ -881,8 +917,9 @@ def parse_pdep_network_text(text: str, network_id: str, path: str = '',
             refused loudly.
 
     Raises:
-        ValueError: If the text cannot be parsed as Python, or (when ``require_reactions``)
-            contains no path reactions.
+        ValueError: If the text cannot be parsed as Python, (when ``require_reactions``)
+            contains no path reactions, or declares two indistinguishable path reactions under one
+            label (see ``_check_path_reactions_distinguishable``).
 
     Returns:
         PDepNetwork: The parsed network.
@@ -976,6 +1013,7 @@ def parse_pdep_network_text(text: str, network_id: str, path: str = '',
 
     if require_reactions and not path_reactions:
         raise ValueError(f"The pdep network file at '{path}' contains no reaction(...) entries; nothing to parse.")
+    _check_path_reactions_distinguishable(path_reactions=path_reactions, path=path)
 
     if not product_channels_declared:
         product_channels = _derive_product_channels(path_reactions=tuple(path_reactions),

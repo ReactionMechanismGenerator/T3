@@ -1,0 +1,57 @@
+index: 1
+network_path: <project>/explored_round1.py
+diagram_path: <project>/network0_full_cho2/round_1/pes_diagram.png
+queued_ts_labels:
+- TS7
+- TS1
+skipped:
+- label: reaction3
+  reason: '''reaction3'': transition state TS2 already has QM; not queueing it again.'
+  ts_label: TS2
+  classification: already_computed
+  coefficient: null
+  delta_ln_k: null
+- label: reaction4
+  reason: '''reaction4'': family R_Recombination is barrierless -- it has no saddle
+    point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS3
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction5
+  reason: '''reaction5'': transition state TS4 already has QM; not queueing it again.'
+  ts_label: TS4
+  classification: already_computed
+  coefficient: null
+  delta_ln_k: null
+- label: reaction2
+  reason: '''reaction2'': family Birad_R_Recombination is barrierless -- it has no
+    saddle point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS5
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction4
+  reason: '''reaction4'': family R_Recombination is barrierless -- it has no saddle
+    point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS8
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction9
+  reason: '''reaction9'': family Birad_R_Recombination is barrierless -- it has no
+    saddle point, so a TS search cannot converge. Taking RMG/ILT kinetics instead.'
+  ts_label: TS9
+  classification: barrierless
+  coefficient: null
+  delta_ln_k: null
+- label: reaction3
+  reason: '''reaction3'': transition state TS6 measured a ln(k) response of 8.368e-06,
+    below the min_delta_ln_k floor (1.000e-03); its leverage on the network is too
+    small to justify the QM spend.'
+  ts_label: TS6
+  classification: below_floor
+  coefficient: 1.0e-09
+  delta_ln_k: 8.368e-06
+status: continuing
+reason: ''

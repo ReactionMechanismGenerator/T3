@@ -6,7 +6,6 @@ t3 tests test_cantera_jsr module
 """
 
 import os
-import shutil
 
 import cantera as ct
 import numpy as np
@@ -22,9 +21,10 @@ import t3.simulate.cantera_jsr as jsr_module
 
 
 TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'cantera_simulator_test')
-JSR_TEST_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'jsr_test')
 JSR_NH3_DIR = os.path.join(SIMULATE_TEST_DATA_BASE_PATH, 'jsr_nh3_test')
 NH3_MODEL_PATH = os.path.join(TEST_DATA_BASE_PATH, 'models', 'NH3.yaml')
+# Each test gets its own copy of the folders and models named above.
+pytestmark = pytest.mark.usefixtures('own_folders')
 
 
 def _make_jsr(observable_list=None, project_directory=None):
@@ -186,13 +186,11 @@ def test_time_starts_above_zero():
 
 
 def test_time_reaches_residence_time():
-    """The integration loop runs until the network time reaches the residence time."""
+    """The integration loop runs over the residence time, on to the steady state."""
     adapter = _make_jsr()
     residence_time = adapter.conditions[0].reaction_time.value_si
     adapter.simulate()
     times = adapter.all_data[0][0].data
-    # The base-class loop terminates when sim.time >= reaction_time, so the
-    # final recorded time must be at or beyond the residence time.
     assert times[-1] >= residence_time
 
 
@@ -279,13 +277,26 @@ def test_mass_flow_rate_matches_residence_time():
     np.testing.assert_allclose(mdot, expected_mdot, rtol=1e-3)
 
 
+@pytest.mark.parametrize('residence_time, name', [(float('nan'), 'nan'), (float('inf'), 'inf'), (0, '0'), (-1.0, '-1.0'),
+                                                  (1e307, '1e+307')])
+def test_residence_time_that_is_not_finite_is_refused(residence_time, name):
+    """A residence time that is not a finite number above zero, or 100 times which is not finite, is refused by its value."""
+    adapter = _make_jsr()
+    condition = adapter.conditions[0]
+    adapter._jsr_residence_time_iter = iter([residence_time])
+    with pytest.raises(ValueError, match='residence time') as error:
+        adapter.reinitialize_simulation(T0=1000, P0=1e5, X0=condition.mol_frac)
+    assert f'time: {name}. ' in str(error.value)
+
+
 def test_pressure_controller_primary_is_mfc():
-    """The PressureController's primary should be the MassFlowController."""
+    """The PressureController's outflow is the MassFlowController's flow plus the pressure correction."""
     adapter = _make_jsr()
     adapter.simulate()
-    # Primary device of the PC is the MFC; can check via mass_flow_rate equivalence
-    assert adapter._jsr_pc.mass_flow_rate == pytest.approx(adapter._jsr_mfc.mass_flow_rate,
-                                                            rel=1e-3, abs=1e-12)
+    delta_p = adapter.cantera_reactor.thermo.P - adapter._jsr_exhaust.thermo.P
+    expected = adapter._jsr_mfc.mass_flow_rate + jsr_module.PRESSURE_COEFF * delta_p
+    assert adapter._jsr_mfc.mass_flow_rate > 1e-7
+    assert adapter._jsr_pc.mass_flow_rate == pytest.approx(expected, rel=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -533,18 +544,16 @@ def test_jsr_long_residence_time_approaches_batch_final_state():
     batch_final = {batch.all_data[0][1][2 + s].label: batch.all_data[0][1][2 + s].data[-1]
                    for s in range(batch.num_ct_species)}
 
-    # JSR at the same conditions, with the residence time = batch reaction time
+    # JSR at the same conditions, with the residence time = batch reaction time.
     jsr = _make_jsr()
     jsr.simulate()
-    jsr_final = {jsr.all_data[0][1][2 + s].label: jsr.all_data[0][1][2 + s].data[-1]
-                 for s in range(jsr.num_ct_species)}
+    jsr_final = dict(zip(jsr.model.species_names, jsr.cantera_reactor.thermo.X))
 
-    # For non-trace species, JSR steady state should be close to batch final
-    # (qualitative sanity — both reach the same near-equilibrium state)
-    for spc in batch_final:
-        if batch_final[spc] > 1e-3:
-            np.testing.assert_allclose(jsr_final[spc], batch_final[spc], rtol=0.20,
-                                       err_msg=f'JSR ≠ batch for {spc}')
+    compared = [spc for spc in batch_final if batch_final[spc] > 1e-3]
+    assert any(spc.startswith('H2O') for spc in compared)
+    for spc in compared:
+        np.testing.assert_allclose(jsr_final[spc], batch_final[spc], rtol=0.20,
+                                   err_msg=f'JSR ≠ batch for {spc}')
 
 
 # ---------------------------------------------------------------------------
@@ -573,7 +582,7 @@ def test_jsr_nh3_with_sa():
     assert sa_dict is not None
     assert 'H(24)' in sa_dict['kinetics'][0]
     assert 'NH2(6)' in sa_dict['kinetics'][0]
-    assert len(sa_dict['time'][0]) > 5
+    assert len(sa_dict['time'][0]) == 1  # the steady state
     # Each kinetics observable has at least one reaction with non-trivial coefficient
     for obs in ['H(24)', 'NH2(6)']:
         params = sa_dict['kinetics'][0][obs]
@@ -593,20 +602,3 @@ def test_jsr_nh3_sa_thermo_keys_match_model():
     for obs, params in sa_dict['thermo'][0].items():
         for spc_key in params:
             assert spc_key in model_species
-
-
-# ---------------------------------------------------------------------------
-# Cleanup
-# ---------------------------------------------------------------------------
-
-def teardown_module():
-    """Remove project directories created during these unit tests."""
-    for d in (JSR_TEST_DIR, JSR_NH3_DIR):
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
-    log_archive = os.path.join(TEST_DIR, 'log_archive')
-    if os.path.isdir(log_archive):
-        shutil.rmtree(log_archive, ignore_errors=True)
-    for f in (os.path.join(TEST_DIR, 't3.log'),):
-        if os.path.isfile(f):
-            os.remove(f)

@@ -13,14 +13,13 @@ t3:
     max_RMG_walltime: '00:00:10:00'
   sensitivity:
     adapter: CanteraConstantUV
-    atol: 1e-6
     rtol: 1e-4
     SA_threshold: 0.01
     global_observables: ['IDT']
     top_SA_species: 10
     top_SA_reactions: 10
     idt_criterion: max_dOHdt          # or 'max_dTdt' or 'max_radical_dt'
-    idt_sa_method: brute_force         # or 'adjoint' for Cantera built-in SA
+    idt_sa_method: brute_force         # or 'forward' for Cantera built-in SA
     experimental_idt_path: examples/idt_with_experiment/experimental_idt.yaml
 
 rmg:

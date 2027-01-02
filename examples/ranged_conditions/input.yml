@@ -35,13 +35,13 @@ rmg:
   species:
     - label: H2
       smiles: '[H][H]'
-      concentration: [0.10, 0.67]  # fuel concentration range
+      concentration: [0.10, 0.28]  # fuel concentration range, in mole fractions
     - label: O2
       smiles: '[O][O]'
-      concentration: [0.10, 0.33]  # oxidizer concentration range
+      concentration: [0.05, 0.15]  # oxidizer concentration range
     - label: N2
       smiles: N#N
-      concentration: 0.57
+      concentration: 0.57  # at least the width of both ranges together, here 0.28
       balance: true
     - label: OH
       smiles: '[OH]'

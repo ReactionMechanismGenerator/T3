@@ -54,7 +54,7 @@ constant-volume batch reactor.
 
 **Features demonstrated:**
 
-- `CanteraConstantUV` adapter — closed adiabatic constant-V batch (same `IdealGasReactor` as a shock tube post-reflected-shock state). For IDT-specific sensitivity analysis use `CanteraIDT` instead.
+- `CanteraConstantUV` adapter — closed adiabatic constant-V batch (same `IdealGasReactor` as a shock tube post-reflected-shock state). The sensitivities of the ignition delay come from `global_observables`, below.
 - Dilute mixture in argon (`balance: true` on Ar, `reactive: false`)
 - `global_observables: ['IDT']` — IDT is the primary measurement of a shock tube
 - Short `termination_time` in milliseconds, matching typical IDT magnitudes
@@ -139,6 +139,7 @@ QM refinement with ARC, repeated over multiple iterations.
     - Small species (1-6 heavy atoms): high-level CCSD(T)-F12
     - Medium species (7-14): DLPNO-CCSD(T)
     - Large species (15+): DFT only
+    - Do not use `adaptive_levels` for rate coefficients before ARC's next release.
 - Four-stage `core_tolerance` for progressive model refinement
 - Species constraints to limit model size
 - Balance species (N<sub>2</sub>)
@@ -155,8 +156,10 @@ pressures, and concentrations.
 
 - Temperature range: `T: [800, 1500]` K
 - Pressure range: `P: [1, 10]` bar
-- Concentration ranges on fuel and oxidizer: `concentration: [0.10, 0.67]`
-- Grid density control: `num_sa_per_temperature_range`, `num_sa_per_pressure_range`
+- Concentration ranges on fuel and oxidizer: `concentration: [0.10, 0.28]` and
+  `concentration: [0.05, 0.15]`, together no wider than the amount of the balance species
+- Grid density control: `num_sa_per_temperature_range`, `num_sa_per_pressure_range`,
+  `num_sa_per_concentration_range`
 - `modify_concentration_ranges_together: true` to vary species together
 - `conditions_per_iteration: 12` for RMG
 
@@ -187,7 +190,8 @@ Demonstrates computing thermodynamic properties for key species
 **Features demonstrated:**
 
 - QM `species` block with radicals to compute upfront (n-propyl, i-propyl, propylperoxyl)
-- `seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']` on the fuel to auto-generate radical derivatives
+- `seed_all_rads: ['radical', 'alkoxyl', 'peroxyl']` on the fuel to add its radical derivatives to
+  the RMG input (iteration 0 computes only the species of the QM block, not these derivatives)
 - Pre-computed thermo available to RMG from iteration 1 onward
 - CBS-QB3 composite method for iteration 0 species
 
@@ -220,7 +224,7 @@ measurements, reporting per-point log-errors and RMSE.
 
 - `global_observables: ['IDT']` for IDT-based SA
 - `idt_criterion: max_dOHdt` (configurable: `max_dTdt`, `max_radical_dt`)
-- `idt_sa_method: adjoint` (`brute_force` or `adjoint` for Cantera built-in SA)
+- `idt_sa_method: brute_force` (or `forward` for Cantera built-in SA)
 - `experimental_idt_path` pointing to a YAML file with experimental data
 - Legacy experimental YAML with citation and T/P/phi/idt fields remains supported
 - `experimental_idt_v1.yaml` shows direct per-point states, explicit units, SMILES
@@ -231,7 +235,8 @@ measurements, reporting per-point log-errors and RMSE.
 
 Version 1 maps each composition SMILES to the configured RMG species by T3's
 structural `T3Species` identity, then uses the existing configured-label to
-Cantera-label lookup. An unmappable composition species or an absent OH/OH*/CH/CH*
+Cantera-label lookup. Every composition species must therefore be in the species
+of the T3 input. An unmappable composition species or an absent OH/OH*/CH/CH*
 target produces a typed refusal for that point. History-free RCM points retain
 the post-compression constant-pressure model and unchanged results.
 
@@ -276,7 +281,9 @@ derivative criteria, including extrapolated criteria; the crossing itself for
 hotter than this non-reactive reference. This signal isolates chemical heating
 from compression/expansion, with a threshold above integration noise. Without
 it, T3 returns the typed `ignition not resolved` refusal with a
-`no ignition within horizon` detail, never a numeric delay.
+`no ignition within horizon` detail, never a numeric delay. The rules for a
+`target event apart from the heating` (see the input reference) are then applied
+to the trace after the compression.
 
 
 ## Input reference

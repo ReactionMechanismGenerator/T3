@@ -8,6 +8,7 @@ t3 tests test_libraries module
 import logging
 import os
 import shutil
+import stat
 import pytest
 
 from arc.molecule.molecule import Molecule
@@ -17,6 +18,7 @@ from t3.chem import T3Species
 from t3.common import TEST_DATA_BASE_PATH
 from t3.utils.libraries import (
     append_to_rmg_libraries,
+    find_covering_entries,
     load_rmg_species_dictionary_file,
     _update_species_dictionary_atomic,
 )
@@ -695,3 +697,317 @@ def test_appending_twice_is_idempotent_when_the_first_append_created_the_library
     second_labels = [e.label for e in rmg_shim.parse_rmg_library(after_second).entries]
     assert second_labels == first_labels
     assert len(second_labels) == len(set(second_labels))
+
+
+class _Interrupt(BaseException):
+    """Stands for an interruption that ``except Exception`` does not catch."""
+
+
+def _publish(token: str, src: str, dest: str, **kwargs):
+    """Call append_to_rmg_libraries() for a single shared ``token`` library."""
+    append_to_rmg_libraries(library_name="TestLib", shared_library_name="T3_test_dest",
+                            paths={f'ARC {token} lib': src, f'shared T3 {token} lib': dest}, logger=logger, **kwargs)
+
+
+def _write_part_of(src: str, dst: str):
+    """Write the first half of ``src`` to ``dst``."""
+    with open(src, 'rb') as f:
+        data = f.read()
+    with open(dst, 'wb') as f:
+        f.write(data[:len(data) // 2])
+
+
+def _read_files(folder: str) -> dict[str, bytes]:
+    """Return the content of every file in ``folder`` by name."""
+    content = dict()
+    for name in os.listdir(folder):
+        with open(os.path.join(folder, name), 'rb') as f:
+            content[name] = f.read()
+    return content
+
+
+def _mode(path: str) -> int:
+    """Return the permission bits of ``path``."""
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def test_interrupted_new_kinetics_library_is_not_published(tmp_path, monkeypatch):
+    """An interrupted folder copy leaves neither a library nor a staging folder, and the next call publishes it all."""
+    parent = tmp_path / 'shared'
+    dest = parent / 'lib'
+
+    def partial_copytree(src, dst, *args, **kwargs):
+        os.makedirs(dst, exist_ok=True)
+        shutil.copy(os.path.join(src, 'reactions.py'), os.path.join(dst, 'reactions.py'))
+        raise _Interrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copytree', partial_copytree)
+        with pytest.raises(_Interrupt):
+            _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert not dest.exists()
+    assert os.listdir(parent) == []
+
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert os.listdir(parent) == ['lib']
+    assert _read_files(str(dest)) == _read_files(REAL_SRC_KINETICS_DIR)
+
+
+def test_interrupted_new_thermo_library_is_not_published(tmp_path, monkeypatch):
+    """An interrupted file copy leaves neither a library nor a staging file, and the next call publishes it all."""
+    parent = tmp_path / 'shared'
+    dest = parent / 'lib.py'
+
+    def partial_copy(src, dst, **kwargs):
+        _write_part_of(src, dst)
+        raise _Interrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copy', partial_copy)
+        with pytest.raises(_Interrupt):
+            _publish('thermo', REAL_SRC_THERMO_PATH, str(dest))
+    assert not dest.exists()
+    assert os.listdir(parent) == []
+
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(dest))
+    assert os.listdir(parent) == ['lib.py']
+    with open(REAL_SRC_THERMO_PATH, 'rb') as f:
+        assert dest.read_bytes() == f.read()
+
+
+@pytest.mark.parametrize('interrupted_file', ['dictionary.txt', 'reactions.py'])
+def test_interrupted_kinetics_repair_is_not_published(tmp_path, monkeypatch, interrupted_file):
+    """A repair interrupted inside either file leaves no part of it, and the next call completes the library."""
+    dest = tmp_path / 'lib'
+    dest.mkdir()
+    real_copy = shutil.copy
+
+    def partial_copy(src, dst, **kwargs):
+        if os.path.basename(src) != interrupted_file:
+            return real_copy(src, dst, **kwargs)
+        _write_part_of(src, dst)
+        raise _Interrupt()
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copy', partial_copy)
+        with pytest.raises(_Interrupt):
+            _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert not (dest / 'reactions.py').exists()
+    assert not (dest / interrupted_file).exists()
+    assert set(os.listdir(dest)) <= {'dictionary.txt'}
+    assert os.listdir(tmp_path) == ['lib']
+
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert _read_files(str(dest)) == _read_files(REAL_SRC_KINETICS_DIR)
+
+
+def test_kinetics_repair_writes_the_dictionary_before_the_reactions(tmp_path, monkeypatch):
+    """A repair interrupted between its two files has the whole dictionary and no reactions.py."""
+    dest = tmp_path / 'lib'
+    dest.mkdir()
+    real_copy = shutil.copy
+    copied = []
+
+    def copy_once(src, dst, **kwargs):
+        if copied:
+            raise _Interrupt()
+        copied.append(os.path.basename(src))
+        return real_copy(src, dst, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, 'copy', copy_once)
+        with pytest.raises(_Interrupt):
+            _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    source = _read_files(REAL_SRC_KINETICS_DIR)
+    assert _read_files(str(dest)) == {'dictionary.txt': source['dictionary.txt']}
+
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert _read_files(str(dest)) == source
+
+
+def test_kinetics_repair_keeps_an_existing_dictionary(tmp_path, caplog):
+    """A repair adds reactions.py, leaves an existing dictionary as it is, and warns."""
+    dest = tmp_path / 'lib'
+    dest.mkdir()
+    shutil.copy(os.path.join(REAL_DEST_KINETICS_DIR, 'dictionary.txt'), dest / 'dictionary.txt')
+    _publish('kinetics', REAL_SRC_KINETICS_DIR, str(dest))
+    assert _read_files(str(dest)) == {
+        'dictionary.txt': _read_files(REAL_DEST_KINETICS_DIR)['dictionary.txt'],
+        'reactions.py': _read_files(REAL_SRC_KINETICS_DIR)['reactions.py'],
+    }
+    assert 'Existing dictionary found' in caplog.text
+
+
+@pytest.mark.parametrize('file_mode, dir_mode', [(0o644, 0o755), (0o640, 0o750)])
+def test_new_library_has_the_permission_bits_of_its_source(tmp_path, file_mode, dir_mode):
+    """New thermo and kinetics libraries, and a repaired one, have the source's permission bits."""
+    src_thermo = tmp_path / 'src.py'
+    shutil.copy(REAL_SRC_THERMO_PATH, src_thermo)
+    os.chmod(src_thermo, file_mode)
+    src_kinetics = tmp_path / 'src'
+    shutil.copytree(REAL_SRC_KINETICS_DIR, src_kinetics)
+    for name in ('dictionary.txt', 'reactions.py'):
+        os.chmod(src_kinetics / name, file_mode)
+    os.chmod(src_kinetics, dir_mode)
+    repaired = tmp_path / 'repaired'
+    repaired.mkdir()
+
+    _publish('thermo', str(src_thermo), str(tmp_path / 'shared' / 'lib.py'))
+    _publish('kinetics', str(src_kinetics), str(tmp_path / 'shared' / 'lib'))
+    _publish('kinetics', str(src_kinetics), str(repaired))
+
+    assert _mode(tmp_path / 'shared' / 'lib.py') == file_mode
+    assert _mode(tmp_path / 'shared' / 'lib') == dir_mode
+    for folder in (tmp_path / 'shared' / 'lib', repaired):
+        for name in ('dictionary.txt', 'reactions.py'):
+            assert _mode(folder / name) == file_mode
+
+
+def test_covering_entries_of_a_library(caplog):
+    """An entry covers a species by its own label first, then by an isomorphic structure."""
+    molecules = {'HO2': Molecule(smiles='[O]O'),        # its own label
+                 'H2O2': None,                          # its own label, without a structure
+                 's3_H2': Molecule(smiles='[H][H]'),    # the structure of 'Hydrogen'
+                 's4_CH4': Molecule(smiles='C'),        # not in the library
+                 's5': None}                            # neither a label nor a structure to go by
+    assert find_covering_entries(library_path=REAL_SRC_THERMO_PATH, molecules=molecules, logger=logger) == \
+        {'HO2': 'HO2', 'H2O2': 'H2O2', 's3_H2': 'Hydrogen', 's4_CH4': None, 's5': None}
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_covering_entries_tell_multiplicities_apart(tmp_path):
+    """An entry of the same atoms and bonds with another multiplicity does not cover a species."""
+    triplet = Molecule().from_adjacency_list('multiplicity 3\n1 C u2 p0 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}')
+    singlet = Molecule().from_adjacency_list('multiplicity 1\n1 C u0 p1 c0 {2,S} {3,S}\n2 H u0 p0 c0 {1,S}\n3 H u0 p0 c0 {1,S}')
+    path = str(tmp_path / 'lib.py')
+    _write_thermo_lib_file(path, 'lib', [rmg_shim.Entry(index=1, label='CH2', molecule=triplet.to_adjacency_list(),
+                                                        thermo=_create_mock_shim_thermo_data(93.0, 46.0))])
+    assert find_covering_entries(library_path=path, molecules={'T': triplet, 'S': singlet}, logger=logger) == \
+        {'T': 'CH2', 'S': None}
+
+
+@pytest.mark.parametrize('text, errors', [(None, 0), ('entry(index = 1, label = ', 1)])
+def test_covering_entries_without_a_readable_library(tmp_path, caplog, text, errors):
+    """Without a library, or with one that cannot be parsed, no species is covered; only the latter is an error."""
+    path = tmp_path / 'lib.py'
+    if text is not None:
+        path.write_text(text)
+    assert find_covering_entries(library_path=str(path), molecules={'H': Molecule(smiles='[H]'), 'x': None},
+                                 logger=logger) == {'H': None, 'x': None}
+    assert len([record for record in caplog.records if record.levelno == logging.ERROR]) == errors
+
+
+def test_covering_entries_with_an_invalid_structure(tmp_path):
+    """An entry whose structure cannot be read covers a species by its label only."""
+    path = str(tmp_path / 'lib.py')
+    _write_thermo_lib_file(path, 'lib', [rmg_shim.Entry(index=1, label='bad', molecule='1 H u7 p0 c0'),
+                                         rmg_shim.Entry(index=2, label='none')])
+    assert find_covering_entries(library_path=path, logger=logger,
+                                 molecules={'bad': None, 'none': None, 'H': Molecule(smiles='[H]')}) == \
+        {'bad': 'bad', 'none': 'none', 'H': None}
+
+
+@pytest.mark.parametrize('has_shared_file', [False, True])
+@pytest.mark.parametrize('not_shared', [None, set(), {'not in the library'}])
+def test_not_shared_without_a_matching_entry(tmp_path, has_shared_file, not_shared):
+    """Without an entry to leave out, the shared library is byte for byte the same as without the argument."""
+    shared, expected = tmp_path / 'shared.py', tmp_path / 'expected.py'
+    if has_shared_file:
+        shutil.copy(REAL_DEST_THERMO_PATH, shared)
+        shutil.copy(REAL_DEST_THERMO_PATH, expected)
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(expected))
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(shared), not_shared=not_shared)
+    assert shared.read_bytes() == expected.read_bytes()
+
+
+@pytest.mark.parametrize('has_shared_file', [False, True])
+def test_not_shared_every_entry(tmp_path, has_shared_file):
+    """If nothing is left to share, no shared library is made, and an existing one does not change."""
+    parent = tmp_path / 'shared'
+    parent.mkdir()
+    shared = parent / 'lib.py'
+    if has_shared_file:
+        shutil.copy(REAL_DEST_THERMO_PATH, shared)
+    before = _read_files(str(parent))
+    with open(REAL_SRC_THERMO_PATH) as f:
+        labels = {entry.label for entry in rmg_shim.parse_rmg_library(f.read()).entries}
+    _publish('thermo', REAL_SRC_THERMO_PATH, str(shared), not_shared=labels)
+    assert _read_files(str(parent)) == before
+
+
+def test_not_shared_one_entry_of_a_new_library(tmp_path):
+    """A new shared library without one entry has the others unchanged, and the permission bits of its source."""
+    src, own, shared = tmp_path / 'src.py', tmp_path / 'own.py', tmp_path / 'shared' / 'lib.py'
+    shutil.copy(REAL_SRC_THERMO_PATH, src)
+    os.chmod(src, 0o700)
+    append_to_rmg_libraries(library_name="TestLib", shared_library_name="T3_test_dest", logger=logger,
+                            paths={'ARC thermo lib': str(src), 'T3 thermo lib': str(own),
+                                   'shared T3 thermo lib': str(shared)}, not_shared={'HO2'})
+    assert own.read_bytes() == src.read_bytes()
+    source_entries = rmg_shim.parse_rmg_library(src.read_text()).entries
+    assert [repr(entry) for entry in rmg_shim.parse_rmg_library(shared.read_text()).entries] == \
+        [repr(entry) for entry in source_entries if entry.label != 'HO2']
+    assert len(source_entries) == 3
+    assert _mode(shared) == 0o700
+    assert os.listdir(shared.parent) == ['lib.py']
+
+
+def test_not_shared_from_a_library_that_cannot_be_parsed(tmp_path, caplog):
+    """A library whose entries cannot be told apart is not copied to a new shared library."""
+    src, shared = tmp_path / 'src.py', tmp_path / 'shared' / 'lib.py'
+    src.write_text('entry(index = 1, label = ')
+    _publish('thermo', str(src), str(shared), not_shared={'HO2'})
+    assert not shared.exists()
+    assert 'Not copying' in caplog.text
+
+
+def _make_thermo_entry(index: int, label: str, smiles: str | None, H298: float) -> rmg_shim.Entry:
+    """Return a thermo library entry; without a SMILES it has no structure."""
+    return rmg_shim.Entry(index=index, label=label, thermo=_create_mock_shim_thermo_data(H298, 50.0),
+                          molecule=Molecule(smiles=smiles).to_adjacency_list() if smiles else None)
+
+
+def _append_second_result(tmp_path, old_label: str, source_entries: list[rmg_shim.Entry]) -> tuple:
+    """
+    Append the thermo of ARC to a project's own library and to a shared one. Both have the entries of three species, and
+    the methanol entry of the own one, in the middle, makes room for the entry 's0_CH4O' of ARC.
+
+    Returns:
+        tuple: The index, the label and H298 of each entry of the own library, and whether each library file changed.
+    """
+    src, own, shared = (tmp_path / f'{name}.py' for name in ('src', 'own', 'shared'))
+    for path in (own, shared):
+        _write_thermo_lib_file(str(path), 'lib', [_make_thermo_entry(2, 's1_C2H6', 'CC', -5.0),
+                                                  _make_thermo_entry(4, old_label, 'CO', -11.0),
+                                                  _make_thermo_entry(7, 's2_H2O', 'O', -57.0)])
+    _write_thermo_lib_file(str(src), 'arc', source_entries)
+    before = own.read_bytes(), shared.read_bytes()
+    append_to_rmg_libraries(library_name='own', shared_library_name='shared', logger=logger,
+                            paths={'ARC thermo lib': str(src), 'T3 thermo lib': str(own), 'shared T3 thermo lib': str(shared)},
+                            replaced={'s0_CH4O': old_label})
+    entries = rmg_shim.parse_rmg_library(own.read_text()).entries
+    return [(entry.index, entry.label, entry.thermo.H298[0]) for entry in entries], \
+        own.read_bytes() != before[0], shared.read_bytes() != before[1]
+
+
+@pytest.mark.parametrize('old_label', ['s0_CH4O', 's7_CH4O'], ids=['same label', 'other label'])
+def test_second_result_takes_the_index_and_the_place_of_the_old_entry(tmp_path, caplog, old_label):
+    """The entry that makes room is replaced where it stands. The rest of the own library and the shared one stay."""
+    caplog.set_level(logging.INFO)
+    entries, _, shared_changed = _append_second_result(tmp_path, old_label, source_entries=[
+        _make_thermo_entry(1, 's1_C2H6', 'CC', -6.0), _make_thermo_entry(3, 's0_CH4O', 'CO', -22.0)])
+    assert entries == [(2, 's1_C2H6', -5.0), (4, 's0_CH4O', -22.0), (7, 's2_H2O', -57.0)]
+    assert not shared_changed
+    assert caplog.text.count('takes the place of the value of an earlier iteration') == 1
+
+
+@pytest.mark.parametrize('beside', [False, True], ids=['alone', 'beside a new species'])
+def test_second_result_without_a_structure_leaves_the_old_entry(tmp_path, caplog, beside):
+    """An entry that is refused takes no place, also if the entry of another species gets in."""
+    caplog.set_level(logging.INFO)
+    entries, own_changed, _ = _append_second_result(tmp_path, 's0_CH4O', source_entries=[
+        _make_thermo_entry(1, 's0_CH4O', None, -22.0), *([_make_thermo_entry(2, 's3_CH4', 'C', -17.0)] if beside else [])])
+    assert entries == [(2, 's1_C2H6', -5.0), (4, 's0_CH4O', -11.0), (7, 's2_H2O', -57.0),
+                       *([(8, 's3_CH4', -17.0)] if beside else [])]
+    assert own_changed is beside
+    assert 'earlier iteration' not in caplog.text

@@ -3,9 +3,6 @@
 install:
 	bash devtools/install_all.sh
 
-install-pyrdl:
-	bash devtools/install_pyrdl.sh
-
 test:
 	pytest tests/ --cov -ra -vv
 

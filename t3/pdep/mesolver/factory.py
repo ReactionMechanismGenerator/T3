@@ -59,8 +59,8 @@ def mesolver_factory(me_solver: str,
                                                  entries in the solver's output, passed through
                                                  to the adapter (see
                                                  ``ArkaneMESolverAdapter.__init__``). When
-                                                 ``None`` (the default), output completeness is
-                                                 not verified.
+                                                 ``None`` (the default), the adapter decides; the
+                                                 Arkane one takes the count from the network.
 
     Raises:
         ValueError: If the provided me_solver is not in the keys for the

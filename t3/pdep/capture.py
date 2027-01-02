@@ -136,6 +136,11 @@ SENSITIVITY_AGGREGATION_ALL_DIRECTIONS_MAX_ABS = 'all_directions_max_abs'
 # the same fail-closed stance verify_capture already takes on an unrecognized artifact status.
 SENSITIVITY_AGGREGATIONS = (SENSITIVITY_AGGREGATION_ALL_DIRECTIONS_MAX_ABS,)
 
+# The value of a manifest's 'selection_basis' key when a caller's request selected the transition
+# states (the PES loop's ``selection``), and not their sensitivity evidence. Only under this key may
+# 'coefficient' and 'delta_ln_k' be null, and only both together.
+SELECTION_BASIS_REQUESTED = 'requested'
+
 # Sibling-of-capture_dir naming convention for the atomic-swap machinery in
 # _capture_ts_artifacts_locked and its crash-recovery counterpart, _recover_capture_swap_state.
 # Both live in the same parent_dir as capture_dir itself (never inside it), so a fresh capture's
@@ -254,6 +259,7 @@ def capture_ts_artifacts(join_records: list,
                          sensitivity_by_ts: dict | None = None,
                          supersede: bool = False,
                          sensitivity_aggregation: str | None = None,
+                         selection_basis: str | None = None,
                          ) -> CaptureResult:
     """
     Discover, capture and freeze every network transition state's QM statmech artifact, in one
@@ -340,6 +346,9 @@ def capture_ts_artifacts(join_records: list,
                                                 -- an ungated max over ALL direction keys -- whose
                                                 values are NOT comparable to the in-run ones; the
                                                 marker is what prevents a silent comparison.
+        selection_basis (str, optional): ``SELECTION_BASIS_REQUESTED`` if a request selected these
+                                         transition states, which may then have no evidence.
+                                         ``None`` records nothing: the evidence selected them.
 
     Raises:
         RuntimeError: If ``capture_dir``'s interprocess lock is already held by another (live, or
@@ -375,6 +384,9 @@ def capture_ts_artifacts(join_records: list,
                          f"expected None (T3's unmarked in-run convention) or one of "
                          f"{sorted(SENSITIVITY_AGGREGATIONS)}. A free-text marker would defeat the "
                          f"comparison guard this field exists to provide.")
+    if selection_basis not in (None, SELECTION_BASIS_REQUESTED):
+        raise ValueError(f"Unrecognized 'selection_basis' value {selection_basis!r}; expected None or "
+                         f"{SELECTION_BASIS_REQUESTED!r}.")
     lock_path = _acquire_capture_lock(capture_dir=capture_dir)
     try:
         # Recover from a crash inside a PRIOR call's atomic swap (see _recover_capture_swap_state)
@@ -390,6 +402,7 @@ def capture_ts_artifacts(join_records: list,
             sensitivity_by_ts=sensitivity_by_ts,
             supersede=supersede,
             sensitivity_aggregation=sensitivity_aggregation,
+            selection_basis=selection_basis,
         )
     finally:
         _release_capture_lock(lock_path)
@@ -402,6 +415,7 @@ def _capture_ts_artifacts_locked(join_records: list,
                                  sensitivity_by_ts: dict | None,
                                  supersede: bool,
                                  sensitivity_aggregation: str | None,
+                                 selection_basis: str | None,
                                  ) -> CaptureResult:
     """
     The body of ``capture_ts_artifacts``, run only once the caller already holds ``capture_dir``'s
@@ -683,7 +697,7 @@ def _capture_ts_artifacts_locked(join_records: list,
         _write_manifest(capture_dir=staging_dir, arc_project_directory=arc_project_directory,
                         manifest_entries=manifest_entries, provenance_entries=provenance_entries,
                         energy_settings=energy_settings, networks=manifest_networks,
-                        sensitivity_aggregation=sensitivity_aggregation)
+                        sensitivity_aggregation=sensitivity_aggregation, selection_basis=selection_basis)
 
         # Self-check the fully staged capture with the same verifier a downstream consumer would
         # use, BEFORE it is ever swapped into capture_dir's place. This is the natural post-write
@@ -921,7 +935,7 @@ def _manifest_entry(record: TSArtifactRecord, source_hashes: dict | None, captur
 def _write_manifest(capture_dir: str, arc_project_directory: str, manifest_entries: list,
                     provenance_entries: list | None = None, energy_settings: dict | None = None,
                     networks: dict | None = None,
-                    sensitivity_aggregation: str | None = None) -> str:
+                    sensitivity_aggregation: str | None = None, selection_basis: str | None = None) -> str:
     """
     Write the capture manifest atomically: stage it under a temp name inside ``capture_dir``, then
     ``os.replace`` it onto ``CAPTURE_MANIFEST_FILE_NAME``, so a write failure partway through (e.g.
@@ -986,6 +1000,8 @@ def _write_manifest(capture_dir: str, arc_project_directory: str, manifest_entri
         # over ALL direction keys (the standalone PES loop's convention); the two conventions'
         # admissible ranges are incompatible and must never be compared on the shared field name.
         content['sensitivity_aggregation'] = sensitivity_aggregation
+    if selection_basis is not None:
+        content['selection_basis'] = selection_basis
 
     fd, staged_path = tempfile.mkstemp(prefix='.capture-manifest-', dir=capture_dir)
     os.close(fd)
@@ -1554,6 +1570,11 @@ def verify_capture(capture_dir: str) -> VerifyResult:
             f" and treating it as 'verified' would silently check nothing at all."
         )
 
+    selection_basis = content.get('selection_basis')
+    if selection_basis not in (None, SELECTION_BASIS_REQUESTED):
+        raise ValueError(f"Refusing to verify '{capture_dir}': the manifest at '{manifest_path}' carries an "
+                         f"unrecognized 'selection_basis' value {selection_basis!r}.")
+
     record_count = 0
     captured_artifact_count = 0
     referenced_network_ids = set()
@@ -1620,8 +1641,11 @@ def verify_capture(capture_dir: str) -> VerifyResult:
             # transition state in the first place: without it, a partial-capture / "is the dominant
             # transition state missing?" decision cannot be made from the capture alone, including on
             # a restart where the in-memory selection that originally produced this evidence is gone.
+            # The one exception is a requested transition state, which may have no evidence at all.
             coefficient, delta_ln_k = entry.get('coefficient'), entry.get('delta_ln_k')
-            if not _is_finite_manifest_number(coefficient) or not _is_finite_manifest_number(delta_ln_k):
+            no_evidence_needed = selection_basis is not None and coefficient is None and delta_ln_k is None
+            if not no_evidence_needed and not (_is_finite_manifest_number(coefficient)
+                                               and _is_finite_manifest_number(delta_ln_k)):
                 raise ValueError(
                     f"Refusing to verify '{capture_dir}': the manifest entry for transition state "
                     f"{ts_label!r} at '{manifest_path}' has a captured artifact but no valid "

@@ -142,7 +142,7 @@ def main():
         PESLoopResult: The outcome of the loop.
 
     Raises:
-        FileNotFoundError: If the input file, or the network file it names, does not exist. The
+        FileNotFoundError: If the input file, or a network file it names, does not exist. The
                            network is checked here rather than left to the explorer so a mistyped
                            or wrongly-anchored path fails immediately, with the resolved path in
                            the message, instead of raising from inside ``t3/pdep/parser.py`` after
@@ -170,6 +170,12 @@ def main():
             f'Could not find the pressure-dependent network file {config.pes.network}.\n'
             f'A relative "pes.network" is resolved against the input file\'s own directory, '
             f'{input_directory}.')
+    if getattr(config.selection, 'network', None) is not None:
+        config.selection.network = _resolve(config.selection.network, input_directory)
+        if not os.path.isfile(config.selection.network):
+            raise FileNotFoundError(
+                f'Could not find the labels file {config.selection.network}.\nA relative "selection.network" '
+                f'is resolved against the input file\'s own directory, {input_directory}.')
 
     verbose = verbose_level(args)
 
@@ -186,12 +192,16 @@ def main():
     # and draws its diagram, and stops there. That is the only way to smoke-test an input file
     # without submitting real ARC jobs to a cluster.
     qm_runner = None if args.diagram_only else arc_qm_runner
-    result = run_pes_loop(config, project_directory, qm_runner=qm_runner, logger=logger)
+    with logger.module_messages():
+        result = run_pes_loop(config, project_directory, qm_runner=qm_runner, logger=logger)
 
     logger.log(f'\n\nThe PES exploration loop terminated with status {result.status!r} '
                f'after {len(result.rounds)} round(s).', level='always')
     if result.reason:
         logger.log(f'Reason: {result.reason}', level='always')
+    for entry in result.not_computed:
+        logger.log(f'Not computed: {entry.kind.replace("_", " ")} {entry.label} ({entry.identity}): '
+                   f'{entry.reason}', level='always')
     if result.final_network_path is not None:
         logger.log(f'Final network: {result.final_network_path}', level='always')
     if result.final_diagram_path is not None:
