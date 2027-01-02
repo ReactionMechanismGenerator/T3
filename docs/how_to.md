@@ -83,6 +83,8 @@ t3:
 
 All adapters of this table support **species-level sensitivity analysis**. The ignition delay time is
 computed by `CanteraIDT`, whatever the adapter, see [Global observables](#global-observables).
+T3 refuses an input with `adapter: CanteraIDT` or `CanteraRCM` and an observable species: these two
+compute ignition delay times only.
 
 See [Tutorial 2](tutorials/2_adding_simulate_adapter.md) for how to create
 a new Cantera adapter.

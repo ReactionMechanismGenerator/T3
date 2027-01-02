@@ -327,6 +327,9 @@ def test_warnings_of_the_tolerance(tmp_path, given, loose, tight):
     user.
     """
     input_dict = read_yaml_file(os.path.join(EXAMPLES_BASE_PATH, 'minimal', 'input.yml'))
+    if given.get('adapter') == 'CanteraIDT':  # It takes no observable species.
+        for spc in input_dict['rmg']['species']:
+            spc['SA_observable'] = False
     with mock.patch('t3.logger.Logger.warning') as warning:
         t3 = T3(project='test', project_directory=str(tmp_path), rmg=input_dict['rmg'], t3={'sensitivity': given})
     lines = [call.args[0] for call in warning.call_args_list if 'atol' in call.args[0]]

@@ -1587,14 +1587,16 @@ class InputBase(BaseModel):
 
         Raises:
             ValueError: If a simulation takes gas phase reactors only and one is a liquid, if it needs a termination
-                time and a reactor has none, or if ignition delay times are asked for with a range of amounts.
+                time and a reactor has none, if ignition delay times are asked for with a range of amounts, or if the
+                adapter computes ignition delay times only and a species is an observable.
         """
         sensitivity = self.t3.sensitivity
         if sensitivity is None:
             return
         adapters = list()
+        observables = [spc.label for spc in self.rmg.species if spc.observable or spc.SA_observable]
         # The adapter of the block runs only if there is an observable.
-        if sensitivity.adapter is not None and any(spc.observable or spc.SA_observable for spc in self.rmg.species):
+        if sensitivity.adapter is not None and observables:
             adapters.append(sensitivity.adapter)
         if any(observable.lower() == 'idt' for observable in sensitivity.global_observables or list()):
             adapters.append('CanteraIDT')
@@ -1615,3 +1617,8 @@ class InputBase(BaseModel):
                 raise ValueError(f'The simulation adapter {name} computes ignition delay times for given mixtures, and '
                                  f'not for a range of amounts, got a range for: {", ".join(ranged)}. Give the amounts, '
                                  f'or the roles and the equivalence_ratios.')
+        if sensitivity.adapter in ('CanteraIDT', 'CanteraRCM') and observables:
+            raise ValueError(f'The simulation adapter {sensitivity.adapter} computes ignition delay times only, and '
+                             f'not the sensitivities of a species, got the observable species: '
+                             f'{", ".join(observables)}. Choose another adapter for them, such as CanteraConstantUV. '
+                             f"For the sensitivities of ignition delay times give global_observables: ['IDT'].")

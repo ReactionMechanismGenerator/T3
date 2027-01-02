@@ -108,6 +108,9 @@ t3:
                                 # 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',
                                 # 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'.
                                 # Liquid phase reactors: only 'RMGConstantTP', T3 refuses the others
+                                # 'CanteraIDT' and 'CanteraRCM' compute ignition delay times only: T3
+                                # refuses them beside an observable species. For these times give
+                                # global_observables: ['IDT'], whatever the adapter
     atol: 1e-6  # optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs
                 # at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',
                 # 'CanteraJSR') can pick other species and reactions than before, and can take longer.
