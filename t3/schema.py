@@ -521,9 +521,11 @@ class T3Sensitivity(BaseModel):
         """T3Sensitivity.global_observables validator"""
         if value is not None:
             for i, entry in enumerate(value):
-                if entry.lower() not in ['idt', 'esr', 'sl']:
-                    raise ValueError(f'The global observables list must contain a combination of "IDT", "ESR", and "SL", '
-                                     f'Got {entry} in {value}')
+                if entry.lower() in ['esr', 'sl']:
+                    raise ValueError(f'The global observable "{entry}" is not implemented in this version of T3. '
+                                     f'Take it out of the list, got {value}')
+                if entry.lower() != 'idt':
+                    raise ValueError(f'The global observables list can contain "IDT" only, got {entry} in {value}')
                 if entry.lower() in [value[j].lower() for j in range(i)]:
                     raise ValueError(f'The global observables list must not contain repetitions, got {value}')
         return value

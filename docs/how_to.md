@@ -81,9 +81,8 @@ t3:
     adapter: CanteraConstantTP
 ```
 
-All Cantera adapters support **species-level sensitivity analysis** and
-**global observables** (ignition delay time `IDT`, extinction strain rate `ESR`,
-laminar flame speed `SL`).
+All adapters of this table support **species-level sensitivity analysis**. The ignition delay time is
+computed by `CanteraIDT`, whatever the adapter, see [Global observables](#global-observables).
 
 See [Tutorial 2](tutorials/2_adding_simulate_adapter.md) for how to create
 a new Cantera adapter.
@@ -144,7 +143,8 @@ rmg:
 
 ### Global observables
 
-The Cantera adapters support global observables in addition to species concentrations:
+T3 can compute the ignition delay time and its sensitivities in addition to those of species
+concentrations. `CanteraIDT` does this, whatever the adapter of the input:
 
 ```yaml
 t3:
@@ -153,11 +153,8 @@ t3:
     global_observables: ['IDT']  # ignition delay time
 ```
 
-Available global observables:
-
-- `IDT` - Ignition delay time
-- `ESR` - Extinction strain rate
-- `SL` - Laminar flame speed
+`IDT` is the only global observable in this version. The extinction strain rate (`ESR`) and the
+laminar flame speed (`SL`) are not implemented, and T3 refuses an input that asks for one of them.
 
 ### Multi-condition SA
 

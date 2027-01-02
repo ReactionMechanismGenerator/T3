@@ -175,11 +175,9 @@ t3:
                               # A parameter whose own run fails is counted as not checked.
                               # Not done for 'CanteraPFRTProfile', 'CanteraIDT', 'CanteraRCM' and
                               # 'RMGConstantTP'.
-    global_observables: ['IDT', 'ESR', 'SL']  # optional, only implemented in Cantera adapters,
-                                               # default: None
-                                               # IDT = ignition delay time
-                                               # ESR = extinction strain rate
-                                               # SL  = laminar flame speed
+    global_observables: ['IDT']  # optional, default: None. IDT = ignition delay time, computed by
+                                 # 'CanteraIDT', whatever the adapter. 'ESR' (extinction strain rate) and
+                                 # 'SL' (laminar flame speed) are not implemented: T3 refuses them
     SA_threshold: 0.01  # optional, default: 0.01. The smallest size of a coefficient by which T3 takes a parameter.
                         # For an observable x it holds for the reactions alone, by d ln(x) / d ln(k): T3 ranks the
                         # species by the coefficients of their enthalpies without a threshold (see top_SA_species).
