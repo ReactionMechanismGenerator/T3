@@ -711,7 +711,13 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">max_T3_walltime</span><span class="p">:</span><span class="w"> </span><span class="s">'01:00:00:00'</span><span class="w">  </span><span class="c1"># optional, format is 'DD:HH:MM:SS', default: None</span>
 <span class="w">    </span><span class="nt">max_rmg_processes</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">null</span><span class="w">  </span><span class="c1"># optional, maximum number of processes for RMG multiprocessing,</span>
 <span class="w">                             </span><span class="c1"># default: None</span>
-<span class="w">    </span><span class="nt">max_rmg_iterations</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">null</span><span class="w">  </span><span class="c1"># optional, maximum number of internal RMG iterations, default: None</span>
+<span class="w">    </span><span class="nt">max_rmg_iterations</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">null</span><span class="w">  </span><span class="c1"># optional, maximum number of internal RMG iterations, default: None.</span>
+<span class="w">                              </span><span class="c1"># T3 takes an RMG run as finished if the log of RMG has the line of a</span>
+<span class="w">                              </span><span class="c1"># completed model, or if RMG stopped at its own wall time. T3 does not yet</span>
+<span class="w">                              </span><span class="c1"># take a stop at this limit as the end of a run: after an 'incore' run it</span>
+<span class="w">                              </span><span class="c1"># goes on with the model that RMG left, and runs RMG again if T3 is</span>
+<span class="w">                              </span><span class="c1"># restarted. A 'local' (queue) run is submitted again, five times in all,</span>
+<span class="w">                              </span><span class="c1"># and then T3 reports a failure</span>
 <span class="w">    </span><span class="nt">library_name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">T3lib</span><span class="w">  </span><span class="c1"># optional, name of the RMG libraries T3 creates and saves as output,</span>
 <span class="w">                         </span><span class="c1"># default: 'T3lib'. If ARC computes the thermo of a species twice, the first</span>
 <span class="w">                         </span><span class="c1"># value stays there, unless ARC marked it as not reliable and the later value</span>
@@ -725,18 +731,25 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">num_sa_per_temperature_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">  </span><span class="c1"># optional, if a range of temperatures is given this argument</span>
 <span class="w">                                     </span><span class="c1"># specifies how many equally distributed points to generate for</span>
 <span class="w">                                     </span><span class="c1"># local SA runs, default: 3. Three or more points include both ends,</span>
-<span class="w">                                     </span><span class="c1"># one or two lie inside of the range. Only for 'RMGConstantTP': the</span>
-<span class="w">                                     </span><span class="c1"># Cantera adapters take one point per 10 K, evenly in 1/T, but at</span>
-<span class="w">                                     </span><span class="c1"># least 2 and at most 25 ('CanteraIDT' and 'CanteraRCM' with</span>
-<span class="w">                                     </span><span class="c1"># idt_mode: row take the two values as they are)</span>
+<span class="w">                                     </span><span class="c1"># one or two lie inside of the range. Not for 'CanteraIDT' and</span>
+<span class="w">                                     </span><span class="c1"># 'CanteraRCM': they take one point per 10 K, evenly in 1/T, but at</span>
+<span class="w">                                     </span><span class="c1"># least 2 and at most 25, and with idt_mode: row the two values as</span>
+<span class="w">                                     </span><span class="c1"># they are. The other Cantera adapters took these points too before:</span>
+<span class="w">                                     </span><span class="c1"># to get them again, give them as a T_list. With this option alone</span>
+<span class="w">                                     </span><span class="c1"># the points are as many as it says, but evenly spaced, not in 1/T</span>
 <span class="w">    </span><span class="nt">num_sa_per_pressure_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">  </span><span class="c1"># optional, same as above for pressures, but evenly in the logarithm: two</span>
 <span class="w">                                  </span><span class="c1"># or more points include both ends, one lies in the middle, default: 3.</span>
-<span class="w">                                  </span><span class="c1"># Only for 'RMGConstantTP': the Cantera adapters take three points,</span>
-<span class="w">                                  </span><span class="c1"># evenly in the logarithm (idt_mode: row as for temperatures)</span>
+<span class="w">                                  </span><span class="c1"># Not for 'CanteraIDT' and 'CanteraRCM': they take three points, evenly</span>
+<span class="w">                                  </span><span class="c1"># in the logarithm (idt_mode: row as for temperatures)</span>
 <span class="w">    </span><span class="nt">num_sa_per_volume_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">  </span><span class="c1"># optional, as for temperatures, for volumes, default: 3. Has no effect</span>
 <span class="w">                                </span><span class="c1"># today, since no reactor type takes a range of volumes</span>
 <span class="w">    </span><span class="nt">num_sa_per_concentration_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">  </span><span class="c1"># optional, as for temperatures, for species concentrations,</span>
-<span class="w">                                       </span><span class="c1"># default: 3. Only for 'RMGConstantTP'</span>
+<span class="w">                                       </span><span class="c1"># default: 3. An ignition delay time takes no range of them: T3 refuses</span>
+<span class="w">                                       </span><span class="c1"># the input. Use equivalence_ratios for it: they give the amounts of</span>
+<span class="w">                                       </span><span class="c1"># the species with a role, which may then have ranges for RMG.</span>
+<span class="w">                                       </span><span class="c1"># With equivalence_ratios, an ignition delay time takes the mean of a</span>
+<span class="w">                                       </span><span class="c1"># range of the fuel, and does not use a range of an oxidizer or a</span>
+<span class="w">                                       </span><span class="c1"># diluent. T3 warns of it</span>
 <span class="w">    </span><span class="nt">modify_concentration_ranges_together</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">  </span><span class="c1"># optional, if species concentration is given as a</span>
 <span class="w">                                                </span><span class="c1"># range, whether to vary them together (True) or create</span>
 <span class="w">                                                </span><span class="c1"># combinations (False). Warning: False may result in</span>
@@ -750,7 +763,8 @@ together for reference purposes.</p>
 <span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CanteraConstantTP</span><span class="w">  </span><span class="c1"># *required* (this is how SA is requested)</span>
 <span class="w">                                </span><span class="c1"># Available adapters: 'CanteraConstantTP', 'CanteraConstantHP',</span>
 <span class="w">                                </span><span class="c1"># 'CanteraConstantUV', 'CanteraPFR', 'CanteraPFRTProfile',</span>
-<span class="w">                                </span><span class="c1"># 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'</span>
+<span class="w">                                </span><span class="c1"># 'CanteraJSR', 'CanteraIDT', 'CanteraRCM', 'RMGConstantTP'.</span>
+<span class="w">                                </span><span class="c1"># Liquid phase reactors: only 'RMGConstantTP', T3 refuses the others</span>
 <span class="w">    </span><span class="nt">atol</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1e-6</span><span class="w">  </span><span class="c1"># optional, absolute tolerance of the sensitivity coefficients. The default has changed: runs</span>
 <span class="w">                </span><span class="c1"># at a given temperature ('CanteraConstantTP', 'CanteraPFR', 'CanteraPFRTProfile',</span>
 <span class="w">                </span><span class="c1"># 'CanteraJSR') can pick other species and reactions than before, and can take longer.</span>
@@ -864,9 +878,10 @@ together for reference purposes.</p>
 <span class="w">                        </span><span class="c1"># 1 runs them one by one in T3's own process, without a process pool</span>
 <span class="w">                        </span><span class="c1"># (for a container or sandbox that refuses one)</span>
 <span class="w">    </span><span class="nt">T_list</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">800</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1000</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1200</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># optional, explicit temperature list for SA runs, Units: K, default: None.</span>
-<span class="w">                               </span><span class="c1"># Only for 'RMGConstantTP' (the Cantera adapters do not read it): these</span>
-<span class="w">                               </span><span class="c1"># points take the place of the temperatures of all reactors. T3 warns of</span>
-<span class="w">                               </span><span class="c1"># points outside of these temperatures, for which the model was generated</span>
+<span class="w">                               </span><span class="c1"># These points take the place of the temperatures of all reactors. T3 warns</span>
+<span class="w">                               </span><span class="c1"># of points outside of these temperatures, for which the model was</span>
+<span class="w">                               </span><span class="c1"># generated. 'CanteraIDT' and 'CanteraRCM' do not read the list, they keep</span>
+<span class="w">                               </span><span class="c1"># the temperatures of the reactors, and T3 warns of it</span>
 <span class="w">    </span><span class="nt">P_list</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">10</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># optional, explicit pressure list for SA runs, Units: bar, default: None.</span>
 <span class="w">                     </span><span class="c1"># As T_list, for the pressures. Two values are two points here, and no range</span>
 
@@ -1076,10 +1091,13 @@ together for reference purposes.</p>
 <span class="w">        </span><span class="no">2 N u0 p1 c0 {1,T}</span>
 <span class="w">      </span><span class="nt">concentration</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">13.16</span><span class="w">  </span><span class="c1"># mole fraction (e.g., 3.5 * 3.76 for air)</span>
 <span class="w">      </span><span class="nt">balance</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">  </span><span class="c1"># optional, only for gas phase simulations, default: False</span>
-<span class="w">                     </span><span class="c1"># RMGConstantTP does not adjust the amount of this species: if another species has a</span>
-<span class="w">                     </span><span class="c1"># range, each mixture has the amount given here, and RMG divides all by their sum,</span>
-<span class="w">                     </span><span class="c1"># over 1 (T3 warns of it) and under 1 (T3 does not)</span>
+<span class="w">                     </span><span class="c1"># The simulations of the sensitivities do not adjust the amount of this species: if</span>
+<span class="w">                     </span><span class="c1"># another species has a range, each mixture has the amount given here, and all are</span>
+<span class="w">                     </span><span class="c1"># divided by their sum, over 1 (T3 warns of it) and under 1 (T3 does not).</span>
+<span class="w">                     </span><span class="c1"># The ranges of other species may together be no wider than the amount given here,</span>
+<span class="w">                     </span><span class="c1"># since RMG stops on such an input: T3 refuses it</span>
 <span class="w">      </span><span class="c1"># note: 'constant' is only allowed in liquid phase simulations</span>
+<span class="w">      </span><span class="c1"># note: no Cantera adapter holds a species constant, and T3 warns of it</span>
 <span class="w">      </span><span class="c1"># note: 'solvent' is only allowed in liquid phase simulations</span>
 
 <span class="w">  </span><span class="c1"># fuel / oxidizer / diluent roles (used by the IDT adapter and the equivalence-ratio sweep)</span>
@@ -1125,7 +1143,8 @@ together for reference purposes.</p>
 <span class="w">  </span><span class="c1"># reactors (List[dict]) (a required block)</span>
 <span class="w">  </span><span class="c1"># reactor type: 'gas batch constant T P' or 'liquid batch constant T V'</span>
 <span class="w">  </span><span class="c1"># at least one termination criterion must be given per reactor</span>
-<span class="w">  </span><span class="c1"># having a termination_time is recommended (also used for SA simulations)</span>
+<span class="w">  </span><span class="c1"># having a termination_time is recommended. The SA with a Cantera adapter needs one for each reactor, T3</span>
+<span class="w">  </span><span class="c1"># refuses the input otherwise ('CanteraIDT' and 'CanteraRCM' need none, they run up to max_idt)</span>
 <span class="w">  </span><span class="c1"># users may specify multiple reactors, but all must be the same phase</span>
 <span class="w">  </span><span class="nt">reactors</span><span class="p">:</span>
 <span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gas batch constant T P</span>
@@ -1137,9 +1156,10 @@ together for reference purposes.</p>
 <span class="w">      </span><span class="nt">termination_time</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">5</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="s">'s'</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># allowed units: 'micro-s', 'ms', 's', 'hours', 'days'</span>
 <span class="w">      </span><span class="nt">termination_rate_ratio</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.01</span>
 <span class="w">      </span><span class="nt">conditions_per_iteration</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">12</span><span class="w">  </span><span class="c1"># optional, default: 12 (nSims in RMG)</span>
-<span class="w">      </span><span class="nt">idt_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">matrix</span><span class="w">  </span><span class="c1"># optional, only used by the Cantera IDT adapter, default: 'matrix'</span>
-<span class="w">                        </span><span class="c1"># 'matrix' = full T_list x P_list x phi_list cartesian product</span>
-<span class="w">                        </span><span class="c1"># 'row'    = zip(T_list, P_list, phi_list) (lists must be same length)</span>
+<span class="w">      </span><span class="nt">idt_mode</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">matrix</span><span class="w">  </span><span class="c1"># optional, only used by 'CanteraIDT' and 'CanteraRCM', default: 'matrix'. T and P</span>
+<span class="w">                        </span><span class="c1"># are those of this reactor, and not the T_list and P_list of the SA</span>
+<span class="w">                        </span><span class="c1"># 'matrix' = full T x P x phi cartesian product</span>
+<span class="w">                        </span><span class="c1"># 'row'    = zip(T, P, phi) (lists must be same length)</span>
 
 <span class="w">  </span><span class="c1"># model (a required block)</span>
 <span class="w">  </span><span class="nt">model</span><span class="p">:</span>

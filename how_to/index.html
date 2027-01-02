@@ -1260,8 +1260,8 @@ thermodynamic properties and rate coefficients should be refined with QM.</p>
 a grid of conditions and runs SA at each point:</p>
 <div class="codehilite"><pre><span></span><code><span class="nt">t3</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">options</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">num_sa_per_temperature_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">   </span><span class="c1"># number of T points in the range, for RMGConstantTP</span>
-<span class="w">    </span><span class="nt">num_sa_per_pressure_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">      </span><span class="c1"># number of P points in the range, for RMGConstantTP</span>
+<span class="w">    </span><span class="nt">num_sa_per_temperature_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">   </span><span class="c1"># number of T points in the range</span>
+<span class="w">    </span><span class="nt">num_sa_per_pressure_range</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">3</span><span class="w">      </span><span class="c1"># number of P points in the range</span>
 <span class="nt">rmg</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">reactors</span><span class="p">:</span>
 <span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">type</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">gas batch constant T P</span>
@@ -1269,13 +1269,14 @@ a grid of conditions and runs SA at each point:</p>
 <span class="w">      </span><span class="nt">P</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">10</span><span class="p p-Indicator">]</span><span class="w">        </span><span class="c1"># P range in bar</span>
 </code></pre></div>
 
-<p>The Cantera adapters choose the number of T and P points themselves, see the
+<p>If the input has several reactors, each of them is simulated. The ignition delay adapters
+(<code>CanteraIDT</code> and <code>CanteraRCM</code>) choose the number of T and P points themselves, see the
 <a href="../input_reference/">input reference</a>.</p>
-<p>With the <code>RMGConstantTP</code> adapter you can also specify explicit T and P lists for SA. They take the
-place of the temperatures and pressures of all reactors:</p>
+<p>You can also specify explicit T and P lists for SA. They take the place of the temperatures and
+pressures of all reactors (the ignition delay adapters do not read them):</p>
 <div class="codehilite"><pre><span></span><code><span class="nt">t3</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">sensitivity</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">RMGConstantTP</span>
+<span class="w">    </span><span class="nt">adapter</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">CanteraConstantTP</span>
 <span class="w">    </span><span class="nt">T_list</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">800</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1000</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">1200</span><span class="p p-Indicator">]</span><span class="w">  </span><span class="c1"># explicit temperatures for SA</span>
 <span class="w">    </span><span class="nt">P_list</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">1</span><span class="p p-Indicator">,</span><span class="w"> </span><span class="nv">10</span><span class="p p-Indicator">]</span><span class="w">            </span><span class="c1"># explicit pressures for SA</span>
 </code></pre></div>
