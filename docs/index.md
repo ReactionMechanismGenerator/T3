@@ -9,7 +9,7 @@
 <a href="https://github.com/ReactionMechanismGenerator/T3/releases" target="_blank">
     <img src="https://img.shields.io/badge/version-{{T3_VERSION}}-blue.svg" alt="Release">
 </a>
-<img src="https://github.com/ReactionMechanismGenerator/T3/actions/workflows/cont_int.yml/badge.svg" alt="Build Status">
+<img src="https://github.com/ReactionMechanismGenerator/T3/actions/workflows/ci.yml/badge.svg" alt="Build Status">
 <a href="https://codecov.io/gh/ReactionMechanismGenerator/T3" target="_blank">
     <img src="https://codecov.io/gh/ReactionMechanismGenerator/T3/branch/main/graph/badge.svg" alt="Coverage">
 </a>
@@ -17,7 +17,7 @@
     <img src="http://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT license">
 </a>
 <a href="https://www.python.org/" target="_blank">
-    <img src="https://img.shields.io/badge/Python-3.12+-blue.svg" alt="Python">
+    <img src="https://img.shields.io/badge/Python-3.14+-blue.svg" alt="Python">
 </a>
 </p>
 
@@ -112,7 +112,7 @@ are given.
 
 ## Requirements
 
-Python 3.12+
+Python 3.14+
 
 T3 stands on the shoulders of giants:
 

@@ -9,7 +9,7 @@
 # The Tandem Tool (T3) for automated chemical kinetic model development
 
 **T3** automates the development of detailed chemical kinetic models.
-Given a set of initial species and conditions, it produces a validated model with
+Given a set of initial species and conditions, it produces a model with
 high-fidelity thermochemistry and rate parameters by iteratively combining
 [RMG](https://rmg.mit.edu/) for model generation,
 [Cantera](https://cantera.org/) for sensitivity analysis,
@@ -28,8 +28,7 @@ and [ARC](https://reactionmechanismgenerator.github.io/ARC/) for quantum mechani
 - **Multiple SA adapters:** constant TP/HP/UV, PFR, JSR, and brute-force ignition delay time (IDT)
 - **Equivalence-ratio sweeps:** fuel/oxidizer/diluent role taxonomy with automatic concentration
   computation across a grid of temperatures, pressures, and equivalence ratios
-- **Uncertainty analysis:** local and global UA via polynomial chaos expansion
-- **Restart support:** T3 can resume from any interrupted iteration
+- **Restart support:** T3 can resume a stopped project from its own files
 
 ---
 

@@ -95,8 +95,8 @@ adapter that reproduces its idealized chemistry:
 
 | Experimental setup | Adapter | Notes |
 |---|---|---|
-| Shock tube (reflected shock) | `CanteraConstantUV` or `CanteraIDT` | Standard treatment: closed, adiabatic, constant-volume batch reactor (`IdealGasReactor`). Use `CanteraConstantUV` for general simulations, or `CanteraIDT` when you need IDT-specific sensitivity analysis (brute-force or forward). Use `IDT` as a global observable for ignition delay measurements. |
-| Rapid compression machine (RCM) | `CanteraConstantUV` or `CanteraRCM` | Same physics but at constant pressure (`IdealGasConstPressureReactor`). Use `CanteraRCM` when you need IDT-specific sensitivity analysis. Heat loss is not modeled. |
+| Shock tube (reflected shock) | `CanteraConstantUV` | Standard treatment: closed, adiabatic, constant-volume batch reactor (`IdealGasReactor`). For ignition delays and their sensitivities (brute-force or forward) use `IDT` as a [global observable](#global-observables). |
+| Rapid compression machine (RCM) | `CanteraConstantUV` | For ignition delays use `IDT` as a [global observable](#global-observables): they and their sensitivities are computed at constant volume. An RCM point of a `version: 1` file of measured delays (`experimental_idt_path`) runs at constant pressure from its compressed state, or with its volume history. Heat loss is not modeled. |
 | Constant-volume bomb | `CanteraConstantUV` | Adiabatic version. |
 | Flow reactor (isothermal) | `CanteraPFR` | Lagrangian PFR: a parcel of gas advected at constant T, P. |
 | Flow reactor with measured wall temperature | `CanteraPFRTProfile` | Lagrangian PFR with a hard-coded axial temperature profile `T(z)` (energy equation off).  The geometry, the breakpoints, and the profile shape are set by module-level constants in `t3/simulate/cantera_pfr_t_profile.py` (defaults to an 80 cm reactor: a 20 cm raised-cosine ramp 300 → 900 K, a 40 cm 900 K plateau, and a 20 cm raised-cosine ramp 900 → 500 K).  Pressure stays at the inlet value; density evolves with `T`.  Supports SA -- the SA coefficients are returned as a function of axial position `z` (the reactor is steady-state in the lab frame), via an extra `'distance'` key in the `sa_dict`. |
@@ -104,7 +104,7 @@ adapter that reproduces its idealized chemistry:
 | Closed isothermal/isobaric vessel | `CanteraConstantTP` | Energy equation disabled. |
 | Closed adiabatic vessel at constant P | `CanteraConstantHP` | Energy equation enabled. |
 | Jet-stirred reactor (JSR / PSR / CSTR) | `CanteraJSR` | Isothermal, isobaric, well-mixed open reactor. The reactor's residence time is taken from the `termination_time` of the corresponding `gas batch constant T P` reactor entry, and the mass flow rate is set so that `mdot = m_reactor / tau`. The simulation runs to the steady state (no mole fraction above 1e-9 moves by more than 1e-6 of it in one residence time), usually 5 to 20 residence times, and ends with an error if there is none after 100. Reactor volume is controlled by the module-level `VOLUME` constant in `t3/simulate/cantera_jsr.py` (defaults to 100 cm³). |
-| Laminar premixed flame | not yet supported as an adapter | Cantera's `FreeFlame` is used internally for the `SL` global observable, but there is no standalone flame adapter. |
+| Laminar premixed flame | not yet supported | T3 computes no laminar flame speed. |
 
 If your target is not covered by an existing adapter, see
 [Writing simulation adapters](#writing-simulation-adapters) and
