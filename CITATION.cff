@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: If you use T3, please cite it as below.
+type: software
+title: The Tandem Tool (T3) for automated chemical kinetic model development
+authors:
+  - family-names: Pieters
+    given-names: C.
+  - family-names: Spiekermann
+    given-names: K.A.
+  - family-names: Green
+    given-names: W.H.
+  - family-names: Grinberg Dana
+    given-names: A.
+version: 0.2.0
+license: MIT
+repository-code: https://github.com/ReactionMechanismGenerator/T3
