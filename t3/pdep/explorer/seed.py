@@ -59,18 +59,18 @@ _BATH_GAS_SMILES = {'Ar': '[Ar]', 'He': '[He]', 'Ne': '[Ne]', 'Kr': '[Kr]', 'N2'
 # inside a quantity tuple) mirrors RMG's own ``Quantity.__repr__`` so a generated file diffs cleanly
 # against an RMG-written one; ``_render_pdep_block`` reproduces it.
 _DEFAULT_PDEP_SETTINGS = {
-    'Tmin': (700, 'K'),
+    'Tmin': (300, 'K'),
     'Tmax': (3200, 'K'),
     'Tcount': 10,
-    'Tlist': ([3200, 2290.91, 1784.07, 1460.87, 1236.81, 1072.34, 946.479, 847.059, 766.54, 700], 'K'),
-    'Pmin': (0.1, 'bar'),
+    'Tlist': ([3200, 1542.86, 1016.47, 757.895, 604.196, 502.326, 429.851, 375.652, 333.591, 300], 'K'),
+    'Pmin': (0.01, 'bar'),
     'Pmax': (100, 'bar'),
     'Pcount': 10,
-    'Plist': ([0.1, 0.215443, 0.464159, 1, 2.15443, 4.64159, 10, 21.5443, 46.4159, 100], 'bar'),
+    'Plist': ([0.01, 0.0278256, 0.0774264, 0.215443, 0.599484, 1.6681, 4.64159, 12.9155, 35.9381, 100], 'bar'),
     'maximumGrainSize': (2, 'kJ/mol'),
     'minimumGrainCount': 250,
     'method': 'modified strong collision',
-    'interpolationModel': ('pdeparrhenius',),
+    'interpolationModel': ('chebyshev', 6, 4),
     'activeKRotor': True,
     'activeJRotor': True,
     'rmgmode': True,
